@@ -265,6 +265,7 @@ const moduleNamespaces = [
 ];
 
 const nativeFiles = [
+  "ArenaInternals.cpp",
   "CallSite.cpp",
   "InternalForTesting.cpp",
   "InternalModuleRegistry.cpp",
@@ -298,6 +299,14 @@ const nativeFiles = [
   "decodeURIComponentSIMD.cpp",
   "highway_strings_testing.cpp",
   "node_crypto_binding.cpp",
+  "parabun_audio_codecs.cpp",
+  "parabun_audio_io.cpp",
+  "parabun_camera.cpp",
+  "parabun_gpio.cpp",
+  "parabun_i2c.cpp",
+  "parabun_image_codecs.cpp",
+  "parabun_simd_kernels.cpp",
+  "parabun_spi.cpp",
   "streams/BunStreamConsumers.cpp",
   "stringWidth.cpp",
   "xxhash3_testing.cpp",

@@ -541,6 +541,12 @@ export function binaryExpectations(cfg: Config): BinaryExpectations {
         neededLibs = ["libc++.so.1", "libc.so.7", "libcxxrt.so.1", "libm.so.5", "libthr.so.3"];
         maxSymbolVersions = { FBSD: "1.7", GLIBCXX: "3.4", CXXABI: "1.3" };
       }
+      // Parabun: bun.ts links the host's ALSA dynamically for parabun:audio on
+      // every Linux but Android, so it is a runtime requirement of the fork.
+      if (gnu || musl) {
+        neededLibs.push("libasound.so.2");
+        maxSymbolVersions.ALSA = "0.9";
+      }
 
       return {
         format,
