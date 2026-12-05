@@ -31,7 +31,7 @@ use js_ast::b::B as BData;
 use js_ast::scope;
 use js_ast::{AssignTarget, Binding, Expr, ExprData, OpCode, Stmt, StmtData};
 
-type PurityResult<T> = core::result::Result<T, bun_core::Error>;
+type PurityResult<T> = core::result::Result<T, crate::Error>;
 
 /// Impure bare globals — any reference (read or call target) is rejected.
 const IMPURE_GLOBALS: &[&[u8]] = &[
@@ -182,7 +182,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             let name = f
                 .func
                 .name
-                .and_then(|n| n.ref_)
+                .map(|n| n.ref_)
                 .map(|r| self.load_name_from_ref(r));
             let args = f.func.args;
             let body = f.func.body.stmts;
@@ -199,7 +199,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     /// pipeline inline fusion. Mirrors Zig parse_fn.zig:256-269. Only single
     /// param-identifier, single-return-statement bodies qualify.
     pub(crate) fn register_pure_inline_fn_from_func(&mut self, func: &js_ast::g::Fn) {
-        let Some(name_ref) = func.name.and_then(|n| n.ref_) else {
+        let Some(name_ref) = func.name.map(|n| n.ref_) else {
             return;
         };
         if func.args.len() != 1 {
@@ -248,7 +248,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let name = f
                     .func
                     .name
-                    .and_then(|n| n.ref_)
+                    .map(|n| n.ref_)
                     .map(|r| self.load_name_from_ref(r));
                 let args = f.func.args;
                 let body = f.func.body.stmts;
@@ -291,7 +291,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             self.purity_walk_stmt(stmt, &ctx, &mut err);
         }
         if err {
-            return Err(bun_core::err!("SyntaxError"));
+            return Err(crate::Error::SyntaxError);
         }
         Ok(())
     }
@@ -335,7 +335,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
             }
             StmtData::SFunction(f) => {
-                if let Some(r) = f.func.name.and_then(|n| n.ref_) {
+                if let Some(r) = f.func.name.map(|n| n.ref_) {
                     out.insert(self.load_name_from_ref(r));
                 }
                 for arg in f.func.args.slice() {
@@ -346,7 +346,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
             }
             StmtData::SClass(c) => {
-                if let Some(r) = c.class.class_name.and_then(|n| n.ref_) {
+                if let Some(r) = c.class.class_name.map(|n| n.ref_) {
                     out.insert(self.load_name_from_ref(r));
                 }
             }
@@ -383,7 +383,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 for st in t.body.slice() {
                     self.collect_stmt_bindings(st, out);
                 }
-                if let Some(catch) = &t.catch_ {
+                if let Some(catch) = &t.catch {
                     if let Some(binding) = &catch.binding {
                         self.collect_binding_names(binding, out);
                     }
@@ -428,7 +428,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
             }
             ExprData::EFunction(f) => {
-                if let Some(r) = f.func.name.and_then(|n| n.ref_) {
+                if let Some(r) = f.func.name.map(|n| n.ref_) {
                     out.insert(self.load_name_from_ref(r));
                 }
                 for arg in f.func.args.slice() {
@@ -461,7 +461,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 self.collect_expr_bindings(&ix.index, out);
             }
             ExprData::EIf(i) => {
-                self.collect_expr_bindings(&i.test_, out);
+                self.collect_expr_bindings(&i.test, out);
                 self.collect_expr_bindings(&i.yes, out);
                 self.collect_expr_bindings(&i.no, out);
             }
@@ -583,7 +583,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
             }
             StmtData::SIf(i) => {
-                self.purity_walk_expr(&i.test_, ctx, err);
+                self.purity_walk_expr(&i.test, ctx, err);
                 self.purity_walk_stmt(&i.yes, ctx, err);
                 if let Some(no) = i.no {
                     self.purity_walk_stmt(&no, ctx, err);
@@ -593,7 +593,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 if let Some(init) = f.init {
                     self.purity_walk_stmt(&init, ctx, err);
                 }
-                if let Some(t) = f.test_ {
+                if let Some(t) = f.test {
                     self.purity_walk_expr(&t, ctx, err);
                 }
                 if let Some(u) = f.update {
@@ -612,12 +612,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 self.purity_walk_stmt(&f.body, ctx, err);
             }
             StmtData::SWhile(w) => {
-                self.purity_walk_expr(&w.test_, ctx, err);
+                self.purity_walk_expr(&w.test, ctx, err);
                 self.purity_walk_stmt(&w.body, ctx, err);
             }
             StmtData::SDoWhile(d) => {
                 self.purity_walk_stmt(&d.body, ctx, err);
-                self.purity_walk_expr(&d.test_, ctx, err);
+                self.purity_walk_expr(&d.test, ctx, err);
             }
             StmtData::SLabel(l) => self.purity_walk_stmt(&l.stmt, ctx, err),
             StmtData::SWith(w) => {
@@ -628,7 +628,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 for st in t.body.slice() {
                     self.purity_walk_stmt(st, ctx, err);
                 }
-                if let Some(catch) = &t.catch_ {
+                if let Some(catch) = &t.catch {
                     for st in catch.body.slice() {
                         self.purity_walk_stmt(st, ctx, err);
                     }
@@ -640,7 +640,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
             }
             StmtData::SSwitch(sw) => {
-                self.purity_walk_expr(&sw.test_, ctx, err);
+                self.purity_walk_expr(&sw.test, ctx, err);
                 for case in sw.cases.slice() {
                     if let Some(v) = case.value {
                         self.purity_walk_expr(&v, ctx, err);
@@ -764,7 +764,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
             }
             ExprData::EIf(i) => {
-                self.purity_walk_expr(&i.test_, ctx, err);
+                self.purity_walk_expr(&i.test, ctx, err);
                 self.purity_walk_expr(&i.yes, ctx, err);
                 self.purity_walk_expr(&i.no, ctx, err);
             }
@@ -789,7 +789,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
             ExprData::ETemplate(t) => {
                 if let Some(tag) = t.tag {
-                    self.purity_walk_expr(&tag, ctx, err);
+                    self.purity_walk_expr(&tag.expr, ctx, err);
                 }
                 for part in t.parts.slice() {
                     self.purity_walk_expr(&part.value, ctx, err);

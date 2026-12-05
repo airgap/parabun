@@ -251,7 +251,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         args: ExprNodeList,
         loc: bun_ast::Loc,
     ) -> Result<Expr> {
-        let require_ref = p.store_name_in_ref(b"require")?;
+        let require_ref = p.store_name_in_ref(b"require");
         let require_ident = p.new_expr(E::Identifier::init(require_ref), loc);
         let pkg = p.new_expr(E::EString::init(b"@lyku/para-signals"), loc);
         let require_call = p.new_expr(
@@ -352,7 +352,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     || c.args.iter().any(|a| Self::expr_uses_signal(p, a))
             }
             ExprData::EIf(f) => {
-                Self::expr_uses_signal(p, &f.test_)
+                Self::expr_uses_signal(p, &f.test)
                     || Self::expr_uses_signal(p, &f.yes)
                     || Self::expr_uses_signal(p, &f.no)
             }
@@ -743,7 +743,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.pop_scope();
         let thunk = Self::zero_arg_thunk_block(p, loc, body_loc, stmts);
 
-        let require_ref = p.store_name_in_ref(b"require")?;
+        let require_ref = p.store_name_in_ref(b"require");
         let require_ident = p.new_expr(E::Identifier::init(require_ref), loc);
         let pkg = p.new_expr(E::EString::init(b"@lyku/para-arena"), loc);
         let require_call = p.new_expr(
@@ -801,7 +801,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     loc,
                     b"`defer await` is only allowed inside an async function" as &[u8],
                 );
-                return Err(err!("SyntaxError"));
+                return Err(crate::Error::SyntaxError);
             }
             p.lexer.next()?;
         }
@@ -1563,7 +1563,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     }
                     // `export schema` not followed by a declaration — error.
                     p.lexer.unexpected()?;
-                    return Err(err!("SyntaxError"));
+                    return Err(crate::Error::SyntaxError);
                 }
 
                 // Parabun: `export cyclic schema NAME …` — re-enter with the
@@ -2513,7 +2513,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         b"`memo` already declares a function - drop the `function` keyword"
                             as &[u8],
                     );
-                    return Err(err!("SyntaxError"));
+                    return Err(crate::Error::SyntaxError);
                 }
                 if p.lexer.token == T::TIdentifier && p.lexer.raw() == b"pure" {
                     p.log().add_error(
@@ -2521,7 +2521,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         kw_loc,
                         b"`memo` already implies pure - drop the `pure` keyword" as &[u8],
                     );
-                    return Err(err!("SyntaxError"));
+                    return Err(crate::Error::SyntaxError);
                 }
             }
             let after_memo = p.lexer.snapshot();
@@ -2649,7 +2649,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                 param_range,
                                 b"cyclic(0): if you don't want cycles, omit the cyclic modifier",
                             );
-                            return Err(err!("SyntaxError"));
+                            return Err(crate::Error::SyntaxError);
                         }
                         if x < 0.0 || x.fract() != 0.0 {
                             p.log().add_range_error(
@@ -2657,7 +2657,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                 param_range,
                                 b"cyclic length must be a positive integer literal",
                             );
-                            return Err(err!("SyntaxError"));
+                            return Err(crate::Error::SyntaxError);
                         }
                     }
                     if let Some(stmt) = Self::parse_schema_decl_after_kw(

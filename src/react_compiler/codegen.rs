@@ -2395,6 +2395,8 @@ fn codegen_function_expression(
                     is_async: fn_result.is_async,
                     has_rest_arg: fn_result.has_rest_arg,
                     prefer_expr: single_return,
+                    is_pure: false,
+                    is_para_fusion_iife: false,
                     has_react_hooks_suppression: false,
                 },
                 loc,
@@ -3357,6 +3359,7 @@ fn block_stmt(body: Vec<Stmt>, loc: Loc) -> Stmt {
         S::Block {
             stmts: leak_stmts(body),
             close_brace_loc: Loc::EMPTY,
+            is_transparent: false,
         },
         loc,
     )

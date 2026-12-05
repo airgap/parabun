@@ -108,6 +108,7 @@ fn body(arena: C, s: &mut Stmt) {
             bun_ast::S::Block {
                 stmts: list,
                 close_brace_loc: bun_ast::Loc::EMPTY,
+                is_transparent: false,
             },
             s.loc,
         );

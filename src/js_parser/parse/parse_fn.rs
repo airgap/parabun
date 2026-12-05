@@ -1,4 +1,5 @@
 use bun_alloc::ArenaVecExt as _;
+use bun_collections::VecExt as _;
 
 use crate::js_lexer;
 use crate::js_lexer::T;
@@ -541,9 +542,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let throw_stmt = p.s(S::Throw { value: new_err }, vloc);
                 prelude.push(p.s(
                     S::If {
-                        test_: tag_test,
+                        test: tag_test,
                         yes: throw_stmt,
                         no: None,
+                        else_loc: bun_ast::Loc::EMPTY,
                     },
                     vloc,
                 ));
@@ -683,9 +685,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let obj_throw = p.s(S::Throw { value: obj_err }, loc);
         prelude.push(p.s(
             S::If {
-                test_: obj_test,
+                test: obj_test,
                 yes: obj_throw,
                 no: None,
+                else_loc: bun_ast::Loc::EMPTY,
             },
             loc,
         ));
@@ -764,9 +767,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             let throw = p.s(S::Throw { value: err }, loc);
             prelude.push(p.s(
                 S::If {
-                    test_: test,
+                    test: test,
                     yes: throw,
                     no: None,
+                    else_loc: bun_ast::Loc::EMPTY,
                 },
                 loc,
             ));
@@ -855,13 +859,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         is_export: bool,
     ) -> Result<Stmt, Error> {
         let p = self;
-        let async_range = if is_async {
-            let r = p.lexer.range();
+        if is_async {
             p.lexer.next()?;
-            r
-        } else {
-            bun_ast::Range::NONE
-        };
+        }
         if p.lexer.token != T::TIdentifier {
             p.lexer.expect(T::TIdentifier)?;
         }
@@ -883,7 +883,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             None,
             FnOrArrowDataParse {
                 needs_async_loc: fn_loc,
-                async_range,
                 allow_await: if is_async {
                     AwaitOrYield::AllowExpr
                 } else {
@@ -905,7 +904,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
         };
         let fn_expr = p.new_expr(E::Function { func }, fn_loc);
-        let arity_expr = p.new_expr(E::Number { value: arity }, loc);
+        let arity_expr = p.new_expr(E::Number::new(arity), loc);
         let memo_call = p.call_runtime(
             loc,
             b"__parabunMemo",

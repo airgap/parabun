@@ -559,6 +559,9 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
         (Long(b"redirect-warnings"), Nothing),
         (Long(b"disable-warning"), Nothing),
         (Long(b"title"), Nothing),
+        (Long(b"localstorage-file"), Nothing),
+        (Long(b"experimental-webstorage"), Nothing),
+        (Long(b"no-experimental-webstorage"), Nothing),
         (Long(b"zero-fill-buffers"), Nothing),
         (Long(b"use-system-ca"), Nothing),
         (Long(b"use-openssl-ca"), Nothing),
@@ -1936,11 +1939,11 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         } else if let Some(path) = localstorage_file {
             // `--cwd` already chdir'd and stored the result, so a relative
             // path lands where the script sees its own cwd.
-            let abs = resolve_path::join_abs::<platform::Auto>(
+            let abs = bun_paths::Path::resolve(&[
                 ctx.args.absolute_working_dir.as_deref().unwrap(),
                 path,
-            );
-            *cli::WEBSTORAGE_LOCALSTORAGE_FILE.lock() = Some(abs.into());
+            ]);
+            *cli::WEBSTORAGE_LOCALSTORAGE_FILE.lock() = Some(abs.as_bytes().into());
             2
         } else if args.flag(b"--experimental-webstorage") {
             1

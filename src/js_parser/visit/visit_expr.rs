@@ -1271,7 +1271,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         is_post: bool,
     ) -> Expr {
         let get_for_set = self.signal_get_call(ref_, loc);
-        let one = self.new_expr(E::Number { value: 1.0 }, loc);
+        let one = self.new_expr(E::Number::new(1.0), loc);
         let delta = self.new_expr(
             E::Binary {
                 op: if is_inc { Op::BinAdd } else { Op::BinSub },
@@ -1301,7 +1301,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let read = self.signal_get_call(ref_, loc);
         let result = if is_post {
             // post-fix yields the OLD value: undo the just-applied delta.
-            let one2 = self.new_expr(E::Number { value: 1.0 }, loc);
+            let one2 = self.new_expr(E::Number::new(1.0), loc);
             self.new_expr(
                 E::Binary {
                     op: if is_inc { Op::BinSub } else { Op::BinAdd },

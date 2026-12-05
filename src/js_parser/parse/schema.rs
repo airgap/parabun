@@ -23,7 +23,7 @@ use bun_ast as js_ast;
 use js_ast::g::PropertyKind;
 use js_ast::{B, E, Expr, ExprNodeList, G, OpCode, S, Stmt, scope, symbol};
 
-type SResult<T> = core::result::Result<T, bun_core::Error>;
+type SResult<T> = core::result::Result<T, crate::Error>;
 
 struct ModelField<'a> {
     name: &'a [u8],
@@ -76,7 +76,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     }
 
     fn sx_num(&mut self, n: f64, loc: js_ast::Loc) -> Expr {
-        self.new_expr(E::Number { value: n }, loc)
+        self.new_expr(E::Number::new(n), loc)
     }
 
     fn sx_dot(&mut self, target: Expr, name: &'a [u8], loc: js_ast::Loc) -> Expr {
@@ -117,7 +117,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     }
 
     fn sx_global(&mut self, name: &'a [u8], loc: js_ast::Loc) -> SResult<Expr> {
-        let r = self.store_name_in_ref(name)?;
+        let r = self.store_name_in_ref(name);
         Ok(self.new_expr(E::Identifier::init(r), loc))
     }
 
@@ -174,8 +174,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             return false;
         };
         let r = ident.ref_;
-        self.runtime_imports.__paraSchemaDecl == Some(r)
-            || self.runtime_imports.__paraFromSchema == Some(r)
+        self.runtime_imports.__paraSchemaDecl == r
+            || self.runtime_imports.__paraFromSchema == r
     }
 
     /// `ts<import('./x').T>` — TS-extraction directive at schema `=` body
@@ -322,7 +322,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             key_range,
                             b"duplicate schema config key `depth`",
                         );
-                        return Err(bun_core::err!("SyntaxError"));
+                        return Err(crate::Error::SyntaxError);
                     }
                     caps.depth = match val {
                         CfgVal::Num(n) if n >= 0.0 && n.fract() == 0.0 => Some(Some(n)),
@@ -333,7 +333,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                 key_range,
                                 b"schema depth must be a non-negative integer literal or `unbounded`",
                             );
-                            return Err(bun_core::err!("SyntaxError"));
+                            return Err(crate::Error::SyntaxError);
                         }
                     };
                 } else if key == b"identity" {
@@ -343,7 +343,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             key_range,
                             b"duplicate schema config key `identity`",
                         );
-                        return Err(bun_core::err!("SyntaxError"));
+                        return Err(crate::Error::SyntaxError);
                     }
                     match val {
                         CfgVal::Ident(s) if s == b"preserve" => caps.identity = true,
@@ -353,7 +353,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                 key_range,
                                 b"schema identity must be `preserve`",
                             );
-                            return Err(bun_core::err!("SyntaxError"));
+                            return Err(crate::Error::SyntaxError);
                         }
                     }
                 } else {
@@ -362,7 +362,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         key_range,
                         b"unknown schema config key (supported: `depth`, `identity`)",
                     );
-                    return Err(bun_core::err!("SyntaxError"));
+                    return Err(crate::Error::SyntaxError);
                 }
             }
         } else if p.lexer.token != T::TIdentifier || p.lexer.has_newline_before {
@@ -490,7 +490,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 crate::lexer::range_of_identifier(p.source, model_loc),
                 b"cyclic/config modifiers require the `schema NAME = ...` or `schema NAME from ...` form",
             );
-            return Err(bun_core::err!("SyntaxError"));
+            return Err(crate::Error::SyntaxError);
         }
 
         p.lexer.expect(T::TOpenBrace)?;
@@ -653,9 +653,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             let ret = p.s(S::Return { value: Some(err) }, body_loc);
             stmts.push(p.s(
                 S::If {
-                    test_: test,
+                    test: test,
                     yes: ret,
                     no: None,
+                    else_loc: bun_ast::Loc::EMPTY,
                 },
                 body_loc,
             ));
@@ -762,9 +763,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let ret = p.s(S::Return { value: Some(err) }, floc);
                 stmts.push(p.s(
                     S::If {
-                        test_: test,
+                        test: test,
                         yes: ret,
                         no: None,
+                        else_loc: bun_ast::Loc::EMPTY,
                     },
                     floc,
                 ));
@@ -986,7 +988,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             ),
             _ if type_name.first().is_some_and(|c| c.is_ascii_uppercase()) => {
                 // Capitalized → nested model reference: `TypeName.parse(f).tag !== "Ok"`.
-                let r = p.store_name_in_ref(type_name)?;
+                let r = p.store_name_in_ref(type_name);
                 let type_id = p.new_expr(E::Identifier::init(r), loc);
                 let parse_dot = p.sx_dot(type_id, b"parse", loc);
                 let parse_call = p.sx_call1(parse_dot, field_access, loc);
@@ -1373,9 +1375,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             ),
             _ if type_name.first().is_some_and(|c| c.is_ascii_uppercase()) => {
                 // Nested model reference → `<TypeName>.schema`.
-                let r = p
-                    .store_name_in_ref(type_name)
-                    .unwrap_or(js_ast::base::Ref::NONE);
+                let r = p.store_name_in_ref(type_name);
                 let id = p.new_expr(E::Identifier::init(r), loc);
                 p.sx_dot(id, b"schema", loc)
             }

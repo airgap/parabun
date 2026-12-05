@@ -532,6 +532,8 @@ impl<'a> Converter<'a, '_> {
                 has_rest_arg,
                 prefer_expr,
                 has_react_hooks_suppression: false,
+                is_pure: false,
+                is_para_fusion_iife: false,
             })
         })
     }

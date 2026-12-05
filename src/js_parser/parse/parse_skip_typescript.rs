@@ -1352,7 +1352,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         self.lexer.expect(T::TEquals)?;
         // Parabun (LYK-814): `type Name = { … }` object aliases capture their
         // shape for `::` inline validation, same as interfaces.
-        if opts.is_module_scope && self.lexer.token == T::TOpenBrace {
+        if opts.scope.is_module() && self.lexer.token == T::TOpenBrace {
             let snap = self.lexer.snapshot();
             if let Some(fields) = self.capture_ts_object_fields()? {
                 // Only a *single* object literal is capturable — if a union /
@@ -1428,7 +1428,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // `(arg:: ThisIface)` marker can emit inline typeof checks. `extends`/
         // `implements` interfaces aren't capturable — they fall back to
         // `Type.parse` (the registry simply has no entry).
-        if !had_heritage && opts.is_module_scope {
+        if !had_heritage && opts.scope.is_module() {
             let snap = self.lexer.snapshot();
             if let Some(fields) = self.capture_ts_object_fields()? {
                 self.para_ts_type_registry.insert(

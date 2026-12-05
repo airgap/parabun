@@ -309,7 +309,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 T::TNumericLiteral => {
                     let num = p.lexer.number;
                     p.lexer.next()?;
-                    p.new_expr(E::Number { value: num }, key_loc)
+                    p.new_expr(E::Number::new(num), key_loc)
                 }
                 _ => {
                     p.lexer.expect(T::TIdentifier)?;
@@ -911,7 +911,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
                 chain = p.new_expr(
                     E::If {
-                        test_: test,
+                        test: test,
                         yes: arms[i].result,
                         no: chain,
                     },
@@ -949,7 +949,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 i -= 1;
                 chain = p.new_expr(
                     E::If {
-                        test_: arms[i].test_expr.unwrap(),
+                        test: arms[i].test_expr.unwrap(),
                         yes: arms[i].result,
                         no: chain,
                     },
@@ -1263,6 +1263,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         target,
                         index,
                         optional_chain: ix.optional_chain,
+                        is_import_property_use: false,
                     },
                     loc,
                 )
@@ -1285,10 +1286,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 )
             }
             ExprData::EIf(f) => {
-                let test_ = Self::match_substitute_ident(p, f.test_, name, replacement)?;
+                let test = Self::match_substitute_ident(p, f.test, name, replacement)?;
                 let yes = Self::match_substitute_ident(p, f.yes, name, replacement)?;
                 let no = Self::match_substitute_ident(p, f.no, name, replacement)?;
-                p.new_expr(E::If { test_, yes, no }, loc)
+                p.new_expr(E::If { test, yes, no }, loc)
             }
             _ => return None,
         })
@@ -1343,10 +1344,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
             }
         }
-        let test_ = p.new_expr(E::Identifier::init(m_ref), m_loc);
+        let test = p.new_expr(E::Identifier::init(m_ref), m_loc);
         p.s(
             S::Switch {
-                test_,
+                test,
                 body_loc,
                 cases: bun_ast::StoreSlice::from_bump(cases),
             },
@@ -1393,7 +1394,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         );
         p.s(
             S::Switch {
-                test_: tag_dot,
+                test: tag_dot,
                 body_loc,
                 cases: bun_ast::StoreSlice::from_bump(cases),
             },
@@ -1446,7 +1447,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         if p.lexer.is_para && name == b"pure" && !p.lexer.has_newline_before {
             // `pure function ...`
             if p.lexer.token == T::TFunction {
-                let expr = p.parse_fn_expr(loc, false, bun_ast::Range::NONE)?;
+                let expr = p.parse_fn_expr(loc, false)?;
                 return p.enforce_purity_on_expr(expr);
             }
             // `pure x => ...` — single-param arrow (a bare `pure IDENT` is not
@@ -1463,7 +1464,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 && p.lexer.token == T::TLessThan
                 && (!p.is_jsx_enabled() || p.is_ts_arrow_fn_jsx()?)
             {
-                match p.try_skip_type_script_type_parameters_then_open_paren_with_backtracking() {
+                match p.try_skip_type_script_type_parameters_then_open_paren_with_backtracking()? {
                     SkipTypeParameterResult::DidNotSkipAnything => {}
                     result => {
                         p.lexer.next()?;
@@ -1520,7 +1521,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             _ => 2.0,
                         }
                     };
-                    let arity_expr = p.new_expr(E::Number { value: arity }, loc);
+                    let arity_expr = p.new_expr(E::Number::new(arity), loc);
                     return Ok(p.call_runtime(
                         loc,
                         b"__parabunMemo",

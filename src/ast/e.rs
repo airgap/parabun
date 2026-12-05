@@ -385,8 +385,8 @@ pub struct Arrow {
     /// See `flags::Function::HasReactHooksSuppression`.
     pub has_react_hooks_suppression: bool,
 }
-// The fourth bool fits in existing trailing padding.
-const _: () = assert!(core::mem::size_of::<Arrow>() == 32);
+// Parabun: `is_pure` and `is_para_fusion_iife` take the size past upstream's 32.
+const _: () = assert!(core::mem::size_of::<Arrow>() == 36);
 impl Arrow {
     pub const NOOP_RETURN_UNDEFINED: Arrow = Arrow {
         args: crate::StoreSlice::EMPTY,

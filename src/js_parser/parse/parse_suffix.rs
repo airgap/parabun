@@ -1633,6 +1633,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         target: new_target,
                         index: new_index,
                         optional_chain: idx.optional_chain,
+                        is_import_property_use: false,
                     },
                     expr.loc,
                 ))
@@ -1655,12 +1656,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 ))
             }
             ExprData::EIf(cond) => {
-                let new_test = Self::substitute_by_name(p, cond.test_, param_name, replacement)?;
+                let new_test = Self::substitute_by_name(p, cond.test, param_name, replacement)?;
                 let new_yes = Self::substitute_by_name(p, cond.yes, param_name, replacement)?;
                 let new_no = Self::substitute_by_name(p, cond.no, param_name, replacement)?;
                 Some(p.new_expr(
                     E::If {
-                        test_: new_test,
+                        test: new_test,
                         yes: new_yes,
                         no: new_no,
                     },
@@ -1814,7 +1815,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
     fn const_eval_to_expr(p: &mut Self, v: ConstValue<'a>, loc: bun_ast::Loc) -> Expr {
         match v {
-            ConstValue::Number(n) => p.new_expr(E::Number { value: n }, loc),
+            ConstValue::Number(n) => p.new_expr(E::Number::new(n), loc),
             ConstValue::Boolean(b) => p.new_expr(E::Boolean { value: b }, loc),
             ConstValue::Str(s) => p.new_expr(E::String::init(s), loc),
             ConstValue::Undef => p.new_expr(E::Undefined {}, loc),
@@ -1824,7 +1825,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
     fn eval_literal_expr(expr: Expr) -> Option<ConstValue<'a>> {
         match expr.data {
-            ExprData::ENumber(n) => Some(ConstValue::Number(n.value)),
+            ExprData::ENumber(n) => Some(ConstValue::Number(n.value())),
             ExprData::EBoolean(b) => Some(ConstValue::Boolean(b.value)),
             ExprData::EString(s) => {
                 if s.next.is_none() {
@@ -1837,11 +1838,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             ExprData::ENull(_) => Some(ConstValue::Nul),
             ExprData::EUnary(un) => match un.op {
                 OpCode::UnNeg => match un.value.data {
-                    ExprData::ENumber(n) => Some(ConstValue::Number(-n.value)),
+                    ExprData::ENumber(n) => Some(ConstValue::Number(-n.value())),
                     _ => None,
                 },
                 OpCode::UnPos => match un.value.data {
-                    ExprData::ENumber(n) => Some(ConstValue::Number(n.value)),
+                    ExprData::ENumber(n) => Some(ConstValue::Number(n.value())),
                     _ => None,
                 },
                 _ => None,
@@ -1857,7 +1858,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         param_val: ConstValue<'a>,
     ) -> Option<ConstValue<'a>> {
         match expr.data {
-            ExprData::ENumber(n) => Some(ConstValue::Number(n.value)),
+            ExprData::ENumber(n) => Some(ConstValue::Number(n.value())),
             ExprData::EBoolean(b) => Some(ConstValue::Boolean(b.value)),
             ExprData::EString(s) => {
                 if s.next.is_none() {
@@ -1967,7 +1968,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 None
             }
             ExprData::EIf(cond) => {
-                let t = Self::eval_const(p, cond.test_, param_name, param_val)?;
+                let t = Self::eval_const(p, cond.test, param_name, param_val)?;
                 if Self::const_bool_of(t) {
                     Self::eval_const(p, cond.yes, param_name, param_val)
                 } else {
@@ -2040,8 +2041,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let (ExprData::ENumber(lo_n), ExprData::ENumber(hi_n)) = (lo.data, hi.data) else {
                     return None;
                 };
-                let lo = lo_n.value;
-                let hi = hi_n.value;
+                let lo = lo_n.value();
+                let hi = hi_n.value();
                 if lo != lo.floor() || hi != hi.floor() {
                     return None;
                 }
@@ -2063,8 +2064,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let (ExprData::ENumber(lo_n), ExprData::ENumber(hi_n)) = (lo.data, hi.data) else {
                     return None;
                 };
-                let lo = lo_n.value;
-                let hi = hi_n.value;
+                let lo = lo_n.value();
+                let hi = hi_n.value();
                 if lo != lo.floor() || hi != hi.floor() {
                     return None;
                 }
@@ -2147,7 +2148,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         let ExprData::ENumber(n_expr) = step_info.fn_or_pred.data else {
                             return None;
                         };
-                        let n_f = n_expr.value;
+                        let n_f = n_expr.value();
                         if n_f != n_f.floor() || n_f < 0.0 {
                             return None;
                         }
@@ -2581,7 +2582,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // Init value per terminal.
         let acc_init: Expr = match terminal {
             StreamTerminal::Sum | StreamTerminal::Count => {
-                p.new_expr(E::Number { value: 0.0 }, body_loc)
+                p.new_expr(E::Number::new(0.0), body_loc)
             }
             StreamTerminal::ReduceCall { init, .. } => init,
             StreamTerminal::ForEach(_) => p.new_expr(E::Undefined {}, body_loc),
@@ -2593,19 +2594,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 body_loc,
             ),
             StreamTerminal::Find(_) => p.new_expr(E::Undefined {}, body_loc),
-            StreamTerminal::FindIndex(_) => p.new_expr(E::Number { value: -1.0 }, body_loc),
+            StreamTerminal::FindIndex(_) => p.new_expr(E::Number::new(-1.0), body_loc),
             StreamTerminal::Some(_) => p.new_expr(E::Boolean { value: false }, body_loc),
             StreamTerminal::Every(_) => p.new_expr(E::Boolean { value: true }, body_loc),
             StreamTerminal::Min => p.new_expr(
-                E::Number {
-                    value: f64::INFINITY,
-                },
+                E::Number::new(f64::INFINITY),
                 body_loc,
             ),
             StreamTerminal::Max => p.new_expr(
-                E::Number {
-                    value: f64::NEG_INFINITY,
-                },
+                E::Number::new(f64::NEG_INFINITY),
                 body_loc,
             ),
         };
@@ -2616,12 +2613,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let i_init_expr: Expr = if is_range {
             p.new_expr(E::Identifier::init(lo_ref), body_loc)
         } else {
-            p.new_expr(E::Number { value: 0.0 }, body_loc)
+            p.new_expr(E::Number::new(0.0), body_loc)
         };
         body_stmts.push(Self::build_let(p, i_ref, i_init_expr, body_loc));
         // let __pcN = 0; for each take step.
         for &take_ref in &take_refs {
-            let zero = p.new_expr(E::Number { value: 0.0 }, body_loc);
+            let zero = p.new_expr(E::Number::new(0.0), body_loc);
             body_stmts.push(Self::build_let(p, take_ref, zero, body_loc));
         }
         // let __pv;  (no initializer)
@@ -2655,6 +2652,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         target,
                         index,
                         optional_chain: None,
+                        is_import_property_use: false,
                     },
                     body_loc,
                 )
@@ -2743,9 +2741,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     let yes_stmt = p.s(S::Continue { label: None }, body_loc);
                     loop_stmts.push(p.s(
                         S::If {
-                            test_: not_expr,
+                            test: not_expr,
                             yes: yes_stmt,
                             no: None,
+                            else_loc: bun_ast::Loc::EMPTY,
                         },
                         body_loc,
                     ));
@@ -2765,9 +2764,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     let break_stmt = p.s(S::Break { label: None }, body_loc);
                     loop_stmts.push(p.s(
                         S::If {
-                            test_: test_expr,
+                            test: test_expr,
                             yes: break_stmt,
                             no: None,
+                            else_loc: bun_ast::Loc::EMPTY,
                         },
                         body_loc,
                     ));
@@ -2823,7 +2823,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
             StreamTerminal::Count => {
                 let l = p.new_expr(E::Identifier::init(acc_ref), body_loc);
-                let one = p.new_expr(E::Number { value: 1.0 }, body_loc);
+                let one = p.new_expr(E::Number::new(1.0), body_loc);
                 let add = p.new_expr(
                     E::Binary {
                         op: OpCode::BinAdd,
@@ -2945,18 +2945,20 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 );
                 loop_stmts.push(p.s(
                     S::If {
-                        test_: t1,
+                        test: t1,
                         yes: yes1,
                         no: None,
+                        else_loc: bun_ast::Loc::EMPTY,
                     },
                     body_loc,
                 ));
                 let brk = p.s(S::Break { label: None }, body_loc);
                 loop_stmts.push(p.s(
                     S::If {
-                        test_: t2,
+                        test: t2,
                         yes: brk,
                         no: None,
+                        else_loc: bun_ast::Loc::EMPTY,
                     },
                     body_loc,
                 ));
@@ -2983,18 +2985,20 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 );
                 loop_stmts.push(p.s(
                     S::If {
-                        test_: t1,
+                        test: t1,
                         yes: yes1,
                         no: None,
+                        else_loc: bun_ast::Loc::EMPTY,
                     },
                     body_loc,
                 ));
                 let brk = p.s(S::Break { label: None }, body_loc);
                 loop_stmts.push(p.s(
                     S::If {
-                        test_: t2,
+                        test: t2,
                         yes: brk,
                         no: None,
+                        else_loc: bun_ast::Loc::EMPTY,
                     },
                     body_loc,
                 ));
@@ -3021,18 +3025,20 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 );
                 loop_stmts.push(p.s(
                     S::If {
-                        test_: t1,
+                        test: t1,
                         yes: yes1,
                         no: None,
+                        else_loc: bun_ast::Loc::EMPTY,
                     },
                     body_loc,
                 ));
                 let brk = p.s(S::Break { label: None }, body_loc);
                 loop_stmts.push(p.s(
                     S::If {
-                        test_: t2,
+                        test: t2,
                         yes: brk,
                         no: None,
+                        else_loc: bun_ast::Loc::EMPTY,
                     },
                     body_loc,
                 ));
@@ -3075,18 +3081,20 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 );
                 loop_stmts.push(p.s(
                     S::If {
-                        test_: t1,
+                        test: t1,
                         yes: yes1,
                         no: None,
+                        else_loc: bun_ast::Loc::EMPTY,
                     },
                     body_loc,
                 ));
                 let brk = p.s(S::Break { label: None }, body_loc);
                 loop_stmts.push(p.s(
                     S::If {
-                        test_: t2,
+                        test: t2,
                         yes: brk,
                         no: None,
+                        else_loc: bun_ast::Loc::EMPTY,
                     },
                     body_loc,
                 ));
@@ -3121,9 +3129,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 );
                 loop_stmts.push(p.s(
                     S::If {
-                        test_: cmp,
+                        test: cmp,
                         yes: yes1,
                         no: None,
+                        else_loc: bun_ast::Loc::EMPTY,
                     },
                     body_loc,
                 ));
@@ -3158,9 +3167,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 );
                 loop_stmts.push(p.s(
                     S::If {
-                        test_: cmp,
+                        test: cmp,
                         yes: yes1,
                         no: None,
+                        else_loc: bun_ast::Loc::EMPTY,
                     },
                     body_loc,
                 ));
@@ -3235,7 +3245,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         body_stmts.push(p.s(
             S::For {
                 init: None,
-                test_: Some(for_test),
+                test: Some(for_test),
                 update: Some(for_update),
                 body: for_body,
             },
@@ -3593,7 +3603,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     || n.args.iter().any(|a| Self::contains_free_underscore(p, a))
             }
             ExprData::EIf(f) => {
-                Self::contains_free_underscore(p, &f.test_)
+                Self::contains_free_underscore(p, &f.test)
                     || Self::contains_free_underscore(p, &f.yes)
                     || Self::contains_free_underscore(p, &f.no)
             }
@@ -3664,6 +3674,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         target,
                         index,
                         optional_chain: ix.optional_chain,
+                        is_import_property_use: false,
                     },
                     loc,
                 )
@@ -3702,10 +3713,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 )
             }
             ExprData::EIf(f) => {
-                let test_ = Self::substitute_free_underscore(p, f.test_, repl)?;
+                let test = Self::substitute_free_underscore(p, f.test, repl)?;
                 let yes = Self::substitute_free_underscore(p, f.yes, repl)?;
                 let no = Self::substitute_free_underscore(p, f.no, repl)?;
-                p.new_expr(E::If { test_, yes, no }, loc)
+                p.new_expr(E::If { test, yes, no }, loc)
             }
             ExprData::ESpread(s) => {
                 let value = Self::substitute_free_underscore(p, s.value, repl)?;
@@ -3914,7 +3925,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             op_loc,
         );
 
-        let require_ref = p.store_name_in_ref(b"require")?;
+        let require_ref = p.store_name_in_ref(b"require");
         let require_ident = p.new_expr(E::Identifier::init(require_ref), op_loc);
         let pkg = p.new_expr(E::EString::init(b"@lyku/para-signals"), op_loc);
         let require_call = p.new_expr(
@@ -3975,7 +3986,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 op_loc,
                 b"`~>` requires an assignable target on the right" as &[u8],
             );
-            return Err(err!("SyntaxError"));
+            return Err(crate::Error::SyntaxError);
         }
         let lhs = *left;
         let assign = p.new_expr(
@@ -4007,9 +4018,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 );
                 p.s(
                     S::If {
-                        test_: cond,
+                        test: cond,
                         yes: assign_stmt,
                         no: None,
+                        else_loc: bun_ast::Loc::EMPTY,
                     },
                     body_loc,
                 )
@@ -4056,7 +4068,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 op_loc,
                 b"`->` requires a callable target on the right" as &[u8],
             );
-            return Err(err!("SyntaxError"));
+            return Err(crate::Error::SyntaxError);
         }
         let lhs = *left;
         let call = p.new_expr(
@@ -4087,9 +4099,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 );
                 p.s(
                     S::If {
-                        test_: cond,
+                        test: cond,
                         yes: call_stmt,
                         no: None,
+                        else_loc: bun_ast::Loc::EMPTY,
                     },
                     body_loc,
                 )

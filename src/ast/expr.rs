@@ -1425,8 +1425,9 @@ const _: () = assert!(core::mem::size_of::<E::NewTarget>() <= 8);
 const _: () = assert!(core::mem::size_of::<StoreRef<E::Binary>>() == core::mem::size_of::<usize>());
 // Heap-payload shrinks unlocked by the 12-byte StoreSlice<T>:
 const _: () = assert!(core::mem::size_of::<crate::G::FnBody>() == 16);
-const _: () = assert!(core::mem::size_of::<E::Arrow>() <= 32);
-const _: () = assert!(core::mem::size_of::<crate::S::Block>() == 16);
+// Parabun: E::Arrow carries two more flags and S::Block `is_transparent`.
+const _: () = assert!(core::mem::size_of::<E::Arrow>() <= 36);
+const _: () = assert!(core::mem::size_of::<crate::S::Block>() == 20);
 
 // Field-style accessors (`data.e_string()`, `data.e_object()`). The match arms
 // in this file use these heavily; keeping them as inherent methods avoids
