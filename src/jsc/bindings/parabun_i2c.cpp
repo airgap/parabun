@@ -167,8 +167,8 @@ JSC_DEFINE_HOST_FUNCTION(functionBusInfo,
     }
     String pathStr = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    auto utf8 = pathStr.utf8();
-    int fd = ::open(utf8.data(), O_RDWR | O_CLOEXEC);
+    auto utf8 = makeUTF8CString(pathStr);
+    int fd = ::open(utf8.legacyCStringPointer(), O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         throwErrno(globalObject, scope, "busInfo");
         return {};
@@ -182,8 +182,8 @@ JSC_DEFINE_HOST_FUNCTION(functionBusInfo,
     ::close(fd);
 
     // Look up basename for sysfs name lookup.
-    const char* slash = std::strrchr(utf8.data(), '/');
-    const char* base = slash ? slash + 1 : utf8.data();
+    const char* slash = std::strrchr(utf8.legacyCStringPointer(), '/');
+    const char* base = slash ? slash + 1 : utf8.legacyCStringPointer();
     std::string name = readBusName(base);
 
     JSObject* o = constructEmptyObject(globalObject, globalObject->objectPrototype());
@@ -212,8 +212,8 @@ JSC_DEFINE_HOST_FUNCTION(functionOpenBus,
     }
     String pathStr = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    auto utf8 = pathStr.utf8();
-    int fd = ::open(utf8.data(), O_RDWR | O_CLOEXEC);
+    auto utf8 = makeUTF8CString(pathStr);
+    int fd = ::open(utf8.legacyCStringPointer(), O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         throwErrno(globalObject, scope, "openBus");
         return {};

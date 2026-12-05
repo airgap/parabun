@@ -3607,7 +3607,7 @@ JSC_DEFINE_CUSTOM_GETTER(webStorageGlobalGetter,
     // sessionStorage instance) that goes with it, even when read from another realm.
     auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(JSValue::decode(thisValue));
 
-    JSValue webstorage = globalObject->internalModuleRegistry()->requireId(globalObject, vm, InternalModuleRegistry::InternalWebstorage);
+    JSValue webstorage = BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalWebstorage, "Startup");
     RETURN_IF_EXCEPTION(scope, {});
     JSValue value = webstorage.getObject()->get(globalObject, name);
     RETURN_IF_EXCEPTION(scope, {});

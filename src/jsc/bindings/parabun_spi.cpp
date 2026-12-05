@@ -153,8 +153,8 @@ JSC_DEFINE_HOST_FUNCTION(functionSpiOpenDevice,
     uint32_t speedHz = callFrame->argument(3).toUInt32(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
-    auto utf8 = pathStr.utf8();
-    int fd = ::open(utf8.data(), O_RDWR | O_CLOEXEC);
+    auto utf8 = makeUTF8CString(pathStr);
+    int fd = ::open(utf8.legacyCStringPointer(), O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         throwErrno(globalObject, scope, "openDevice");
         return {};

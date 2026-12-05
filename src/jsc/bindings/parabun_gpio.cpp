@@ -145,8 +145,8 @@ JSC_DEFINE_HOST_FUNCTION(functionOpenChip,
     }
     String pathStr = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    auto utf8 = pathStr.utf8();
-    int fd = ::open(utf8.data(), O_RDWR | O_CLOEXEC);
+    auto utf8 = makeUTF8CString(pathStr);
+    int fd = ::open(utf8.legacyCStringPointer(), O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         throwErrno(globalObject, scope, "openChip");
         return {};
@@ -182,8 +182,8 @@ JSC_DEFINE_HOST_FUNCTION(functionChipInfo,
     }
     String pathStr = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    auto utf8 = pathStr.utf8();
-    int fd = ::open(utf8.data(), O_RDONLY | O_CLOEXEC);
+    auto utf8 = makeUTF8CString(pathStr);
+    int fd = ::open(utf8.legacyCStringPointer(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         throwErrno(globalObject, scope, "chipInfo");
         return {};

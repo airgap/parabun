@@ -299,7 +299,7 @@ JSC_DEFINE_HOST_FUNCTION(functionOpenCapture,
     unsigned int bufPeriods = callFrame->argument(4).toUInt32(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
-    auto* p = openPcm(globalObject, scope, dev.utf8().data(),
+    auto* p = openPcm(globalObject, scope, makeUTF8CString(dev).legacyCStringPointer(),
         SND_PCM_STREAM_CAPTURE, rate, channels, period, bufPeriods);
     if (!p) return {};
 
@@ -334,7 +334,7 @@ JSC_DEFINE_HOST_FUNCTION(functionOpenPlayback,
     unsigned int bufPeriods = callFrame->argument(4).toUInt32(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
-    auto* p = openPcm(globalObject, scope, dev.utf8().data(),
+    auto* p = openPcm(globalObject, scope, makeUTF8CString(dev).legacyCStringPointer(),
         SND_PCM_STREAM_PLAYBACK, rate, channels, period, bufPeriods);
     if (!p) return {};
 

@@ -250,8 +250,8 @@ JSC_DEFINE_HOST_FUNCTION(functionQueryFormats,
     RETURN_IF_EXCEPTION(scope, {});
 
 #if defined(__linux__)
-    auto pathUtf8 = pathStr.utf8();
-    int fd = ::open(pathUtf8.data(), O_RDWR | O_NONBLOCK);
+    auto pathUtf8 = makeUTF8CString(pathStr);
+    int fd = ::open(pathUtf8.legacyCStringPointer(), O_RDWR | O_NONBLOCK);
     if (fd < 0) {
         throwTypeError(globalObject, scope,
             makeString("queryFormats: cannot open "_s, pathStr,
@@ -343,7 +343,7 @@ JSC_DEFINE_HOST_FUNCTION(functionOpenDevice,
     if (bufCount < 2) bufCount = 2;
     if (bufCount > 16) bufCount = 16;
 
-    uint32_t fourcc = fourccFromString(fmtStr.utf8().data());
+    uint32_t fourcc = fourccFromString(makeUTF8CString(fmtStr).legacyCStringPointer());
     if (!fourcc) {
         throwTypeError(globalObject, scope,
             makeString("openDevice: unknown format "_s, fmtStr,
@@ -351,8 +351,8 @@ JSC_DEFINE_HOST_FUNCTION(functionOpenDevice,
         return {};
     }
 
-    auto pathUtf8 = pathStr.utf8();
-    int fd = ::open(pathUtf8.data(), O_RDWR);
+    auto pathUtf8 = makeUTF8CString(pathStr);
+    int fd = ::open(pathUtf8.legacyCStringPointer(), O_RDWR);
     if (fd < 0) {
         throwTypeError(globalObject, scope,
             makeString("openDevice: open("_s, pathStr, "): "_s,

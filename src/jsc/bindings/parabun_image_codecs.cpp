@@ -34,10 +34,10 @@
 #include <vector>
 
 // ─── SIMD intrinsics for the per-pixel hot path ───────────────────────────
-// We rely on -march=haswell or better on x86 (AVX2 + FMA). On ARM64 NEON
-// is part of the base ISA. The fallback path is the scalar code, which
-// also still runs on hosts where neither is set.
-#if defined(__x86_64__) || defined(_M_X64)
+// The x86 path needs AVX2 + FMA at compile time (-march=haswell or better).
+// Upstream's x64 build is baseline-only (-march=nehalem), so that build takes
+// the scalar path. On ARM64 NEON is part of the base ISA.
+#if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #define PB_HAVE_X86_SIMD 1
 #elif defined(__aarch64__) || defined(_M_ARM64)
@@ -1827,11 +1827,11 @@ JSC_DEFINE_HOST_FUNCTION(functionEncode,
         throwTypeError(globalObject, scope, "parabun:image.encode: opts.format must be \"jpeg\" or \"png\""_s);
         return {};
     }
-    auto formatStr = formatVal.toWTFString(globalObject).utf8();
+    auto formatStr = makeUTF8CString(formatVal.toWTFString(globalObject));
     RETURN_IF_EXCEPTION(scope, {});
-    bool isJpeg = std::strcmp(formatStr.data(), "jpeg") == 0;
-    bool isPng = std::strcmp(formatStr.data(), "png") == 0;
-    bool isWebp = std::strcmp(formatStr.data(), "webp") == 0;
+    bool isJpeg = std::strcmp(formatStr.legacyCStringPointer(), "jpeg") == 0;
+    bool isPng = std::strcmp(formatStr.legacyCStringPointer(), "png") == 0;
+    bool isWebp = std::strcmp(formatStr.legacyCStringPointer(), "webp") == 0;
     if (!isJpeg && !isPng && !isWebp) {
         throwTypeError(globalObject, scope, makeString("parabun:image.encode: unknown format "_s, formatVal.toWTFString(globalObject)));
         return {};
@@ -1970,11 +1970,11 @@ JSC_DEFINE_HOST_FUNCTION(functionResize,
     RETURN_IF_EXCEPTION(scope, {});
     bool useLanczos = false;
     if (kernelVal.isString()) {
-        auto kStr = kernelVal.toWTFString(globalObject).utf8();
+        auto kStr = makeUTF8CString(kernelVal.toWTFString(globalObject));
         RETURN_IF_EXCEPTION(scope, {});
-        if (std::strcmp(kStr.data(), "lanczos") == 0) {
+        if (std::strcmp(kStr.legacyCStringPointer(), "lanczos") == 0) {
             useLanczos = true;
-        } else if (std::strcmp(kStr.data(), "bilinear") != 0) {
+        } else if (std::strcmp(kStr.legacyCStringPointer(), "bilinear") != 0) {
             throwTypeError(globalObject, scope, "parabun:image.resize: opts.kernel must be \"bilinear\" or \"lanczos\""_s);
             return {};
         }
@@ -2374,10 +2374,10 @@ JSC_DEFINE_HOST_FUNCTION(functionFlip,
         throwTypeError(globalObject, scope, "parabun:image.flip: opts.axis must be \"horizontal\" or \"vertical\""_s);
         return {};
     }
-    auto axisStr = axisVal.toWTFString(globalObject).utf8();
+    auto axisStr = makeUTF8CString(axisVal.toWTFString(globalObject));
     RETURN_IF_EXCEPTION(scope, {});
-    const bool isHorizontal = std::strcmp(axisStr.data(), "horizontal") == 0;
-    const bool isVertical = std::strcmp(axisStr.data(), "vertical") == 0;
+    const bool isHorizontal = std::strcmp(axisStr.legacyCStringPointer(), "horizontal") == 0;
+    const bool isVertical = std::strcmp(axisStr.legacyCStringPointer(), "vertical") == 0;
     if (!isHorizontal && !isVertical) {
         throwTypeError(globalObject, scope, "parabun:image.flip: opts.axis must be \"horizontal\" or \"vertical\""_s);
         return {};
@@ -3176,8 +3176,8 @@ bool applyPipelineOp(
         std::strncpy(outErr, "pipeline op missing 'kind'", outErrLen - 1);
         return false;
     }
-    auto kindStr = kindVal.toWTFString(globalObject).utf8();
-    const char* kind = kindStr.data();
+    auto kindStr = makeUTF8CString(kindVal.toWTFString(globalObject));
+    const char* kind = kindStr.legacyCStringPointer();
 
     if (std::strcmp(kind, "resize") == 0) {
         const int32_t dw = static_cast<int32_t>(getNumOpt(globalObject, op, "width"_s, 0));
@@ -3437,8 +3437,8 @@ JSC_DEFINE_HOST_FUNCTION(functionRunPipeline,
         throwTypeError(globalObject, scope, "parabun:image.pipeline: out.format is required"_s);
         return {};
     }
-    auto outFormatStr = formatVal.toWTFString(globalObject).utf8();
-    const char* outFormat = outFormatStr.data();
+    auto outFormatStr = makeUTF8CString(formatVal.toWTFString(globalObject));
+    const char* outFormat = outFormatStr.legacyCStringPointer();
     int quality = 85;
     JSValue qVal = outOpts->get(globalObject, JSC::Identifier::fromString(vm, "quality"_s));
     RETURN_IF_EXCEPTION(scope, {});
