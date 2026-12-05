@@ -330,11 +330,11 @@ for (const scenario of [
         expect(exitCode).toBe(1);
         expect(await Bun.file(join(dir, "bun.lock")).text()).toBe(initialLock);
       } else {
-        expect(stdout, stderr).toContain("Saved bun.lock");
+        expect(stderr).not.toContain("error:");
         expect(requests).toEqual([]);
+        // A frozen install that succeeds leaves bun.lock byte-identical, so `floating` stays at 1.0.0.
+        expect(await Bun.file(join(dir, "bun.lock")).text()).toBe(initialLock);
         expect(exitCode).toBe(0);
-        const lock = Bun.JSONC.parse(await Bun.file(join(dir, "bun.lock")).text());
-        expect(lock.packages.floating[0]).toBe("floating@1.0.0");
       }
     } finally {
       registry.stop(true);
