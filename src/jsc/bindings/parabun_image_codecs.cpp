@@ -147,21 +147,18 @@ extern "C" void jpegErrorExit(j_common_ptr cinfo)
 // truncated streams.
 extern "C" void jpegOutputMessage(j_common_ptr) {}
 
-bool decodeJpegBytes(
+// The libjpeg state belongs to the caller. An automatic object of the frame
+// that calls setjmp is indeterminate after longjmp if it changed in between,
+// and with LTO inlining jpeg_destroy the optimizer deleted the recovery branch
+// that read `cinfo` there (decode of a malformed JPEG then never returned).
+NEVER_INLINE static bool decodeJpegInto(
+    struct jpeg_decompress_struct& cinfo, JpegError& jerr,
     const uint8_t* bytes, size_t len,
     std::vector<uint8_t>& outData,
     uint32_t& outWidth, uint32_t& outHeight, uint32_t& outChannels,
     char* outErr, size_t outErrLen)
 {
-    struct jpeg_decompress_struct cinfo;
-    JpegError jerr;
-    cinfo.err = jpeg_std_error(&jerr.pub);
-    jerr.pub.error_exit = jpegErrorExit;
-    jerr.pub.output_message = jpegOutputMessage;
-    jerr.message[0] = '\0';
-
     if (setjmp(jerr.jbuf)) {
-        jpeg_destroy_decompress(&cinfo);
         std::strncpy(outErr, jerr.message[0] ? jerr.message : "JPEG decode failed", outErrLen - 1);
         outErr[outErrLen - 1] = '\0';
         return false;
@@ -170,7 +167,6 @@ bool decodeJpegBytes(
     jpeg_create_decompress(&cinfo);
     jpeg_mem_src(&cinfo, bytes, len);
     if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
-        jpeg_destroy_decompress(&cinfo);
         std::strncpy(outErr, "not a JPEG", outErrLen - 1);
         return false;
     }
@@ -192,8 +188,25 @@ bool decodeJpegBytes(
     }
 
     jpeg_finish_decompress(&cinfo);
-    jpeg_destroy_decompress(&cinfo);
     return true;
+}
+
+bool decodeJpegBytes(
+    const uint8_t* bytes, size_t len,
+    std::vector<uint8_t>& outData,
+    uint32_t& outWidth, uint32_t& outHeight, uint32_t& outChannels,
+    char* outErr, size_t outErrLen)
+{
+    struct jpeg_decompress_struct cinfo;
+    JpegError jerr;
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = jpegErrorExit;
+    jerr.pub.output_message = jpegOutputMessage;
+    jerr.message[0] = '\0';
+
+    const bool ok = decodeJpegInto(cinfo, jerr, bytes, len, outData, outWidth, outHeight, outChannels, outErr, outErrLen);
+    jpeg_destroy_decompress(&cinfo);
+    return ok;
 }
 
 // ─── PNG decode ────────────────────────────────────────────────────────────
@@ -370,36 +383,23 @@ bool decodeWebPBytes(
 // Output is RGB only; encoders that need RGBA input get the alpha channel
 // silently dropped (JPEG has no alpha). Quality clamped to [1, 100].
 
-bool encodeJpegBytes(
+// Same ownership rule as decodeJpegInto: everything read after the longjmp
+// (`cinfo`, `jerr`, the output buffer) is the caller's.
+NEVER_INLINE static bool encodeJpegInto(
+    struct jpeg_compress_struct& cinfo, JpegError& jerr,
+    unsigned char** outBuf, unsigned long* outBufLen,
     const uint8_t* pixels, uint32_t width, uint32_t height, uint32_t channels,
-    int quality, std::vector<uint8_t>& outData,
-    char* outErr, size_t outErrLen)
+    int quality, char* outErr, size_t outErrLen)
 {
-    if (channels != 3 && channels != 4) {
-        std::snprintf(outErr, outErrLen, "JPEG encode requires 3- or 4-channel input, got %u", channels);
-        return false;
-    }
-    struct jpeg_compress_struct cinfo;
-    JpegError jerr;
-    cinfo.err = jpeg_std_error(&jerr.pub);
-    jerr.pub.error_exit = jpegErrorExit;
-    jerr.pub.output_message = jpegOutputMessage;
-    jerr.message[0] = '\0';
-
-    unsigned char* outBuf = nullptr;
-    unsigned long outBufLen = 0;
-
     if (setjmp(jerr.jbuf)) {
-        if (outBuf) std::free(outBuf);
-        jpeg_destroy_compress(&cinfo);
         std::strncpy(outErr, jerr.message[0] ? jerr.message : "JPEG encode failed", outErrLen - 1);
         outErr[outErrLen - 1] = '\0';
         return false;
     }
 
     jpeg_create_compress(&cinfo);
-    // jpeg_mem_dest mallocs and grows outBuf; we copy out and free below.
-    jpeg_mem_dest(&cinfo, &outBuf, &outBufLen);
+    // jpeg_mem_dest mallocs and grows outBuf; the caller copies out and frees.
+    jpeg_mem_dest(&cinfo, outBuf, outBufLen);
     cinfo.image_width = width;
     cinfo.image_height = height;
     // libjpeg-turbo extension: JCS_EXT_RGBA accepts 4-byte RGBA scanlines
@@ -432,10 +432,33 @@ bool encodeJpegBytes(
     }
 
     jpeg_finish_compress(&cinfo);
-    outData.assign(outBuf, outBuf + outBufLen);
+    return true;
+}
+
+bool encodeJpegBytes(
+    const uint8_t* pixels, uint32_t width, uint32_t height, uint32_t channels,
+    int quality, std::vector<uint8_t>& outData,
+    char* outErr, size_t outErrLen)
+{
+    if (channels != 3 && channels != 4) {
+        std::snprintf(outErr, outErrLen, "JPEG encode requires 3- or 4-channel input, got %u", channels);
+        return false;
+    }
+    struct jpeg_compress_struct cinfo;
+    JpegError jerr;
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = jpegErrorExit;
+    jerr.pub.output_message = jpegOutputMessage;
+    jerr.message[0] = '\0';
+
+    unsigned char* outBuf = nullptr;
+    unsigned long outBufLen = 0;
+
+    const bool ok = encodeJpegInto(cinfo, jerr, &outBuf, &outBufLen, pixels, width, height, channels, quality, outErr, outErrLen);
+    if (ok) outData.assign(outBuf, outBuf + outBufLen);
     std::free(outBuf);
     jpeg_destroy_compress(&cinfo);
-    return true;
+    return ok;
 }
 
 // ─── WebP encode ───────────────────────────────────────────────────────────
