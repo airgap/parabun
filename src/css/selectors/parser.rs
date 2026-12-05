@@ -1,4 +1,4 @@
-//! CSS selector parser — ported from `src/css/selectors/parser.zig`.
+//! CSS selector parser.
 //! Originally derived from servo/lightningcss selector parsing.
 
 use core::fmt;
@@ -6,8 +6,7 @@ use core::fmt;
 use bun_alloc::{Arena as Bump, ArenaPtr};
 use bun_core::strings;
 use bun_css as css;
-use bun_css::css_values::ident::{CustomIdent, Ident};
-use bun_css::selector::serialize;
+use bun_css::css_values::ident::{CustomIdent, Ident, IdentOrRef};
 use bun_css::{
     CSSStringFns, IdentFns, Parser as CssParser, ParserOptions, PrintErr, Printer, SmallList,
     Token, TokenList,
@@ -18,27 +17,11 @@ use super::impl_;
 
 use super::builder::SelectorBuilder;
 
-pub use bun_css::Printer as PrinterRe; // re-export parity (Printer/PrintErr were `pub const` aliases)
-
 /// `css::Result<T>` — the CSS parser result type (`Ok(T)` / `Err(css::ParseError)`).
-type CResult<T> = css::Result<T>;
-
-// TODO(port): arena lifetimes. The Zig code threads `parser.arena` / `input.arena()`
-// (a bump arena) through every allocation. The Rust port uses `Vec`/`Box` and a `Str` alias for
-// source-borrowed byte slices; re-thread `'bump` and switch to
-// `bun_alloc::ArenaVec<'bump, T>` / `&'bump [u8]` per PORTING.md §Allocators (AST crates).
-// PERF(port): was arena bulk-free — profile if it shows up on a hot path.
-//
-// NOTE: `Str` is `&'static [u8]` here (not `crate::Str = *const [u8]`) to match
-// `crate::Token`'s payload shape (`Token::Ident(&'static [u8])` etc.) — every
-// `Str` in this module originates from a token slice. The `'static` is a
-// placeholder for the tokenizer source lifetime; it widens to `&'bump
-// [u8]` once `Parser<'bump>` threads the arena lifetime.
-type Str = &'static [u8]; // arena-backed `[]const u8` source slice
+type CResult<'bump, T> = css::Result<'bump, T>;
 
 // ─── Protocol traits ─────────────────────────────────────────────────────────
-// Zig's `implementEql` / `implementHash` / `implementDeepClone` are comptime
-// field/variant reflection over `@typeInfo(T)` — in Rust this is the body of
+// `eql` / `hash` / `deep_clone` are field/variant reflection, provided by
 // `#[derive(CssEql, CssHash, DeepClone)]` (`bun_css_derive`). Non-generic
 // grammar types below carry the derive directly; the `<Impl: SelectorImpl>`-
 // generic types hand-write bodies (the derive's `where Impl: CssEql` bound is
@@ -48,37 +31,12 @@ type Str = &'static [u8]; // arena-backed `[]const u8` source slice
 // is `Vec<_, ArenaPtr>` and clones into the *source* allocator (intra-arena only).
 use css::generics::{CssEql, CssHash};
 
-/// Drain a `SmallList<T, N>` into a `Box<[T]>`. `SmallList` has no `into_vec`;
-/// this bitwise-moves each element out and `set_len(0)`s the source so its
-/// `Drop` doesn't double-free. Mirrors Zig `toOwnedSlice`.
-fn small_list_into_box<T, const N: usize>(mut sl: SmallList<T, N>) -> Box<[T]> {
-    let len = sl.len() as usize;
-    let mut v: Vec<T> = Vec::with_capacity(len);
-    {
-        let src = sl.slice();
-        for i in 0..len {
-            // SAFETY: each index is read exactly once; `set_len(0)` below
-            // prevents `SmallList::drop` from re-dropping the moved elements.
-            unsafe { v.push(core::ptr::read(src.get_unchecked(i))) };
-        }
-    }
-    sl.set_len(0);
-    v.into_boxed_slice()
-}
-
 /// Allocate an ASCII-lowercased copy of `name` in the parse-session bump arena.
-/// Zig used `parser.arena().alloc(u8, n)` (the bump arena owns the buffer
-/// for the parse session and frees it on arena reset). Returns a raw arena
-/// pointer (`*const [u8]`) — `Ident.v`'s field type — so we don't fabricate a
-/// `'static` lifetime (PORTING.md §Forbidden: never `Box::leak` to satisfy
-/// `&'static`). Re-threading `&'bump Bump` would widen `Ident.v` to
-/// `&'bump [u8]`.
-// PERF(port): was arena alloc — profile if it shows up on a hot path.
 #[inline]
-fn arena_lowercase(bump: &Bump, name: &[u8]) -> *const [u8] {
+fn arena_lowercase<'bump>(bump: &'bump Bump, name: &[u8]) -> &'bump [u8] {
     let buf = bump.alloc_slice_fill_copy(name.len(), 0u8);
     let _ = strings::copy_lowercase(name, buf);
-    std::ptr::from_ref::<[u8]>(buf)
+    buf
 }
 
 // ─── selector-slice protocol helpers ─────────────────────────────────────────
@@ -87,64 +45,45 @@ fn arena_lowercase(bump: &Bump, name: &[u8]) -> *const [u8] {
 // Hoisted as free fns so the hand-written `eql`/`hash`/`deep_clone` bodies
 // below stay small.
 #[inline]
-fn eql_selector_slice<Impl: BunSelectorImpl>(
-    a: &[GenericSelector<Impl>],
-    b: &[GenericSelector<Impl>],
+fn eql_selector_slice<'bump, Impl: BunSelectorImpl<'bump>>(
+    a: &[GenericSelector<'bump, Impl>],
+    b: &[GenericSelector<'bump, Impl>],
 ) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(l, r)| l.eql(r))
 }
 #[inline]
-fn hash_selector_slice<Impl: BunSelectorImpl>(s: &[GenericSelector<Impl>], hasher: &mut Wyhash) {
+fn hash_selector_slice<'bump, Impl: BunSelectorImpl<'bump>>(
+    s: &[GenericSelector<'bump, Impl>],
+    hasher: &mut Wyhash,
+) {
     for sel in s {
         sel.hash(hasher);
     }
 }
 #[inline]
-fn deep_clone_selector_slice<Impl: BunSelectorImpl>(
-    s: &[GenericSelector<Impl>],
-) -> Box<[GenericSelector<Impl>]> {
+fn deep_clone_selector_slice<'bump, Impl: BunSelectorImpl<'bump>>(
+    s: &[GenericSelector<'bump, Impl>],
+) -> Box<[GenericSelector<'bump, Impl>]> {
     s.iter().map(|sel| sel.deep_clone()).collect()
 }
 
 /// Instantiation of generic selector structs using our implementation of the `SelectorImpl` trait.
-pub type Component = GenericComponent<impl_::Selectors>;
-pub type Selector = GenericSelector<impl_::Selectors>;
-pub type SelectorList = GenericSelectorList<impl_::Selectors>;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ToCssCtx {
-    Lightning,
-    Servo,
-}
+pub type Component<'bump> = GenericComponent<'bump, impl_::Selectors>;
+pub type Selector<'bump> = GenericSelector<'bump, impl_::Selectors>;
+pub type SelectorList<'bump> = GenericSelectorList<'bump, impl_::Selectors>;
 
 /// The definition of whitespace per CSS Selectors Level 3 § 4.
-pub const SELECTOR_WHITESPACE: &[u8] = &[b' ', b'\t', b'\n', b'\r', 0x0C];
+pub(crate) const SELECTOR_WHITESPACE: &[u8] = &[b' ', b'\t', b'\n', b'\r', 0x0C];
 
-/// Compile-time check that `T` satisfies the `SelectorImpl` trait shape.
-/// In Rust this is expressed as a trait bound; this fn is kept for diff parity.
-pub fn valid_selector_impl<T: SelectorImpl>() {
-    // Zig used `_ = T.SelectorImpl.X;` to force decl resolution; in Rust the trait
-    // bound `T: SelectorImpl` is the check.
-}
-
-/// The `SelectorImpl` shape (Zig validated via `ValidSelectorImpl`). Implemented
+/// The `SelectorImpl` shape. Implemented
 /// by `impl_::Selectors` in `bun_css::selector::impl_`.
-// PORT NOTE: `PartialEq + Clone` bounds dropped — the concrete assoc types
-// (`values::ident::{Ident,IdentOrRef}`, `*const [u8]`) implement structural
-// equality via the `CssEql` protocol (`generics::implement_eql`), not
-// `core::cmp::PartialEq`. Every `eql`/`deep_clone`/`hash` callsite in this
-// module forwards through `css::implement_*` which bound on `CssEql`/
-// `DeepClone`/`CssHash`, so the std bounds were never load-bearing.
-pub trait SelectorImpl: Sized {
-    type ExtraMatchingData;
+pub trait SelectorImpl<'bump>: Sized {
     type AttrValue: Clone;
     type Identifier: Clone;
     type LocalIdentifier: Clone;
     type LocalName: Clone;
     type NamespaceUrl: Clone;
     type NamespacePrefix: Clone;
-    type BorrowedNamespaceUrl;
-    type BorrowedLocalName;
     type NonTSPseudoClass: Clone;
     type VendorPrefix: Clone;
     type PseudoElement: Clone;
@@ -152,27 +91,27 @@ pub trait SelectorImpl: Sized {
 
 /// Constrained `SelectorImpl` with the concrete assoc-type bundle Bun uses.
 ///
-/// PORT NOTE: in Zig the `parse_*` functions were `comptime Impl: type` generics
-/// but every body assumed the concrete `selector.impl.Selectors` shapes (it was
-/// the only instantiation). Rust can't see through the open `Impl::LocalName`
+/// Every `parse_*` body assumes the concrete `selector.impl.Selectors` shapes
+/// (the only instantiation). Rust can't see through the open `Impl::LocalName`
 /// to `Ident`, so the parse functions bound on this sub-trait instead — the
 /// associated-type equality clauses make `Impl::LocalName == Ident` etc.
 /// visible to the body without monomorphizing the signature.
-pub trait BunSelectorImpl:
+pub trait BunSelectorImpl<'bump>:
     SelectorImpl<
-        AttrValue = css::CSSString,
-        Identifier = Ident,
-        LocalIdentifier = css::css_values::ident::IdentOrRef,
-        LocalName = Ident,
-        NamespaceUrl = Str,
-        NamespacePrefix = Ident,
-        NonTSPseudoClass = PseudoClass,
-        PseudoElement = PseudoElement,
+        'bump,
+        AttrValue = css::CSSString<'bump>,
+        Identifier = Ident<'bump>,
+        LocalIdentifier = IdentOrRef<'bump>,
+        LocalName = Ident<'bump>,
+        NamespaceUrl = &'bump [u8],
+        NamespacePrefix = Ident<'bump>,
+        NonTSPseudoClass = PseudoClass<'bump>,
+        PseudoElement = PseudoElement<'bump>,
         VendorPrefix = css::VendorPrefix,
     >
 {
 }
-impl BunSelectorImpl for impl_::Selectors {}
+impl BunSelectorImpl<'_> for impl_::Selectors {}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // attrs
@@ -181,39 +120,38 @@ pub mod attrs {
     use super::*;
 
     #[derive(Clone)]
-    pub struct NamespaceUrl<Impl: SelectorImpl> {
-        pub prefix: Impl::NamespacePrefix,
-        pub url: Impl::NamespaceUrl,
+    pub struct NamespaceUrl<'bump, Impl: SelectorImpl<'bump>> {
+        pub(crate) prefix: Impl::NamespacePrefix,
+        pub(crate) url: Impl::NamespaceUrl,
     }
 
-    impl<Impl: BunSelectorImpl> NamespaceUrl<Impl> {
+    impl<'bump, Impl: BunSelectorImpl<'bump>> NamespaceUrl<'bump, Impl> {
         pub fn eql(&self, rhs: &Self) -> bool {
-            // `BunSelectorImpl` fixes `NamespacePrefix = Ident`, `NamespaceUrl = Str`.
+            // `BunSelectorImpl` fixes `NamespacePrefix = Ident`, `NamespaceUrl = &[u8]`.
             self.prefix.eql(&rhs.prefix) && strings::eql(self.url, rhs.url)
         }
-        pub fn deep_clone(&self) -> Self {
-            // `NamespaceUrl = &'static [u8]` (arena-backed) — identity copy.
+        pub(crate) fn deep_clone(&self) -> Self {
             Self {
                 prefix: self.prefix,
                 url: self.url,
             }
         }
-        pub fn hash(&self, hasher: &mut Wyhash) {
+        pub(crate) fn hash(&self, hasher: &mut Wyhash) {
             self.prefix.hash(hasher);
             hasher.update(self.url);
         }
     }
 
     #[derive(Clone)]
-    pub struct AttrSelectorWithOptionalNamespace<Impl: SelectorImpl> {
-        pub namespace: Option<NamespaceConstraint<NamespaceUrl<Impl>>>,
-        pub local_name: Impl::LocalName,
-        pub local_name_lower: Impl::LocalName,
-        pub operation: ParsedAttrSelectorOperation<Impl::AttrValue>,
-        pub never_matches: bool,
+    pub struct AttrSelectorWithOptionalNamespace<'bump, Impl: SelectorImpl<'bump>> {
+        pub(crate) namespace: Option<NamespaceConstraint<NamespaceUrl<'bump, Impl>>>,
+        pub(crate) local_name: Impl::LocalName,
+        pub(crate) local_name_lower: Impl::LocalName,
+        pub(crate) operation: ParsedAttrSelectorOperation<Impl::AttrValue>,
+        pub(crate) never_matches: bool,
     }
 
-    impl<Impl: BunSelectorImpl> AttrSelectorWithOptionalNamespace<Impl> {
+    impl<'bump, Impl: BunSelectorImpl<'bump>> AttrSelectorWithOptionalNamespace<'bump, Impl> {
         pub fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
             dest.write_char(b'[')?;
             if let Some(nsp) = &self.namespace {
@@ -266,7 +204,7 @@ pub mod attrs {
                 && self.operation.eql(&rhs.operation)
                 && self.never_matches == rhs.never_matches
         }
-        pub fn deep_clone(&self) -> Self {
+        pub(crate) fn deep_clone(&self) -> Self {
             Self {
                 namespace: self.namespace.as_ref().map(|n| n.deep_clone()),
                 local_name: self.local_name,
@@ -275,7 +213,7 @@ pub mod attrs {
                 never_matches: self.never_matches,
             }
         }
-        pub fn hash(&self, hasher: &mut Wyhash) {
+        pub(crate) fn hash(&self, hasher: &mut Wyhash) {
             if let Some(ns) = &self.namespace {
                 ns.hash(hasher);
             }
@@ -293,7 +231,7 @@ pub mod attrs {
         Specific(NamespaceUrl),
     }
 
-    impl<Impl: BunSelectorImpl> NamespaceConstraint<NamespaceUrl<Impl>> {
+    impl<'bump, Impl: BunSelectorImpl<'bump>> NamespaceConstraint<NamespaceUrl<'bump, Impl>> {
         pub fn eql(&self, rhs: &Self) -> bool {
             match (self, rhs) {
                 (Self::Any, Self::Any) => true,
@@ -301,7 +239,7 @@ pub mod attrs {
                 _ => false,
             }
         }
-        pub fn hash(&self, hasher: &mut Wyhash) {
+        pub(crate) fn hash(&self, hasher: &mut Wyhash) {
             match self {
                 Self::Any => hasher.update(&0u32.to_ne_bytes()),
                 Self::Specific(n) => {
@@ -310,7 +248,7 @@ pub mod attrs {
                 }
             }
         }
-        pub fn deep_clone(&self) -> Self {
+        pub(crate) fn deep_clone(&self) -> Self {
             match self {
                 Self::Any => Self::Any,
                 Self::Specific(n) => Self::Specific(n.deep_clone()),
@@ -328,36 +266,16 @@ pub mod attrs {
         },
     }
 
-    // PORT NOTE: implemented for the concrete `AttrValue = css::CSSString`
-    // (= `*const [u8]`) only — the sole `BunSelectorImpl` instantiation.
-    impl ParsedAttrSelectorOperation<css::CSSString> {
-        pub fn deep_clone(&self) -> Self {
+    // Implemented for the concrete `AttrValue = css::CSSString`
+    // only — the sole `BunSelectorImpl` instantiation.
+    impl ParsedAttrSelectorOperation<css::CSSString<'_>> {
+        pub(crate) fn deep_clone(&self) -> Self {
             self.clone()
         }
         pub fn eql(&self, rhs: &Self) -> bool {
-            match (self, rhs) {
-                (Self::Exists, Self::Exists) => true,
-                (
-                    Self::WithValue {
-                        operator: ao,
-                        case_sensitivity: ac,
-                        expected_value: av,
-                    },
-                    Self::WithValue {
-                        operator: bo,
-                        case_sensitivity: bc,
-                        expected_value: bv,
-                    },
-                ) => {
-                    ao == bo
-                        && ac == bc
-                        // SAFETY: arena-owned slices live for the parse session.
-                        && unsafe { strings::eql(&**av, &**bv) }
-                }
-                _ => false,
-            }
+            self == rhs
         }
-        pub fn hash(&self, hasher: &mut Wyhash) {
+        pub(crate) fn hash(&self, hasher: &mut Wyhash) {
             match self {
                 Self::Exists => hasher.update(&0u32.to_ne_bytes()),
                 Self::WithValue {
@@ -368,8 +286,7 @@ pub mod attrs {
                     hasher.update(&1u32.to_ne_bytes());
                     operator.hash(hasher);
                     case_sensitivity.hash(hasher);
-                    // SAFETY: arena-owned slice.
-                    hasher.update(unsafe { crate::arena_str(*expected_value) });
+                    hasher.update(expected_value);
                 }
             }
         }
@@ -400,16 +317,6 @@ pub mod attrs {
         }
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-    pub enum AttrSelectorOperation {
-        Equal,
-        Includes,
-        DashMatch,
-        Prefix,
-        Substring,
-        Suffix,
-    }
-
     #[derive(Clone, Copy, PartialEq, Eq, Hash, CssEql, CssHash, css::generics::DeepClone)]
     pub enum ParsedCaseSensitivity {
         // 's' was specified.
@@ -429,21 +336,21 @@ pub mod attrs {
 
 #[derive(Clone, Copy, Default)]
 pub struct Specificity {
-    pub id_selectors: u32,
-    pub class_like_selectors: u32,
-    pub element_selectors: u32,
+    pub(crate) id_selectors: u32,
+    pub(crate) class_like_selectors: u32,
+    pub(crate) element_selectors: u32,
 }
 
 impl Specificity {
     const MAX_10BIT: u32 = (1 << 10) - 1;
 
-    pub fn to_u32(self) -> u32 {
+    pub(crate) fn to_u32(self) -> u32 {
         (self.id_selectors.min(Self::MAX_10BIT) << 20)
             | (self.class_like_selectors.min(Self::MAX_10BIT) << 10)
             | self.element_selectors.min(Self::MAX_10BIT)
     }
 
-    pub fn from_u32(value: u32) -> Specificity {
+    pub(crate) fn from_u32(value: u32) -> Specificity {
         debug_assert!(value <= (Self::MAX_10BIT << 20 | Self::MAX_10BIT << 10 | Self::MAX_10BIT));
         Specificity {
             id_selectors: value >> 20,
@@ -452,20 +359,22 @@ impl Specificity {
         }
     }
 
-    pub fn add(&mut self, rhs: Specificity) {
+    pub(crate) fn add(&mut self, rhs: Specificity) {
         self.id_selectors += rhs.id_selectors;
         self.element_selectors += rhs.element_selectors;
         self.class_like_selectors += rhs.class_like_selectors;
     }
 }
 
-pub fn compute_specificity<Impl: BunSelectorImpl>(iter: &[GenericComponent<Impl>]) -> u32 {
+pub(crate) fn compute_specificity<'bump, Impl: BunSelectorImpl<'bump>>(
+    iter: &[GenericComponent<'bump, Impl>],
+) -> u32 {
     let spec = compute_complex_selector_specificity::<Impl>(iter);
     spec.to_u32()
 }
 
-fn compute_complex_selector_specificity<Impl: BunSelectorImpl>(
-    iter: &[GenericComponent<Impl>],
+fn compute_complex_selector_specificity<'bump, Impl: BunSelectorImpl<'bump>>(
+    iter: &[GenericComponent<'bump, Impl>],
 ) -> Specificity {
     let mut specificity = Specificity::default();
     for simple_selector in iter {
@@ -474,8 +383,8 @@ fn compute_complex_selector_specificity<Impl: BunSelectorImpl>(
     specificity
 }
 
-fn compute_simple_selector_specificity<Impl: BunSelectorImpl>(
-    simple_selector: &GenericComponent<Impl>,
+fn compute_simple_selector_specificity<'bump, Impl: BunSelectorImpl<'bump>>(
+    simple_selector: &GenericComponent<'bump, Impl>,
     specificity: &mut Specificity,
 ) {
     use GenericComponent as C;
@@ -559,7 +468,10 @@ fn compute_simple_selector_specificity<Impl: BunSelectorImpl>(
             // Does not affect specificity
         }
         C::Nesting => {
-            // TODO
+            // No specificity contribution here. Whether `&` should
+            // contribute specificity at this point is unresolved;
+            // nesting substitution happens at print time, after
+            // specificity is computed.
         }
     }
 }
@@ -568,12 +480,12 @@ fn compute_simple_selector_specificity<Impl: BunSelectorImpl>(
 /// selector : simple_selector_sequence [ combinator simple_selector_sequence ]* ;
 ///
 /// `Err` means invalid selector.
-fn parse_selector<Impl: BunSelectorImpl>(
+fn parse_selector<'bump, Impl: BunSelectorImpl<'bump>>(
     parser: &mut SelectorParser,
-    input: &mut CssParser,
+    input: &mut CssParser<'_, 'bump>,
     state: &mut SelectorParsingState,
     nesting_requirement: NestingRequirement,
-) -> CResult<GenericSelector<Impl>> {
+) -> CResult<'bump, GenericSelector<'bump, Impl>> {
     if nesting_requirement == NestingRequirement::Prefixed {
         let parser_state = input.state();
         if !input.expect_delim(b'&').is_ok() {
@@ -602,7 +514,7 @@ fn parse_selector<Impl: BunSelectorImpl>(
             let source_location = input.current_source_location();
             if let Ok(next) = input.next() {
                 return Err(source_location.new_custom_error(
-                    SelectorParseErrorKind::UnexpectedSelectorAfterPseudoElement(next.clone())
+                    SelectorParseErrorKind::UnexpectedSelectorAfterPseudoElement(*next)
                         .into_default_parser_error(),
                 ));
             }
@@ -623,7 +535,7 @@ fn parse_selector<Impl: BunSelectorImpl>(
                     any_whitespace = true;
                     continue;
                 }
-                // PORT NOTE: `Token::Delim` carries `u32` codepoint; cast to
+                // `Token::Delim` carries `u32` codepoint; cast to
                 // `u8` for ASCII match (all CSS combinator delims are ASCII).
                 Token::Delim(d) => match u8::try_from(*d).ok() {
                     Some(b'>') => {
@@ -703,11 +615,19 @@ fn parse_selector<Impl: BunSelectorImpl>(
         }
     }
 
-    let has_pseudo_element = state.contains(SelectorParsingState::AFTER_PSEUDO_ELEMENT)
-        || state.contains(SelectorParsingState::AFTER_UNKNOWN_PSEUDO_ELEMENT);
-    let slotted = state.contains(SelectorParsingState::AFTER_SLOTTED);
-    let part = state.contains(SelectorParsingState::AFTER_PART);
-    let result = builder.build(has_pseudo_element, slotted, part);
+    let mut flags = SelectorFlags::empty();
+    if state.contains(SelectorParsingState::AFTER_PSEUDO_ELEMENT)
+        || state.contains(SelectorParsingState::AFTER_UNKNOWN_PSEUDO_ELEMENT)
+    {
+        flags |= SelectorFlags::HAS_PSEUDO;
+    }
+    if state.contains(SelectorParsingState::AFTER_SLOTTED) {
+        flags |= SelectorFlags::HAS_SLOTTED;
+    }
+    if state.contains(SelectorParsingState::AFTER_PART) {
+        flags |= SelectorFlags::HAS_PART;
+    }
+    let result = builder.build(flags);
     Ok(GenericSelector {
         specificity_and_flags: result.specificity_and_flags,
         components: result.components,
@@ -720,13 +640,21 @@ fn parse_selector<Impl: BunSelectorImpl>(
 ///
 /// `Err(())` means invalid selector.
 /// `Ok(true)` is an empty selector
-fn parse_compound_selector<Impl: BunSelectorImpl>(
+fn parse_compound_selector<'bump, Impl: BunSelectorImpl<'bump>>(
     parser: &mut SelectorParser,
     state: &mut SelectorParsingState,
-    input: &mut CssParser,
-    builder: &mut SelectorBuilder<Impl>,
-) -> CResult<bool> {
+    input: &mut CssParser<'_, 'bump>,
+    builder: &mut SelectorBuilder<'bump, Impl>,
+) -> CResult<'bump, bool> {
     input.skip_whitespace();
+
+    if input.flags.css_modules() {
+        while let Ok(global) = input.try_parse(parse_scope_switch) {
+            input
+                .flags
+                .set(crate::css_parser::ParserOpts::GLOBAL_SCOPE, global);
+        }
+    }
 
     let mut empty: bool = true;
     if parser.is_nesting_allowed() && input.try_parse(|i| i.expect_delim(b'&')).is_ok() {
@@ -735,14 +663,13 @@ fn parse_compound_selector<Impl: BunSelectorImpl>(
         empty = false;
     }
 
-    if parse_type_selector::<Impl>(parser, input, *state, builder).is_ok() {
-        // Note: Zig `.asValue()` here means "if Ok"; the bool result is unused.
+    if parse_type_selector::<Impl>(parser, input, *state, builder)? {
         empty = false;
     }
 
     loop {
         let result: SimpleSelectorParseResult<Impl> = {
-            let ret = parse_one_simple_selector::<Impl>(parser, input, state)?;
+            let ret = parse_one_simple_selector::<Impl>(parser, input, state, builder)?;
             match ret {
                 Some(result) => result,
                 None => break,
@@ -808,7 +735,12 @@ fn parse_compound_selector<Impl: BunSelectorImpl>(
             }
             SimpleSelectorParseResult::PseudoElement(p) => {
                 if !p.is_unknown() {
-                    state.insert(SelectorParsingState::AFTER_PSEUDO_ELEMENT);
+                    state.insert(if p.is_element_backed() {
+                        SelectorParsingState::AFTER_PART
+                            | SelectorParsingState::AFTER_ELEMENT_BACKED
+                    } else {
+                        SelectorParsingState::AFTER_PSEUDO_ELEMENT
+                    });
                     builder.push_combinator(Combinator::PseudoElement);
                 } else {
                     state.insert(SelectorParsingState::AFTER_UNKNOWN_PSEUDO_ELEMENT);
@@ -826,6 +758,12 @@ fn parse_compound_selector<Impl: BunSelectorImpl>(
                     state.insert(SelectorParsingState::AFTER_VIEW_TRANSITION);
                 }
 
+                if matches!(p, PseudoElement::Selection(_))
+                    && p.get_prefix() == css::VendorPrefix::NONE
+                {
+                    state.insert(SelectorParsingState::AFTER_SELECTION);
+                }
+
                 builder.push_simple_selector(GenericComponent::PseudoElement(p));
             }
         }
@@ -834,12 +772,29 @@ fn parse_compound_selector<Impl: BunSelectorImpl>(
     Ok(empty)
 }
 
-fn parse_relative_selector<Impl: BunSelectorImpl>(
+/// A bare `:global` or `:local` of a CSS module, with white space on both sides as in css-loader.
+/// It sets the scope of the names that follow, up to the end of the selector.
+fn parse_scope_switch<'bump>(input: &mut CssParser<'_, 'bump>) -> CResult<'bump, bool> {
+    input.expect_colon()?;
+    let name = *input.next_including_whitespace()?;
+    let after = *input.next_including_whitespace()?;
+    let (Token::Ident(name), Token::Whitespace(_)) = (name, after) else {
+        return Err(input.new_unexpected_token_error(after));
+    };
+    input.skip_whitespace();
+    crate::match_ignore_ascii_case! { name, {
+        b"global" => Ok(true),
+        b"local" => Ok(false),
+        _ => Err(input.new_unexpected_token_error(after)),
+    }}
+}
+
+fn parse_relative_selector<'bump, Impl: BunSelectorImpl<'bump>>(
     parser: &mut SelectorParser,
-    input: &mut CssParser,
+    input: &mut CssParser<'_, 'bump>,
     state: &mut SelectorParsingState,
     nesting_requirement_: NestingRequirement,
-) -> CResult<GenericSelector<Impl>> {
+) -> CResult<'bump, GenericSelector<'bump, Impl>> {
     // https://www.w3.org/TR/selectors-4/#parse-relative-selector
     let mut nesting_requirement = nesting_requirement_;
     let s = input.state();
@@ -858,7 +813,10 @@ fn parse_relative_selector<Impl: BunSelectorImpl>(
         None
     };
 
-    let scope: GenericComponent<Impl> = if nesting_requirement == NestingRequirement::Implicit {
+    let scope: GenericComponent<Impl> = if matches!(
+        nesting_requirement,
+        NestingRequirement::Implicit | NestingRequirement::Scoped
+    ) {
         GenericComponent::Nesting
     } else {
         GenericComponent::Scope
@@ -874,40 +832,30 @@ fn parse_relative_selector<Impl: BunSelectorImpl>(
         selector
             .components
             .push(GenericComponent::Combinator(wombo_combo));
-        // PERF(port): was assume_capacity (catch unreachable on arena)
         selector.components.push(scope);
     }
 
     Ok(selector)
 }
 
-/// Compile-time validation of the `SelectorParser` shape. In Rust the methods are
-/// inherent on `SelectorParser`; this is a no-op kept for diff parity.
-pub fn valid_selector_parser<T>() {
-    // Zig: `_ = T.SelectorParser.parseSlotted;` etc. — structural duck-typing check.
-    // In Rust these are inherent methods on `SelectorParser`; nothing to validate at runtime.
-}
-
 /// The [:dir()](https://drafts.csswg.org/selectors-4/#the-dir-pseudo) pseudo class.
-// Re-export of the canonical `{ltr, rtl}` enum from `properties::text` — both Zig
-// specs (selectors/parser.zig:700, properties/text.zig:251) define the same
-// `DefineEnumProperty` shape, so the Rust port shares one definition. The
+// Re-export of the canonical `{ltr, rtl}` enum from `properties::text` — the
+// selector and property grammars share one definition. The
 // `#[derive(DefineEnumProperty)]` on the canonical provides `parse`/`to_css`/
 // `as_str`; `CssEql`/`CssHash`/`DeepClone` come from `generics::inherent_bridge`.
 pub use css::css_properties::text::Direction;
 
 /// A pseudo class.
-// PORT NOTE: `PartialEq` derive dropped — `Local`/`Global` carry
+// `PartialEq` derive dropped — `Local`/`Global` carry
 // `Box<Selector>` and `CustomFunction` carries `TokenList`, neither of which
 // implements `PartialEq`. Equality goes through `eql()` (CssEql protocol).
 #[derive(Clone, CssEql, CssHash)]
-pub enum PseudoClass {
+pub enum PseudoClass<'bump> {
     /// https://drafts.csswg.org/selectors-4/#linguistic-pseudos
     /// The [:lang()](https://drafts.csswg.org/selectors-4/#the-lang-pseudo) pseudo class.
     Lang {
         /// A list of language codes.
-        languages: Vec<Str>,
-        // PERF(port): was arena ArrayList — profile if it shows up on a hot path.
+        languages: Vec<&'bump [u8]>,
     },
     /// The [:dir()](https://drafts.csswg.org/selectors-4/#the-dir-pseudo) pseudo class.
     Dir {
@@ -1028,33 +976,35 @@ pub enum PseudoClass {
     /// The CSS modules :local() pseudo class.
     Local {
         /// A local selector.
-        selector: Box<Selector>,
+        selector: Box<Selector<'bump>>,
     },
     /// The CSS modules :global() pseudo class.
     Global {
         /// A global selector.
-        selector: Box<Selector>,
+        selector: Box<Selector<'bump>>,
     },
 
     /// A [webkit scrollbar](https://webkit.org/blog/363/styling-scrollbars/) pseudo class.
     // https://webkit.org/blog/363/styling-scrollbars/
     WebkitScrollbar(WebKitScrollbarPseudoClass),
+    /// The non-standard `:window-inactive` pseudo class of WebKit and Blink.
+    WindowInactive,
     /// An unknown pseudo class.
     Custom {
         /// The pseudo class name.
-        name: Str,
+        name: &'bump [u8],
     },
     /// An unknown functional pseudo class.
     CustomFunction {
         /// The pseudo class name.
-        name: Str,
+        name: &'bump [u8],
         /// The arguments of the pseudo class function.
-        arguments: TokenList,
+        arguments: TokenList<'bump>,
     },
 }
 
-impl PseudoClass {
-    pub fn is_equivalent(&self, other: &PseudoClass) -> bool {
+impl<'bump> PseudoClass<'bump> {
+    pub(crate) fn is_equivalent(&self, other: &PseudoClass<'bump>) -> bool {
         use PseudoClass as P;
         if matches!(self, P::Fullscreen(_)) && matches!(other, P::Fullscreen(_)) {
             return true;
@@ -1077,25 +1027,14 @@ impl PseudoClass {
         self.eql(other)
     }
 
-    pub fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
-        // PERF(alloc): I don't like making these little allocations
-        // PORT NOTE: Zig builds a fresh `Printer` over an allocating writer,
-        // calls `serialize::serializePseudoClass`, then writes the buffer to
-        // `dest`. The buffered indirection only matters for length-dependent
-        // minification decisions made by callers (none here), so write
-        // directly to `dest` until `Printer::new_buffered` lands.
-        serialize::serialize_pseudo_class(self, dest, None)
-    }
-
     // eql / hash — provided by `#[derive(CssEql, CssHash)]` (variant-wise; the
     // `Box<Selector>` arms recurse via the `CssEql for GenericSelector` impl
-    // below). `deep_clone` is `Clone` — the selector AST is global-alloc and
-    // every borrowed payload (`Str`, `Ident.v`) is an arena-static identity copy.
-    pub fn deep_clone(&self) -> Self {
+    // below). `deep_clone` is `Clone`.
+    pub(crate) fn deep_clone(&self) -> Self {
         self.clone()
     }
 
-    pub fn get_prefix(&self) -> css::VendorPrefix {
+    pub(crate) fn get_prefix(&self) -> css::VendorPrefix {
         use PseudoClass as P;
         match self {
             P::Fullscreen(p)
@@ -1108,7 +1047,10 @@ impl PseudoClass {
         }
     }
 
-    pub fn get_necessary_prefixes(&mut self, targets: &css::targets::Targets) -> css::VendorPrefix {
+    pub(crate) fn get_necessary_prefixes(
+        &mut self,
+        targets: &css::targets::Targets,
+    ) -> css::VendorPrefix {
         use PseudoClass as P;
         use css::prefixes::Feature as F;
         let (p, feature): (&mut css::VendorPrefix, F) = match self {
@@ -1124,7 +1066,7 @@ impl PseudoClass {
         *p
     }
 
-    pub fn is_user_action_state(&self) -> bool {
+    pub(crate) fn is_user_action_state(&self) -> bool {
         use PseudoClass as P;
         matches!(
             self,
@@ -1132,15 +1074,16 @@ impl PseudoClass {
         )
     }
 
-    pub fn is_valid_before_webkit_scrollbar(&self) -> bool {
-        !matches!(self, PseudoClass::WebkitScrollbar(_))
-    }
-
-    pub fn is_valid_after_webkit_scrollbar(&self) -> bool {
+    pub(crate) fn is_valid_after_webkit_scrollbar(&self) -> bool {
         use PseudoClass as P;
         matches!(
             self,
-            P::WebkitScrollbar(_) | P::Enabled | P::Disabled | P::Hover | P::Active
+            P::WebkitScrollbar(_)
+                | P::WindowInactive
+                | P::Enabled
+                | P::Disabled
+                | P::Hover
+                | P::Active
         )
     }
 }
@@ -1168,8 +1111,6 @@ pub enum WebKitScrollbarPseudoClass {
     NoButton,
     /// :corner-present
     CornerPresent,
-    /// :window-inactive
-    WindowInactive,
 }
 
 /// A [webkit scrollbar](https://webkit.org/blog/363/styling-scrollbars/) pseudo element.
@@ -1204,76 +1145,70 @@ impl WebKitScrollbarPseudoElement {
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct SelectorParser<'a> {
-    pub is_nesting_allowed: bool,
-    pub options: &'a ParserOptions<'a>,
-    // `arena: Allocator` dropped — arena threaded via `input.arena()` in Zig.
-    // PERF(port): was arena bulk-free — re-thread `&'bump Bump` to restore.
+    pub(crate) is_nesting_allowed: bool,
+    pub(crate) options: &'a ParserOptions<'a>,
+    // PERF: re-thread `&'bump Bump` here to restore arena allocation.
 }
 
-// Zig: `pub const Impl = impl_.Selectors;` lived inside the struct for
-// `ValidSelectorParser`'s comptime decl-probe. Rust inherent associated types
-// are unstable (rust#8995); the equivalent contract is the `BunSelectorImpl`
-// blanket impl above, so expose the alias at module scope instead.
-pub type SelectorParserImpl = impl_::Selectors;
+// Rust inherent associated types are unstable (rust#8995); the equivalent
+// contract is the `BunSelectorImpl` blanket impl above, so expose the alias
+// at module scope instead.
 
 impl<'a> SelectorParser<'a> {
-    pub fn new_local_identifier(
+    pub(crate) fn new_local_identifier<'bump>(
         &mut self,
-        input: &mut CssParser,
+        input: &mut CssParser<'_, 'bump>,
         tag: css::CssRefTag,
-        raw: Str,
+        raw: &'bump [u8],
         loc: usize,
-    ) -> <impl_::Selectors as SelectorImpl>::LocalIdentifier {
-        // blocked_on: `Parser::add_symbol_for_name` (gated in css_parser.rs on
-        // ArrayHashMap::entry + SymbolList::push). The CSS-modules branch
-        // returns the symbol-table ref; until that un-gates, fall through to
-        // the ident arm so non-modules parsing is correct.
-
-        if input.flags.css_modules() {
-            return <impl_::Selectors as SelectorImpl>::LocalIdentifier::from_ref(
-                input.add_symbol_for_name(
-                    raw,
-                    tag,
-                    bun_ast::Loc {
-                        start: i32::try_from(loc).expect("int cast"),
-                    },
-                ),
-                crate::values::ident::debug_ident(raw, input.arena()),
-            );
+    ) -> IdentOrRef<'bump> {
+        if input.flags.local_scope() {
+            return IdentOrRef::Ref(input.add_symbol_for_name(
+                raw,
+                tag,
+                bun_ast::Loc {
+                    start: i32::try_from(loc).expect("int cast"),
+                },
+            ));
         }
         let _ = (input, tag, loc);
-        <impl_::Selectors as SelectorImpl>::LocalIdentifier::from_ident(Ident {
-            v: std::ptr::from_ref::<[u8]>(raw),
-        })
+        IdentOrRef::Ident(Ident { v: raw })
     }
 
-    pub fn namespace_for_prefix(&mut self, prefix: Ident) -> Option<Str> {
-        let _ = self;
-        // SAFETY: `Ident.v` borrows the parser arena which outlives the parse
-        // session (`'static` is a placeholder for the arena lifetime).
-        Some(unsafe { crate::arena_str(prefix.v) })
-    }
-
-    pub fn parse_functional_pseudo_element(
+    pub(crate) fn namespace_for_prefix<'bump>(
         &mut self,
-        name: Str,
-        input: &mut CssParser,
-    ) -> CResult<PseudoElement> {
-        // Spec parity: parser.zig:1054 uses `ComptimeEnumMap.get(name)` which is
-        // CASE-SENSITIVE (`ComptimeStringMap.get`, not `getAnyCase`/`getASCIIICaseInsensitive`).
-        // `::CUE(..)` / `::View-Transition-Group(..)` therefore fall through to
-        // `CustomFunction` in the spec — match that here by looking up `name`
-        // verbatim with no case folding.
+        prefix: &'bump [u8],
+    ) -> Option<&'bump [u8]> {
+        let _ = self;
+        Some(prefix)
+    }
+
+    pub(crate) fn parse_functional_pseudo_element<'bump>(
+        &mut self,
+        name: &'bump [u8],
+        input: &mut CssParser<'_, 'bump>,
+    ) -> CResult<'bump, PseudoElement<'bump>> {
+        // This lookup is intentionally CASE-SENSITIVE: `::CUE(..)` /
+        // `::View-Transition-Group(..)` fall through to `CustomFunction`,
+        // so look up `name` verbatim with no case folding.
         //
-        // PERF(port): 6 entries with near-unique lengths (3/10/19/19/21/26) —
+        // PERF: 8 entries with near-unique lengths (3/6/10/19/19/21/26/30) —
         // a length-gated `match` rejects the overwhelmingly-common miss path
         // (unknown `::-webkit-foo(...)` etc.) on a single `usize` compare,
-        // versus phf's hash + 2 table loads + slice compare. Only len==19 has
-        // two candidates, disambiguated by one full slice compare each.
+        // versus a hash lookup's hash + table load + slice compare. Only
+        // len==19 has two candidates, disambiguated by one full slice compare
+        // each. Stays a hand-rolled `match` (not `comptime_string_map!`)
+        // because each arm parses `input` differently rather than yielding a
+        // constant.
         match name.len() {
             3 if name == b"cue" => {
                 return Ok(PseudoElement::CueFunction {
                     selector: Box::new(Selector::parse(self, input)?),
+                });
+            }
+            6 if name == b"picker" => {
+                return Ok(PseudoElement::PickerFunction {
+                    identifier: Ident::parse(input)?,
                 });
             }
             10 if name == b"cue-region" => {
@@ -1284,24 +1219,29 @@ impl<'a> SelectorParser<'a> {
             19 => match name {
                 b"view-transition-old" => {
                     return Ok(PseudoElement::ViewTransitionOld {
-                        part_name: ViewTransitionPartName::parse(input)?,
+                        part: ViewTransitionPartSelector::parse(self, input)?,
                     });
                 }
                 b"view-transition-new" => {
                     return Ok(PseudoElement::ViewTransitionNew {
-                        part_name: ViewTransitionPartName::parse(input)?,
+                        part: ViewTransitionPartSelector::parse(self, input)?,
                     });
                 }
                 _ => {}
             },
             21 if name == b"view-transition-group" => {
                 return Ok(PseudoElement::ViewTransitionGroup {
-                    part_name: ViewTransitionPartName::parse(input)?,
+                    part: ViewTransitionPartSelector::parse(self, input)?,
                 });
             }
             26 if name == b"view-transition-image-pair" => {
                 return Ok(PseudoElement::ViewTransitionImagePair {
-                    part_name: ViewTransitionPartName::parse(input)?,
+                    part: ViewTransitionPartSelector::parse(self, input)?,
+                });
+            }
+            30 if name == b"view-transition-group-children" => {
+                return Ok(PseudoElement::ViewTransitionGroupChildren {
+                    part: ViewTransitionPartSelector::parse(self, input)?,
                 });
             }
             _ => {}
@@ -1315,19 +1255,12 @@ impl<'a> SelectorParser<'a> {
             );
         }
 
-        // blocked_on: properties::custom (TokenList::parse_raw / TokenOrValue) un-gate.
-        // The stub `properties::custom::TokenList` is a unit struct with no `.v`
-        // field and no `parse_raw`; consume the function args as opaque tokens
-        // until the real `custom.rs` un-gates.
-
-        {
-            let mut args: Vec<css::css_properties::custom::TokenOrValue> = Vec::new();
-            TokenList::parse_raw(input, &mut args, self.options, 0)?;
-            return Ok(PseudoElement::CustomFunction {
-                name,
-                arguments: TokenList { v: args },
-            });
-        }
+        let mut args: Vec<css::css_properties::custom::TokenOrValue> = Vec::new();
+        TokenList::parse_raw(input, &mut args, self.options, 0)?;
+        Ok(PseudoElement::CustomFunction {
+            name,
+            arguments: TokenList { v: args },
+        })
     }
 
     fn parse_is_and_where(&self) -> bool {
@@ -1344,16 +1277,13 @@ impl<'a> SelectorParser<'a> {
         }}
     }
 
-    pub fn parse_non_ts_pseudo_class(
+    pub(crate) fn parse_non_ts_pseudo_class<'bump>(
         &mut self,
         loc: css::SourceLocation,
-        name: Str,
-    ) -> CResult<PseudoClass> {
+        name: &'bump [u8],
+    ) -> CResult<'bump, PseudoClass<'bump>> {
         // @compileError(css.todo_stuff.match_ignore_ascii_case);
         let pseudo_class: PseudoClass = 'pseudo_class: {
-            // TODO(port): phf custom hasher — Zig used `ComptimeStringMap.getAnyCase`
-            // (ASCII case-insensitive). Generate a case-folded phf or use a
-            // `match` over the lowercased name.
             if let Some(pseudo) = lookup_non_ts_pseudo_class(name) {
                 break 'pseudo_class pseudo;
             }
@@ -1361,9 +1291,9 @@ impl<'a> SelectorParser<'a> {
                 self.options.warn(&loc.new_custom_error(
                     SelectorParseErrorKind::UnsupportedPseudoClassOrElement(name),
                 ));
-            } else if (self.options.css_modules.is_some()
-                && strings::eql_case_insensitive_ascii_check_length(name, b"local"))
-                || strings::eql_case_insensitive_ascii_check_length(name, b"global")
+            } else if self.options.css_modules.is_some()
+                && (strings::eql_case_insensitive_ascii_check_length(name, b"local")
+                    || strings::eql_case_insensitive_ascii_check_length(name, b"global"))
             {
                 return Err(
                     loc.new_custom_error(SelectorParseErrorKind::AmbiguousCssModuleClass(name))
@@ -1375,39 +1305,32 @@ impl<'a> SelectorParser<'a> {
         Ok(pseudo_class)
     }
 
-    pub fn parse_host(&mut self) -> bool {
+    pub(crate) fn parse_host(&mut self) -> bool {
         true
     }
 
-    pub fn parse_non_ts_functional_pseudo_class(
+    pub(crate) fn parse_non_ts_functional_pseudo_class<'bump>(
         &mut self,
-        name: Str,
-        parser: &mut CssParser,
-    ) -> CResult<PseudoClass> {
+        name: &'bump [u8],
+        parser: &mut CssParser<'_, 'bump>,
+    ) -> CResult<'bump, PseudoClass<'bump>> {
         let pseudo_class = crate::match_ignore_ascii_case! { name, {
             b"lang" => {
-                // PORT NOTE: `expect_ident_or_string` returns `&'_ [u8]`
-                // (lifetime-tied to `&mut self`), which can't satisfy
-                // `parse_comma_separated`'s HRTB. Clone the token to extract
-                // the underlying `&'static [u8]` payload directly.
-                let languages = parser.parse_comma_separated(|p| -> CResult<Str> {
-                    let loc = p.current_source_location();
-                    let tok = p.next()?.clone();
-                    match tok {
-                        Token::Ident(i) | Token::QuotedString(i) => Ok(i),
-                        t => Err(loc.new_unexpected_token_error(t)),
-                    }
-                })?;
+                let languages = parser.parse_comma_separated(|p| p.expect_ident_or_string())?;
                 return Ok(PseudoClass::Lang { languages });
             },
             b"dir" => PseudoClass::Dir {
                 direction: Direction::parse(parser)?,
             },
             b"local" if self.options.css_modules.is_some() => PseudoClass::Local {
-                selector: Box::new(Selector::parse(self, parser)?),
+                selector: Box::new(
+                    parser.parse_with_global_scope(false, |parser| Selector::parse(self, parser))?,
+                ),
             },
             b"global" if self.options.css_modules.is_some() => PseudoClass::Global {
-                selector: Box::new(Selector::parse(self, parser)?),
+                selector: Box::new(
+                    parser.parse_with_global_scope(true, |parser| Selector::parse(self, parser))?,
+                ),
             },
             _ => {
                 if !strings::starts_with_char(name, b'-') {
@@ -1430,27 +1353,29 @@ impl<'a> SelectorParser<'a> {
         Ok(pseudo_class)
     }
 
-    pub fn is_nesting_allowed(&self) -> bool {
+    pub(crate) fn is_nesting_allowed(&self) -> bool {
         self.is_nesting_allowed
     }
 
-    pub fn deep_combinator_enabled(&self) -> bool {
+    pub(crate) fn deep_combinator_enabled(&self) -> bool {
         self.options
             .flags
             .contains(css::ParserFlags::DEEP_SELECTOR_COMBINATOR)
     }
 
-    pub fn default_namespace(&self) -> Option<<impl_::Selectors as SelectorImpl>::NamespaceUrl> {
+    pub(crate) fn default_namespace<'bump>(
+        &self,
+    ) -> Option<<impl_::Selectors as SelectorImpl<'bump>>::NamespaceUrl> {
         let _ = self;
         None
     }
 
-    pub fn parse_part(&self) -> bool {
+    pub(crate) fn parse_part(&self) -> bool {
         let _ = self;
         true
     }
 
-    pub fn parse_slotted(&self) -> bool {
+    pub(crate) fn parse_slotted(&self) -> bool {
         let _ = self;
         true
     }
@@ -1461,12 +1386,11 @@ impl<'a> SelectorParser<'a> {
         ParseErrorRecovery::IgnoreInvalidSelector
     }
 
-    pub fn parse_pseudo_element(
+    pub(crate) fn parse_pseudo_element<'bump>(
         &mut self,
         loc: css::SourceLocation,
-        name: Str,
-    ) -> CResult<PseudoElement> {
-        // TODO(port): phf custom hasher — Zig used `ComptimeStringMap.getCaseInsensitiveWithEql`.
+        name: &'bump [u8],
+    ) -> CResult<'bump, PseudoElement<'bump>> {
         let pseudo_element = lookup_pseudo_element(name).unwrap_or_else(|| {
             if !strings::starts_with_char(name, b'-') {
                 self.options.warn(&loc.new_custom_error(
@@ -1481,8 +1405,7 @@ impl<'a> SelectorParser<'a> {
 }
 
 /// Case-insensitive lookup table for `parse_non_ts_pseudo_class`.
-/// Mirrors the `ComptimeStringMap` at parser.zig:1120.
-fn lookup_non_ts_pseudo_class(name: &[u8]) -> Option<PseudoClass> {
+fn lookup_non_ts_pseudo_class<'bump>(name: &[u8]) -> Option<PseudoClass<'bump>> {
     use PseudoClass as P;
     use WebKitScrollbarPseudoClass as WS;
     use css::VendorPrefix as VP;
@@ -1565,14 +1488,14 @@ fn lookup_non_ts_pseudo_class(name: &[u8]) -> Option<PseudoClass> {
         b"single-button" => P::WebkitScrollbar(WS::SingleButton),
         b"no-button" => P::WebkitScrollbar(WS::NoButton),
         b"corner-present" => P::WebkitScrollbar(WS::CornerPresent),
-        b"window-inactive" => P::WebkitScrollbar(WS::WindowInactive),
+        // Not a scrollbar state: WebKit and Blink also take it after `::selection` and `::part()`.
+        b"window-inactive" => P::WindowInactive,
         _ => return None,
     } })
 }
 
 /// Case-insensitive lookup table for `parse_pseudo_element`.
-/// Mirrors the `ComptimeStringMap` at parser.zig:1333.
-fn lookup_pseudo_element(name: &[u8]) -> Option<PseudoElement> {
+fn lookup_pseudo_element<'bump>(name: &[u8]) -> Option<PseudoElement<'bump>> {
     use PseudoElement as PE;
     use WebKitScrollbarPseudoElement as WS;
     use css::VendorPrefix as VP;
@@ -1603,6 +1526,9 @@ fn lookup_pseudo_element(name: &[u8]) -> Option<PseudoElement> {
         b"-webkit-scrollbar-corner" => PE::WebkitScrollbar(WS::Corner),
         b"-webkit-resizer" => PE::WebkitScrollbar(WS::Resizer),
         b"view-transition" => PE::ViewTransition,
+        b"details-content" => PE::DetailsContent,
+        b"picker-icon" => PE::PickerIcon,
+        b"checkmark" => PE::Checkmark,
         _ => return None,
     } })
 }
@@ -1611,12 +1537,12 @@ fn lookup_pseudo_element(name: &[u8]) -> Option<PseudoElement> {
 // GenericSelectorList
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub struct GenericSelectorList<Impl: SelectorImpl> {
+pub struct GenericSelectorList<'bump, Impl: SelectorImpl<'bump>> {
     // PERF: make this equivalent to SmallVec<[Selector; 1]>
-    pub v: SmallList<GenericSelector<Impl>, 1>,
+    pub(crate) v: SmallList<GenericSelector<'bump, Impl>, 1>,
 }
 
-impl<Impl: SelectorImpl> Default for GenericSelectorList<Impl> {
+impl<'bump, Impl: SelectorImpl<'bump>> Default for GenericSelectorList<'bump, Impl> {
     fn default() -> Self {
         Self {
             v: SmallList::default(),
@@ -1624,105 +1550,26 @@ impl<Impl: SelectorImpl> Default for GenericSelectorList<Impl> {
     }
 }
 
-impl<Impl: SelectorImpl> Default for GenericSelector<Impl> {
-    fn default() -> Self {
-        Self {
-            specificity_and_flags: SpecificityAndFlags {
-                specificity: 0,
-                flags: SelectorFlags::empty(),
-            },
-            components: Vec::new_in(ArenaPtr::global()),
-        }
-    }
-}
-
-impl<Impl: SelectorImpl> GenericSelectorList<Impl> {
+impl<'bump, Impl: SelectorImpl<'bump>> GenericSelectorList<'bump, Impl> {
     /// Consume `self.v` and return a heap slice — used by `:is()`/`:where()`/
     /// `:has()`/`:not()`/`:nth-*(.. of ..)` which store `Box<[Selector]>` to
-    /// keep `Component` small. See `small_list_into_box`.
+    /// keep `Component` small.
     #[inline]
-    pub fn into_boxed_selectors(self) -> Box<[GenericSelector<Impl>]> {
-        small_list_into_box(self.v)
+    pub(crate) fn into_boxed_selectors(self) -> Box<[GenericSelector<'bump, Impl>]> {
+        match self.v.0.into_inner() {
+            Ok(one) => Box::new(one),
+            Err(list) => list.into_boxed_slice(),
+        }
     }
 }
 
-/// `DebugFmt` wrapper — implements `Display` over a borrowed list (debug builds only).
-pub struct SelectorListDebugFmt<'a, Impl: SelectorImpl>(pub &'a GenericSelectorList<Impl>);
-
-impl<'a, Impl: BunSelectorImpl> fmt::Display for SelectorListDebugFmt<'a, Impl> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if !cfg!(debug_assertions) {
-            return Ok(());
-        }
-        writeln!(f, "SelectorList[")?;
-        let last = (self.0.v.len() as usize).saturating_sub(1);
-        for (i, sel) in self.0.v.slice().iter().enumerate() {
-            if i != last {
-                writeln!(f, " {}", sel.debug())?;
-            } else {
-                writeln!(f, " {},", sel.debug())?;
-            }
-        }
-        writeln!(f, "]")
-    }
-}
-
-impl<Impl: BunSelectorImpl> GenericSelectorList<Impl> {
-    pub fn debug(&self) -> SelectorListDebugFmt<'_, Impl> {
-        SelectorListDebugFmt(self)
-    }
-
-    pub fn any_has_pseudo_element(&self) -> bool {
-        for sel in self.v.slice() {
-            if sel.has_pseudo_element() {
-                return true;
-            }
-        }
-        false
-    }
-
-    pub fn specifities_all_equal(&self) -> bool {
-        if self.v.len() == 0 {
-            return true;
-        }
-        if self.v.len() == 1 {
-            return true;
-        }
-        let value = self.v.at(0).specificity();
-        for sel in &self.v.slice()[1..] {
-            if sel.specificity() != value {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Do not call this! Use `serializer::serialize_selector_list()` or
-    /// `tocss_servo::to_css_selector_list()` instead.
-    #[deprecated = "use serializer::serialize_selector_list()"]
-    pub fn to_css(&self, _dest: &mut Printer) -> Result<(), PrintErr> {
-        unreachable!("use serializer::serialize_selector_list()");
-    }
-
-    pub fn parse_with_options(input: &mut CssParser, options: &ParserOptions) -> CResult<Self> {
-        let mut parser = SelectorParser {
-            options,
-            is_nesting_allowed: true,
-        };
-        Self::parse(
-            &mut parser,
-            input,
-            ParseErrorRecovery::DiscardList,
-            NestingRequirement::None,
-        )
-    }
-
+impl<'bump, Impl: BunSelectorImpl<'bump>> GenericSelectorList<'bump, Impl> {
     pub fn parse(
         parser: &mut SelectorParser,
-        input: &mut CssParser,
+        input: &mut CssParser<'_, 'bump>,
         error_recovery: ParseErrorRecovery,
         nesting_requirement: NestingRequirement,
-    ) -> CResult<Self> {
+    ) -> CResult<'bump, Self> {
         let mut state = SelectorParsingState::empty();
         Self::parse_with_state(
             parser,
@@ -1733,12 +1580,12 @@ impl<Impl: BunSelectorImpl> GenericSelectorList<Impl> {
         )
     }
 
-    pub fn parse_relative(
+    pub(crate) fn parse_relative(
         parser: &mut SelectorParser,
-        input: &mut CssParser,
+        input: &mut CssParser<'_, 'bump>,
         error_recovery: ParseErrorRecovery,
         nesting_requirement: NestingRequirement,
-    ) -> CResult<Self> {
+    ) -> CResult<'bump, Self> {
         let mut state = SelectorParsingState::empty();
         Self::parse_relative_with_state(
             parser,
@@ -1749,89 +1596,68 @@ impl<Impl: BunSelectorImpl> GenericSelectorList<Impl> {
         )
     }
 
-    pub fn parse_with_state(
+    pub(crate) fn parse_with_state(
         parser: &mut SelectorParser,
-        input: &mut CssParser,
+        input: &mut CssParser<'_, 'bump>,
         state: &mut SelectorParsingState,
         recovery: ParseErrorRecovery,
         nesting_requirement: NestingRequirement,
-    ) -> CResult<Self> {
-        let original_state = *state;
-        // TODO: Think about deinitialization in error cases
-        let mut values: SmallList<GenericSelector<Impl>, 1> = SmallList::default();
-
-        loop {
-            // PORT NOTE: reshaped for borrowck — Zig used a `Closure` struct capturing
-            // `&mut state` and `&mut parser`; Rust captures a local `saw_nesting` flag
-            // and applies it to `state` after the closure returns (no raw `*mut`).
-            let mut saw_nesting = false;
-            let selector =
-                input.parse_until_before(css::Delimiters::COMMA, |input2: &mut CssParser| {
-                    let mut selector_state = original_state;
-                    let result = parse_selector::<Impl>(
-                        parser,
-                        input2,
-                        &mut selector_state,
-                        nesting_requirement,
-                    );
-                    if selector_state.contains(SelectorParsingState::AFTER_NESTING) {
-                        saw_nesting = true;
-                    }
-                    result
-                });
-            if saw_nesting {
-                state.insert(SelectorParsingState::AFTER_NESTING);
-            }
-
-            let was_ok = selector.is_ok();
-            match selector {
-                Ok(sel) => {
-                    values.append(sel);
-                    // PERF(port): was arena append — profile if it shows up on a hot path.
-                }
-                Err(e) => match recovery {
-                    ParseErrorRecovery::DiscardList => return Err(e),
-                    ParseErrorRecovery::IgnoreInvalidSelector => {}
-                },
-            }
-
-            if let Ok(tok) = input.next() {
-                if matches!(tok, Token::Comma) {
-                    continue;
-                }
-                // Shouldn't have got a selector if getting here.
-                debug_assert!(!was_ok);
-            }
-            return Ok(Self { v: values });
-        }
+    ) -> CResult<'bump, Self> {
+        Self::parse_list_with_state(
+            parser,
+            input,
+            state,
+            recovery,
+            nesting_requirement,
+            parse_selector::<Impl>,
+        )
     }
 
-    // TODO: this looks exactly the same as `parse_with_state()` except it uses
-    // `parse_relative_selector()` instead of `parse_selector()`
-    pub fn parse_relative_with_state(
+    pub(crate) fn parse_relative_with_state(
         parser: &mut SelectorParser,
-        input: &mut CssParser,
+        input: &mut CssParser<'_, 'bump>,
         state: &mut SelectorParsingState,
         recovery: ParseErrorRecovery,
         nesting_requirement: NestingRequirement,
-    ) -> CResult<Self> {
+    ) -> CResult<'bump, Self> {
+        Self::parse_list_with_state(
+            parser,
+            input,
+            state,
+            recovery,
+            nesting_requirement,
+            parse_relative_selector::<Impl>,
+        )
+    }
+
+    fn parse_list_with_state(
+        parser: &mut SelectorParser,
+        input: &mut CssParser<'_, 'bump>,
+        state: &mut SelectorParsingState,
+        recovery: ParseErrorRecovery,
+        nesting_requirement: NestingRequirement,
+        parse_one: fn(
+            &mut SelectorParser,
+            &mut CssParser<'_, 'bump>,
+            &mut SelectorParsingState,
+            NestingRequirement,
+        ) -> CResult<'bump, GenericSelector<'bump, Impl>>,
+    ) -> CResult<'bump, Self> {
         let original_state = *state;
-        // TODO: Think about deinitialization in error cases
         let mut values: SmallList<GenericSelector<Impl>, 1> = SmallList::default();
 
         loop {
-            // PORT NOTE: reshaped for borrowck — capture a local flag instead of a
+            // Reshaped for borrowck — capture a local flag instead of a
             // raw `*mut SelectorParsingState`, then fold into `state` after return.
             let mut saw_nesting = false;
             let selector =
                 input.parse_until_before(css::Delimiters::COMMA, |input2: &mut CssParser| {
                     let mut selector_state = original_state;
-                    let result = parse_relative_selector::<Impl>(
-                        parser,
-                        input2,
-                        &mut selector_state,
-                        nesting_requirement,
-                    );
+                    // A bare `:global` ends with its selector.
+                    let flags = input2.flags;
+                    let result =
+                        parse_one(parser, input2, &mut selector_state, nesting_requirement);
+                    input2.flags = flags;
                     if selector_state.contains(SelectorParsingState::AFTER_NESTING) {
                         saw_nesting = true;
                     }
@@ -1863,13 +1689,13 @@ impl<Impl: BunSelectorImpl> GenericSelectorList<Impl> {
         }
     }
 
-    pub fn from_selector(selector: GenericSelector<Impl>) -> Self {
+    pub(crate) fn from_selector(selector: GenericSelector<'bump, Impl>) -> Self {
         let mut result = Self::default();
         result.v.append(selector);
         result
     }
 
-    pub fn deep_clone(&self) -> Self {
+    pub(crate) fn deep_clone(&self) -> Self {
         let mut v = SmallList::<GenericSelector<Impl>, 1>::init_capacity(self.v.len());
         for sel in self.v.slice() {
             v.append(sel.deep_clone());
@@ -1881,21 +1707,8 @@ impl<Impl: BunSelectorImpl> GenericSelectorList<Impl> {
         eql_selector_slice(self.v.slice(), rhs.v.slice())
     }
 
-    pub fn hash(&self, hasher: &mut Wyhash) {
+    pub(crate) fn hash(&self, hasher: &mut Wyhash) {
         hash_selector_slice(self.v.slice(), hasher);
-    }
-}
-
-impl<Impl: BunSelectorImpl> CssEql for GenericSelectorList<Impl> {
-    #[inline]
-    fn eql(&self, other: &Self) -> bool {
-        self.eql(other)
-    }
-}
-impl<Impl: BunSelectorImpl> CssHash for GenericSelectorList<Impl> {
-    #[inline]
-    fn hash(&self, hasher: &mut Wyhash) {
-        self.hash(hasher)
     }
 }
 
@@ -1919,45 +1732,22 @@ impl<Impl: BunSelectorImpl> CssHash for GenericSelectorList<Impl> {
 /// This reordering doesn't change the semantics of selector matching, and we
 /// handle it in to_css to make it invisible to serialization.
 #[derive(Clone)]
-pub struct GenericSelector<Impl: SelectorImpl> {
-    pub specificity_and_flags: SpecificityAndFlags,
-    pub components: Vec<GenericComponent<Impl>, ArenaPtr>,
+pub struct GenericSelector<'bump, Impl: SelectorImpl<'bump>> {
+    pub(crate) specificity_and_flags: SpecificityAndFlags,
+    pub(crate) components: Vec<GenericComponent<'bump, Impl>, ArenaPtr<'bump>>,
 }
 
-pub struct SelectorDebugFmt<'a, Impl: SelectorImpl>(pub &'a GenericSelector<Impl>);
-
-impl<'a, Impl: SelectorImpl> fmt::Display for SelectorDebugFmt<'a, Impl> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if !cfg!(debug_assertions) {
-            return Ok(());
-        }
-        // TODO(port): the Zig builds a fresh `Printer` and calls
-        // `tocss_servo::to_css_selector` into a buffer, then writes the buffer.
-        // blocked_on: `Printer::new_buffered` + `SymbolMap::default` (debug-
-        // only path; serialization body lives in `selector::tocss_servo`).
-        write!(f, "Selector(<{} components>)", self.0.components.len())
-    }
-}
-
-impl<Impl: BunSelectorImpl> GenericSelector<Impl> {
-    pub fn debug(&self) -> SelectorDebugFmt<'_, Impl> {
-        SelectorDebugFmt(self)
-    }
-
+impl<'bump, Impl: BunSelectorImpl<'bump>> GenericSelector<'bump, Impl> {
     /// Parse a selector, without any pseudo-element.
-    pub fn parse(parser: &mut SelectorParser, input: &mut CssParser) -> CResult<Self> {
+    pub fn parse(
+        parser: &mut SelectorParser,
+        input: &mut CssParser<'_, 'bump>,
+    ) -> CResult<'bump, Self> {
         let mut state = SelectorParsingState::empty();
         parse_selector::<Impl>(parser, input, &mut state, NestingRequirement::None)
     }
 
-    /// Do not call this! Use `serializer::serialize_selector()` or
-    /// `tocss_servo::to_css_selector()` instead.
-    #[deprecated = "use serializer::serialize_selector()"]
-    pub fn to_css(&self, _dest: &mut Printer) -> Result<(), PrintErr> {
-        unreachable!("use serializer::serialize_selector()");
-    }
-
-    pub fn append(&mut self, component: GenericComponent<Impl>) {
+    pub(crate) fn append(&mut self, component: GenericComponent<'bump, Impl>) {
         let index = 'index: {
             for (i, comp) in self.components.iter().enumerate() {
                 match comp {
@@ -1972,7 +1762,7 @@ impl<Impl: BunSelectorImpl> GenericSelector<Impl> {
         self.components.insert(index, component);
     }
 
-    pub fn deep_clone(&self) -> Self {
+    pub(crate) fn deep_clone(&self) -> Self {
         let alloc = *self.components.allocator();
         let mut components = Vec::with_capacity_in(self.components.len(), alloc);
         components.extend(self.components.iter().map(|c| c.deep_clone()));
@@ -1992,7 +1782,7 @@ impl<Impl: BunSelectorImpl> GenericSelector<Impl> {
                 .all(|(a, b)| a.eql(b))
     }
 
-    pub fn has_combinator(&self) -> bool {
+    pub(crate) fn has_combinator(&self) -> bool {
         for c in &self.components {
             if let GenericComponent::Combinator(comb) = c {
                 if comb.is_tree_combinator() {
@@ -2003,46 +1793,42 @@ impl<Impl: BunSelectorImpl> GenericSelector<Impl> {
         false
     }
 
-    pub fn has_pseudo_element(&self) -> bool {
-        self.specificity_and_flags.has_pseudo_element()
+    /// Also true for `::part()` and `::slotted()`.
+    pub(crate) fn has_pseudo_element(&self) -> bool {
+        !self.specificity_and_flags.flags.is_empty()
     }
 
     /// Returns count of simple selectors and combinators in the Selector.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.components.len()
     }
 
-    pub fn from_component(component: GenericComponent<Impl>) -> Self {
+    pub(crate) fn from_component(component: GenericComponent<'bump, Impl>) -> Self {
         Self::from_component_in(component, ArenaPtr::global())
     }
 
-    pub fn from_component_in(component: GenericComponent<Impl>, alloc: ArenaPtr) -> Self {
+    pub(crate) fn from_component_in(
+        component: GenericComponent<'bump, Impl>,
+        alloc: ArenaPtr<'bump>,
+    ) -> Self {
         let mut builder = SelectorBuilder::<Impl>::init_in(alloc);
         if let Some(combinator) = component.as_combinator() {
             builder.push_combinator(combinator);
         } else {
             builder.push_simple_selector(component);
         }
-        let result = builder.build(false, false, false);
+        let result = builder.build(SelectorFlags::empty());
         Self {
             specificity_and_flags: result.specificity_and_flags,
             components: result.components,
         }
     }
 
-    pub fn specificity(&self) -> u32 {
+    pub(crate) fn specificity(&self) -> u32 {
         self.specificity_and_flags.specificity
     }
 
-    pub fn parse_with_options(input: &mut CssParser, options: &ParserOptions) -> CResult<Self> {
-        let mut selector_parser = SelectorParser {
-            is_nesting_allowed: true,
-            options,
-        };
-        Self::parse(&mut selector_parser, input)
-    }
-
-    pub fn iter_raw_match_order(&self) -> RawMatchOrderIterator<'_, Impl> {
+    pub(crate) fn iter_raw_match_order(&self) -> RawMatchOrderIterator<'_, 'bump, Impl> {
         RawMatchOrderIterator {
             slice: &self.components,
             i: 0,
@@ -2052,14 +1838,17 @@ impl<Impl: BunSelectorImpl> GenericSelector<Impl> {
     /// Returns an iterator over the sequence of simple selectors and
     /// combinators, in parse order (from left to right), starting from
     /// `offset`.
-    pub fn iter_raw_parse_order_from(&self, offset: usize) -> RawParseOrderFromIter<'_, Impl> {
+    pub(crate) fn iter_raw_parse_order_from(
+        &self,
+        offset: usize,
+    ) -> RawParseOrderFromIter<'_, 'bump, Impl> {
         RawParseOrderFromIter {
             slice: &self.components[0..self.components.len() - offset],
             i: 0,
         }
     }
 
-    pub fn hash(&self, hasher: &mut Wyhash) {
+    pub(crate) fn hash(&self, hasher: &mut Wyhash) {
         self.specificity_and_flags.hash(hasher);
         for c in &self.components {
             c.hash(hasher);
@@ -2067,26 +1856,26 @@ impl<Impl: BunSelectorImpl> GenericSelector<Impl> {
     }
 }
 
-impl<Impl: BunSelectorImpl> CssEql for GenericSelector<Impl> {
+impl<'bump, Impl: BunSelectorImpl<'bump>> CssEql for GenericSelector<'bump, Impl> {
     #[inline]
     fn eql(&self, other: &Self) -> bool {
         self.eql(other)
     }
 }
-impl<Impl: BunSelectorImpl> CssHash for GenericSelector<Impl> {
+impl<'bump, Impl: BunSelectorImpl<'bump>> CssHash for GenericSelector<'bump, Impl> {
     #[inline]
     fn hash(&self, hasher: &mut Wyhash) {
         self.hash(hasher)
     }
 }
 
-pub struct RawMatchOrderIterator<'a, Impl: SelectorImpl> {
-    slice: &'a [GenericComponent<Impl>],
+pub struct RawMatchOrderIterator<'a, 'bump, Impl: SelectorImpl<'bump>> {
+    slice: &'a [GenericComponent<'bump, Impl>],
     i: usize,
 }
 
-impl<'a, Impl: SelectorImpl> Iterator for RawMatchOrderIterator<'a, Impl> {
-    type Item = &'a GenericComponent<Impl>;
+impl<'a, 'bump, Impl: SelectorImpl<'bump>> Iterator for RawMatchOrderIterator<'a, 'bump, Impl> {
+    type Item = &'a GenericComponent<'bump, Impl>;
     fn next(&mut self) -> Option<Self::Item> {
         if self.i >= self.slice.len() {
             return None;
@@ -2097,13 +1886,13 @@ impl<'a, Impl: SelectorImpl> Iterator for RawMatchOrderIterator<'a, Impl> {
     }
 }
 
-pub struct RawParseOrderFromIter<'a, Impl: SelectorImpl> {
-    slice: &'a [GenericComponent<Impl>],
+pub struct RawParseOrderFromIter<'a, 'bump, Impl: SelectorImpl<'bump>> {
+    slice: &'a [GenericComponent<'bump, Impl>],
     i: usize,
 }
 
-impl<'a, Impl: SelectorImpl> Iterator for RawParseOrderFromIter<'a, Impl> {
-    type Item = &'a GenericComponent<Impl>;
+impl<'a, 'bump, Impl: SelectorImpl<'bump>> Iterator for RawParseOrderFromIter<'a, 'bump, Impl> {
+    type Item = &'a GenericComponent<'bump, Impl>;
     fn next(&mut self) -> Option<Self::Item> {
         if !(self.i < self.slice.len()) {
             return None;
@@ -2123,7 +1912,7 @@ impl<'a, Impl: SelectorImpl> Iterator for RawParseOrderFromIter<'a, Impl> {
 ///
 /// [1] https://bugzilla.mozilla.org/show_bug.cgi?id=1357973
 #[derive(Clone)]
-pub enum GenericComponent<Impl: SelectorImpl> {
+pub enum GenericComponent<'bump, Impl: SelectorImpl<'bump>> {
     Combinator(Combinator),
 
     ExplicitAnyNamespace,
@@ -2135,7 +1924,7 @@ pub enum GenericComponent<Impl: SelectorImpl> {
     },
 
     ExplicitUniversalType,
-    LocalName(LocalName<Impl>),
+    LocalName(LocalName<'bump, Impl>),
 
     Id(Impl::LocalIdentifier),
     Class(Impl::LocalIdentifier),
@@ -2144,7 +1933,6 @@ pub enum GenericComponent<Impl: SelectorImpl> {
         local_name: Impl::LocalName,
         local_name_lower: Impl::LocalName,
     },
-    /// Used only when local_name is already lowercase.
     AttributeInNoNamespace {
         local_name: Impl::LocalName,
         operator: attrs::AttrSelectorOperator,
@@ -2153,15 +1941,15 @@ pub enum GenericComponent<Impl: SelectorImpl> {
         never_matches: bool,
     },
     /// Use a Box in the less common cases with more data to keep size_of::<Component>() small.
-    AttributeOther(Box<attrs::AttrSelectorWithOptionalNamespace<Impl>>),
+    AttributeOther(Box<attrs::AttrSelectorWithOptionalNamespace<'bump, Impl>>),
 
     /// Pseudo-classes
-    Negation(Box<[GenericSelector<Impl>]>),
+    Negation(Box<[GenericSelector<'bump, Impl>]>),
     Root,
     Empty,
     Scope,
     Nth(NthSelectorData),
-    NthOf(NthOfSelectorData<Impl>),
+    NthOf(NthOfSelectorData<'bump, Impl>),
     NonTsPseudoClass(Impl::NonTSPseudoClass),
     /// The ::slotted() pseudo-element:
     ///
@@ -2174,7 +1962,7 @@ pub enum GenericComponent<Impl: SelectorImpl> {
     /// in the rule hash, so we do that too.
     ///
     /// See https://github.com/w3c/csswg-drafts/issues/2158
-    Slotted(GenericSelector<Impl>),
+    Slotted(GenericSelector<'bump, Impl>),
     /// The `::part` pseudo-element.
     ///   https://drafts.csswg.org/css-shadow-parts/#part
     Part(Box<[Impl::Identifier]>),
@@ -2187,28 +1975,28 @@ pub enum GenericComponent<Impl: SelectorImpl> {
     /// in the rule hash, so we do that too.
     ///
     /// See https://github.com/w3c/csswg-drafts/issues/2158
-    Host(Option<GenericSelector<Impl>>),
+    Host(Option<GenericSelector<'bump, Impl>>),
     /// The `:where` pseudo-class.
     ///
     /// https://drafts.csswg.org/selectors/#zero-matches
     ///
     /// The inner argument is conceptually a SelectorList, but we move the
     /// selectors to the heap to keep Component small.
-    Where(Box<[GenericSelector<Impl>]>),
+    Where(Box<[GenericSelector<'bump, Impl>]>),
     /// The `:is` pseudo-class.
     ///
     /// https://drafts.csswg.org/selectors/#matches-pseudo
     ///
     /// Same comment as above re. the argument.
-    Is(Box<[GenericSelector<Impl>]>),
+    Is(Box<[GenericSelector<'bump, Impl>]>),
     Any {
         vendor_prefix: Impl::VendorPrefix,
-        selectors: Box<[GenericSelector<Impl>]>,
+        selectors: Box<[GenericSelector<'bump, Impl>]>,
     },
     /// The `:has` pseudo-class.
     ///
     /// https://www.w3.org/TR/selectors/#relational
-    Has(Box<[GenericSelector<Impl>]>),
+    Has(Box<[GenericSelector<'bump, Impl>]>),
     /// An implementation-dependent pseudo-element selector.
     PseudoElement(Impl::PseudoElement),
     /// A nesting selector:
@@ -2219,23 +2007,17 @@ pub enum GenericComponent<Impl: SelectorImpl> {
     Nesting,
 }
 
-impl<Impl: BunSelectorImpl> GenericComponent<Impl> {
-    /// If css modules is enabled these will be locally scoped
-    pub fn is_locally_scoped(&self) -> bool {
-        matches!(self, Self::Id(_) | Self::Class(_))
-    }
-
-    pub fn as_class(&self) -> Option<&Impl::LocalIdentifier> {
+impl<'bump, Impl: BunSelectorImpl<'bump>> GenericComponent<'bump, Impl> {
+    pub(crate) fn as_class(&self) -> Option<&Impl::LocalIdentifier> {
         match self {
             Self::Class(v) => Some(v),
             _ => None,
         }
     }
 
-    pub fn deep_clone(&self) -> Self {
-        // PORT NOTE: hand-written variant-walk (Zig `implementDeepClone`).
-        // Every borrowed payload (`Str`, `Ident.v`, `IdentOrRef`) is an
-        // arena-static identity copy; owning containers (`Vec`/`Box`) recurse.
+    pub(crate) fn deep_clone(&self) -> Self {
+        // Hand-written variant-walk.
+        // Borrowed payloads are copied; owning containers (`Vec`/`Box`) recurse.
         use GenericComponent as C;
         match self {
             C::Combinator(c) => C::Combinator(*c),
@@ -2345,14 +2127,7 @@ impl<Impl: BunSelectorImpl> GenericComponent<Impl> {
                     case_sensitivity: bc,
                     never_matches: bm,
                 },
-            ) => {
-                an.eql(bn)
-                    && ao == bo
-                    && ac == bc
-                    && am == bm
-                    // SAFETY: arena-owned slices live for the parse session.
-                    && unsafe { strings::eql(&**av, &**bv) }
-            }
+            ) => an.eql(bn) && ao == bo && ac == bc && am == bm && strings::eql(av, bv),
             (C::AttributeOther(a), C::AttributeOther(b)) => a.eql(b),
             (C::Negation(a), C::Negation(b))
             | (C::Where(a), C::Where(b))
@@ -2385,7 +2160,7 @@ impl<Impl: BunSelectorImpl> GenericComponent<Impl> {
         }
     }
 
-    pub fn as_combinator(&self) -> Option<Combinator> {
+    pub(crate) fn as_combinator(&self) -> Option<Combinator> {
         if let Self::Combinator(c) = self {
             Some(*c)
         } else {
@@ -2393,15 +2168,18 @@ impl<Impl: BunSelectorImpl> GenericComponent<Impl> {
         }
     }
 
-    pub fn convert_helper_is(s: Box<[GenericSelector<Impl>]>) -> Self {
+    pub(crate) fn convert_helper_is(s: Box<[GenericSelector<'bump, Impl>]>) -> Self {
         Self::Is(s)
     }
 
-    pub fn convert_helper_where(s: Box<[GenericSelector<Impl>]>) -> Self {
+    pub(crate) fn convert_helper_where(s: Box<[GenericSelector<'bump, Impl>]>) -> Self {
         Self::Where(s)
     }
 
-    pub fn convert_helper_any(s: Box<[GenericSelector<Impl>]>, prefix: Impl::VendorPrefix) -> Self {
+    pub(crate) fn convert_helper_any(
+        s: Box<[GenericSelector<'bump, Impl>]>,
+        prefix: Impl::VendorPrefix,
+    ) -> Self {
         Self::Any {
             vendor_prefix: prefix,
             selectors: s,
@@ -2409,24 +2187,17 @@ impl<Impl: BunSelectorImpl> GenericComponent<Impl> {
     }
 
     /// Returns true if this is a combinator.
-    pub fn is_combinator(&self) -> bool {
+    pub(crate) fn is_combinator(&self) -> bool {
         matches!(self, Self::Combinator(_))
     }
 
-    /// Do not call this! Use `serializer::serialize_component()` or
-    /// `tocss_servo::to_css_component()` instead.
-    #[deprecated = "use serializer::serialize_component()"]
-    pub fn to_css(&self, _dest: &mut Printer) -> Result<(), PrintErr> {
-        unreachable!("use serializer::serialize_component()");
-    }
-
-    pub fn hash(&self, hasher: &mut Wyhash) {
+    pub(crate) fn hash(&self, hasher: &mut Wyhash) {
         use GenericComponent as C;
-        // Zig `implementHash`: `bun.writeAnyToHasher(@intFromEnum(this))` then payload.
+        // Hash a variant tag, then the payload.
         // SAFETY: `GenericComponent` is `#[repr(Rust)]`; reading the discriminant
         // via `core::mem::discriminant` is stable but not byte-hashable. Use a
-        // per-arm tag instead (CSS hashing is in-process dedup only — self-
-        // consistency, not Zig-byte-identity, is the contract).
+        // per-arm tag instead (CSS hashing is in-process dedup only —
+        // self-consistency is the contract).
         macro_rules! tag {
             ($n:expr) => {
                 hasher.update(&($n as u32).to_ne_bytes())
@@ -2479,8 +2250,7 @@ impl<Impl: BunSelectorImpl> GenericComponent<Impl> {
                 tag!(10);
                 local_name.hash(hasher);
                 CssHash::hash(operator, hasher);
-                // SAFETY: arena-owned slice.
-                hasher.update(unsafe { crate::arena_str(*value) });
+                hasher.update(value);
                 CssHash::hash(case_sensitivity, hasher);
                 hasher.update(&[*never_matches as u8]);
             }
@@ -2552,29 +2322,43 @@ impl<Impl: BunSelectorImpl> GenericComponent<Impl> {
     }
 }
 
-impl<Impl: BunSelectorImpl> CssEql for GenericComponent<Impl> {
-    #[inline]
-    fn eql(&self, other: &Self) -> bool {
-        self.eql(other)
-    }
-}
-impl<Impl: BunSelectorImpl> CssHash for GenericComponent<Impl> {
-    #[inline]
-    fn hash(&self, hasher: &mut Wyhash) {
-        self.hash(hasher)
-    }
-}
-
-impl<Impl: BunSelectorImpl> fmt::Display for GenericComponent<Impl> {
+impl<'bump, Impl: BunSelectorImpl<'bump>> fmt::Display for GenericComponent<'bump, Impl> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // TODO(port): Zig matches on a few variants and falls through to `@tagName`.
-        // Rust enums need `strum::IntoStaticStr` for the tag name.
+        // A few variants get detail, the rest print
+        // their tag name. `BunSelectorImpl`
+        // pins `PseudoElement`/`LocalIdentifier` to the concrete types, whose
+        // `Display` impls handle the payloads.
         match self {
-            Self::LocalName(ln) => write!(f, "local_name={}", bstr::BStr::new(ln.name.v())),
+            Self::LocalName(ln) => write!(f, "local_name={}", bstr::BStr::new(ln.name.v)),
             Self::Combinator(c) => write!(f, "combinator='{}'", c),
-            Self::PseudoElement(_) => write!(f, "pseudo_element=<..>"),
-            Self::Class(_) => write!(f, "class=<..>"),
-            _ => write!(f, "<component>"),
+            Self::PseudoElement(pe) => write!(f, "pseudo_element={}", pe),
+            Self::Class(c) => write!(f, "class={}", c),
+            Self::ExplicitAnyNamespace => f.write_str("explicit_any_namespace"),
+            Self::ExplicitNoNamespace => f.write_str("explicit_no_namespace"),
+            Self::DefaultNamespace(_) => f.write_str("default_namespace"),
+            Self::Namespace { .. } => f.write_str("namespace"),
+            Self::ExplicitUniversalType => f.write_str("explicit_universal_type"),
+            Self::Id(_) => f.write_str("id"),
+            Self::AttributeInNoNamespaceExists { .. } => {
+                f.write_str("attribute_in_no_namespace_exists")
+            }
+            Self::AttributeInNoNamespace { .. } => f.write_str("attribute_in_no_namespace"),
+            Self::AttributeOther(_) => f.write_str("attribute_other"),
+            Self::Negation(_) => f.write_str("negation"),
+            Self::Root => f.write_str("root"),
+            Self::Empty => f.write_str("empty"),
+            Self::Scope => f.write_str("scope"),
+            Self::Nth(_) => f.write_str("nth"),
+            Self::NthOf(_) => f.write_str("nth_of"),
+            Self::NonTsPseudoClass(_) => f.write_str("non_ts_pseudo_class"),
+            Self::Slotted(_) => f.write_str("slotted"),
+            Self::Part(_) => f.write_str("part"),
+            Self::Host(_) => f.write_str("host"),
+            Self::Where(_) => f.write_str("where"),
+            Self::Is(_) => f.write_str("is"),
+            Self::Any { .. } => f.write_str("any"),
+            Self::Has(_) => f.write_str("has"),
+            Self::Nesting => f.write_str("nesting"),
         }
     }
 }
@@ -2589,14 +2373,14 @@ impl<Impl: BunSelectorImpl> fmt::Display for GenericComponent<Impl> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct NthSelectorData {
     pub ty: NthType,
-    pub is_function: bool,
-    pub a: i32,
-    pub b: i32,
+    pub(crate) is_function: bool,
+    pub(crate) a: i32,
+    pub(crate) b: i32,
 }
 
 impl NthSelectorData {
     /// Returns selector data for :only-{child,of-type}
-    pub fn only(of_type: bool) -> NthSelectorData {
+    pub(crate) fn only(of_type: bool) -> NthSelectorData {
         NthSelectorData {
             ty: if of_type {
                 NthType::OnlyOfType
@@ -2610,7 +2394,7 @@ impl NthSelectorData {
     }
 
     /// Returns selector data for :first-{child,of-type}
-    pub fn first(of_type: bool) -> NthSelectorData {
+    pub(crate) fn first(of_type: bool) -> NthSelectorData {
         NthSelectorData {
             ty: if of_type {
                 NthType::OfType
@@ -2624,7 +2408,7 @@ impl NthSelectorData {
     }
 
     /// Returns selector data for :last-{child,of-type}
-    pub fn last(of_type: bool) -> NthSelectorData {
+    pub(crate) fn last(of_type: bool) -> NthSelectorData {
         NthSelectorData {
             ty: if of_type {
                 NthType::LastOfType
@@ -2637,7 +2421,11 @@ impl NthSelectorData {
         }
     }
 
-    pub fn write_start(&self, dest: &mut Printer, is_function: bool) -> Result<(), PrintErr> {
+    pub(crate) fn write_start(
+        &self,
+        dest: &mut Printer,
+        is_function: bool,
+    ) -> Result<(), PrintErr> {
         dest.write_str(match self.ty {
             NthType::Child => {
                 if is_function {
@@ -2674,15 +2462,16 @@ impl NthSelectorData {
         })
     }
 
-    pub fn is_function_(&self) -> bool {
-        self.a != 0 || self.b != 1
+    pub(crate) fn is_function_(&self) -> bool {
+        // There is no `:first-col`.
+        matches!(self.ty, NthType::Col | NthType::LastCol) || self.a != 0 || self.b != 1
     }
 
     fn number_sign(num: i32) -> &'static str {
         if num >= 0 { "+" } else { "" }
     }
 
-    pub fn write_affine(&self, dest: &mut Printer) -> Result<(), PrintErr> {
+    pub(crate) fn write_affine(&self, dest: &mut Printer) -> Result<(), PrintErr> {
         // PERF: this could be made faster
         if self.a == 0 && self.b == 0 {
             dest.write_char(b'0')
@@ -2710,16 +2499,11 @@ impl NthSelectorData {
         }
     }
 
-    pub fn hash(&self, hasher: &mut Wyhash) {
+    pub(crate) fn hash(&self, hasher: &mut Wyhash) {
         hasher.update(&(self.ty as u32).to_ne_bytes());
         hasher.update(&[self.is_function as u8]);
         hasher.update(&self.a.to_ne_bytes());
         hasher.update(&self.b.to_ne_bytes());
-    }
-
-    #[inline]
-    pub fn deep_clone(&self) -> Self {
-        *self
     }
 }
 
@@ -2727,27 +2511,24 @@ impl NthSelectorData {
 /// nth-child(An+B [of S]?)).
 /// https://www.w3.org/TR/selectors-4/#nth-child-pseudo
 #[derive(Clone)]
-pub struct NthOfSelectorData<Impl: SelectorImpl> {
-    pub data: NthSelectorData,
-    pub selectors: Box<[GenericSelector<Impl>]>,
+pub struct NthOfSelectorData<'bump, Impl: SelectorImpl<'bump>> {
+    pub(crate) data: NthSelectorData,
+    pub(crate) selectors: Box<[GenericSelector<'bump, Impl>]>,
 }
 
-impl<Impl: BunSelectorImpl> NthOfSelectorData<Impl> {
+impl<'bump, Impl: BunSelectorImpl<'bump>> NthOfSelectorData<'bump, Impl> {
     pub fn eql(&self, rhs: &Self) -> bool {
         self.data.eql(&rhs.data) && eql_selector_slice(&self.selectors, &rhs.selectors)
     }
-    pub fn hash(&self, hasher: &mut Wyhash) {
+    pub(crate) fn hash(&self, hasher: &mut Wyhash) {
         self.data.hash(hasher);
         hash_selector_slice(&self.selectors, hasher);
     }
-    pub fn deep_clone(&self) -> Self {
+    pub(crate) fn deep_clone(&self) -> Self {
         Self {
             data: self.data,
             selectors: deep_clone_selector_slice(&self.selectors),
         }
-    }
-    pub fn nth_data(&self) -> NthSelectorData {
-        self.data
     }
 }
 
@@ -2768,7 +2549,7 @@ bitflags::bitflags! {
         /// whatever comes after them if so.
         const AFTER_SLOTTED = 1 << 1;
 
-        /// Whether we've parsed a ::part() pseudo-element already.
+        /// Whether we've parsed a ::part() or an element-backed pseudo-element already.
         ///
         /// If so, then we can only parse a subset of pseudo-elements, and
         /// whatever comes after them if so.
@@ -2800,42 +2581,46 @@ bitflags::bitflags! {
         const AFTER_WEBKIT_SCROLLBAR = 1 << 8;
         const AFTER_VIEW_TRANSITION = 1 << 9;
         const AFTER_UNKNOWN_PSEUDO_ELEMENT = 1 << 10;
+        const AFTER_SELECTION = 1 << 11;
+        /// Set with `AFTER_PART`, which alone lets unknown pseudo-classes and pseudo-elements through.
+        const AFTER_ELEMENT_BACKED = 1 << 12;
     }
 }
 
 impl SelectorParsingState {
     /// Whether we are after any of the pseudo-like things.
-    pub fn after_any_pseudo(self) -> bool {
+    pub(crate) fn after_any_pseudo(self) -> bool {
         self.intersects(Self::AFTER_PART | Self::AFTER_SLOTTED | Self::AFTER_PSEUDO_ELEMENT)
     }
 
-    pub fn allows_pseudos(self) -> bool {
+    pub(crate) fn allows_pseudos(self) -> bool {
         !self.contains(Self::AFTER_PSEUDO_ELEMENT) && !self.contains(Self::DISALLOW_PSEUDOS)
     }
 
-    pub fn allows_part(self) -> bool {
+    pub(crate) fn allows_part(self) -> bool {
         !self.contains(Self::DISALLOW_PSEUDOS) && !self.after_any_pseudo()
     }
 
-    pub fn allows_slotted(self) -> bool {
+    pub(crate) fn allows_slotted(self) -> bool {
         self.allows_part()
     }
 
-    pub fn allows_tree_structural_pseudo_classes(self) -> bool {
+    pub(crate) fn allows_tree_structural_pseudo_classes(self) -> bool {
         !self.after_any_pseudo()
     }
 
-    pub fn allows_non_functional_pseudo_classes(self) -> bool {
+    pub(crate) fn allows_non_functional_pseudo_classes(self) -> bool {
         !self.contains(Self::AFTER_SLOTTED)
             && !self.contains(Self::AFTER_NON_STATEFUL_PSEUDO_ELEMENT)
     }
 
-    pub fn allows_combinators(self) -> bool {
+    pub(crate) fn allows_combinators(self) -> bool {
         !self.contains(Self::DISALLOW_COMBINATORS)
     }
 
-    pub fn allows_custom_functional_pseudo_classes(self) -> bool {
-        !self.after_any_pseudo()
+    pub(crate) fn allows_custom_functional_pseudo_classes(self, is_valid_after_part: bool) -> bool {
+        !self.intersects(Self::AFTER_SLOTTED | Self::AFTER_PSEUDO_ELEMENT)
+            && (is_valid_after_part || !self.contains(Self::AFTER_PART))
     }
 }
 
@@ -2845,21 +2630,15 @@ impl SelectorParsingState {
 pub struct SpecificityAndFlags {
     /// There are two free bits here, since we use ten bits for each specificity
     /// kind (id, class, element).
-    pub specificity: u32,
+    pub(crate) specificity: u32,
     /// There's padding after this field due to the size of the flags.
-    pub flags: SelectorFlags,
+    pub(crate) flags: SelectorFlags,
 }
 
 impl SpecificityAndFlags {
-    pub fn has_pseudo_element(self) -> bool {
-        self.flags.contains(SelectorFlags::HAS_PSEUDO)
-    }
-    pub fn hash(self, hasher: &mut Wyhash) {
+    pub(crate) fn hash(self, hasher: &mut Wyhash) {
         hasher.update(&self.specificity.to_ne_bytes());
         hasher.update(&[self.flags.bits()]);
-    }
-    pub fn deep_clone(self) -> Self {
-        self
     }
 }
 
@@ -2890,6 +2669,8 @@ pub enum NestingRequirement {
     Prefixed,
     Contained,
     Implicit,
+    /// Directly in `@scope`: a leading combinator follows `&`, and nothing else is added.
+    Scoped,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, strum::IntoStaticStr, CssHash)]
@@ -2926,14 +2707,7 @@ pub enum Combinator {
 impl Combinator {
     // hash — via `#[derive(CssHash)]`.
 
-    /// Do not call this! Use `serializer::serialize_combinator()` or
-    /// `tocss_servo::to_css_combinator()` instead.
-    #[deprecated = "use serializer::serialize_combinator()"]
-    pub fn to_css(self, _dest: &mut Printer) -> Result<(), PrintErr> {
-        unreachable!("use serializer::serialize_combinator()");
-    }
-
-    pub fn is_tree_combinator(self) -> bool {
+    pub(crate) fn is_tree_combinator(self) -> bool {
         matches!(
             self,
             Self::Child | Self::Descendant | Self::NextSibling | Self::LaterSibling
@@ -2954,38 +2728,37 @@ impl fmt::Display for Combinator {
 }
 
 #[derive(Clone)]
-pub enum SelectorParseErrorKind {
+pub enum SelectorParseErrorKind<'bump> {
     InvalidState,
-    ClassNeedsIdent(Token),
-    PseudoElementExpectedIdent(Token),
-    UnsupportedPseudoClassOrElement(Str),
-    NoQualifiedNameInAttributeSelector(Token),
-    UnexpectedTokenInAttributeSelector(Token),
-    UnexpectedSelectorAfterPseudoElement(Token),
-    InvalidQualNameInAttr(Token),
-    ExpectedBarInAttr(Token),
+    ClassNeedsIdent(Token<'bump>),
+    PseudoElementExpectedIdent(Token<'bump>),
+    UnsupportedPseudoClassOrElement(&'bump [u8]),
+    NoQualifiedNameInAttributeSelector(Token<'bump>),
+    UnexpectedTokenInAttributeSelector(Token<'bump>),
+    UnexpectedSelectorAfterPseudoElement(Token<'bump>),
+    InvalidQualNameInAttr(Token<'bump>),
+    ExpectedBarInAttr(Token<'bump>),
     EmptySelector,
     DanglingCombinator,
-    InvalidPseudoClassBeforeWebkitScrollbar,
     InvalidPseudoClassAfterWebkitScrollbar,
     InvalidPseudoClassAfterPseudoElement,
     MissingNestingSelector,
     MissingNestingPrefix,
-    ExpectedNamespace(Str),
-    BadValueInAttr(Token),
-    ExplicitNamespaceUnexpectedToken(Token),
-    UnexpectedIdent(Str),
-    AmbiguousCssModuleClass(Str),
+    ExpectedNamespace(&'bump [u8]),
+    BadValueInAttr(Token<'bump>),
+    ExplicitNamespaceUnexpectedToken(Token<'bump>),
+    UnexpectedIdent(&'bump [u8]),
+    AmbiguousCssModuleClass(&'bump [u8]),
 }
 
-impl SelectorParseErrorKind {
-    pub fn into_default_parser_error(self) -> css::ParserError {
+impl<'bump> SelectorParseErrorKind<'bump> {
+    pub(crate) fn into_default_parser_error(self) -> css::ParserError<'bump> {
         css::ParserError::selector_error(self.into_selector_error())
     }
 
-    pub fn into_selector_error(self) -> css::SelectorError {
-        // PORT NOTE: `error.rs::SelectorError` variants are snake_case
-        // (`#[allow(non_camel_case_types)]` Zig-tagName parity).
+    pub(crate) fn into_selector_error(self) -> css::SelectorError<'bump> {
+        // `error.rs::SelectorError` variants are snake_case
+        // (`#[allow(non_camel_case_types)]`).
         use SelectorParseErrorKind as K;
         use css::SelectorError as S;
         match self {
@@ -3005,9 +2778,6 @@ impl SelectorParseErrorKind {
             K::ExpectedBarInAttr(token) => S::expected_bar_in_attr(token),
             K::EmptySelector => S::empty_selector,
             K::DanglingCombinator => S::dangling_combinator,
-            K::InvalidPseudoClassBeforeWebkitScrollbar => {
-                S::invalid_pseudo_class_before_webkit_scrollbar
-            }
             K::InvalidPseudoClassAfterWebkitScrollbar => {
                 S::invalid_pseudo_class_after_webkit_scrollbar
             }
@@ -3029,24 +2799,24 @@ impl SelectorParseErrorKind {
 }
 
 // `SourceLocation::new_custom_error` accepts `impl IntoParserError`.
-impl css::IntoParserError for SelectorParseErrorKind {
-    fn into_parser_error(self) -> css::ParserError {
+impl<'bump> css::IntoParserError<'bump> for SelectorParseErrorKind<'bump> {
+    fn into_parser_error(self) -> css::ParserError<'bump> {
         self.into_default_parser_error()
     }
 }
 
-pub enum SimpleSelectorParseResult<Impl: SelectorImpl> {
-    SimpleSelector(GenericComponent<Impl>),
+pub(crate) enum SimpleSelectorParseResult<'bump, Impl: SelectorImpl<'bump>> {
+    SimpleSelector(GenericComponent<'bump, Impl>),
     PseudoElement(Impl::PseudoElement),
-    SlottedPseudo(GenericSelector<Impl>),
+    SlottedPseudo(GenericSelector<'bump, Impl>),
     // todo_stuff.think_mem_mgmt
     PartPseudo(Box<[Impl::Identifier]>),
 }
 
 /// A pseudo element.
-// PORT NOTE: see PseudoClass — `PartialEq` derive dropped (Box<Selector>/TokenList).
+// See PseudoClass — `PartialEq` derive dropped (Box<Selector>/TokenList).
 #[derive(Clone, CssEql, CssHash)]
-pub enum PseudoElement {
+pub enum PseudoElement<'bump> {
     /// The [::after](https://drafts.csswg.org/css-pseudo-4/#selectordef-after) pseudo element.
     After,
     /// The [::before](https://drafts.csswg.org/css-pseudo-4/#selectordef-before) pseudo element.
@@ -3074,51 +2844,67 @@ pub enum PseudoElement {
     /// The [::cue()](https://w3c.github.io/webvtt/#cue-selector) functional pseudo element.
     CueFunction {
         /// The selector argument.
-        selector: Box<Selector>,
+        selector: Box<Selector<'bump>>,
     },
     /// The [::cue-region()](https://w3c.github.io/webvtt/#cue-region-selector) functional pseudo element.
     CueRegionFunction {
         /// The selector argument.
-        selector: Box<Selector>,
+        selector: Box<Selector<'bump>>,
     },
     /// The [::view-transition](https://w3c.github.io/csswg-drafts/css-view-transitions-1/#view-transition) pseudo element.
     ViewTransition,
     /// The [::view-transition-group()](https://w3c.github.io/csswg-drafts/css-view-transitions-1/#view-transition-group-pt-name-selector) functional pseudo element.
     ViewTransitionGroup {
-        /// A part name selector.
-        part_name: ViewTransitionPartName,
+        /// A part selector.
+        part: ViewTransitionPartSelector<'bump>,
     },
     /// The [::view-transition-image-pair()](https://w3c.github.io/csswg-drafts/css-view-transitions-1/#view-transition-image-pair-pt-name-selector) functional pseudo element.
     ViewTransitionImagePair {
-        /// A part name selector.
-        part_name: ViewTransitionPartName,
+        /// A part selector.
+        part: ViewTransitionPartSelector<'bump>,
     },
     /// The [::view-transition-old()](https://w3c.github.io/csswg-drafts/css-view-transitions-1/#view-transition-old-pt-name-selector) functional pseudo element.
     ViewTransitionOld {
-        /// A part name selector.
-        part_name: ViewTransitionPartName,
+        /// A part selector.
+        part: ViewTransitionPartSelector<'bump>,
     },
     /// The [::view-transition-new()](https://w3c.github.io/csswg-drafts/css-view-transitions-1/#view-transition-new-pt-name-selector) functional pseudo element.
     ViewTransitionNew {
-        /// A part name selector.
-        part_name: ViewTransitionPartName,
+        /// A part selector.
+        part: ViewTransitionPartSelector<'bump>,
+    },
+    /// The [::view-transition-group-children()](https://drafts.csswg.org/css-view-transitions-2/#::view-transition-group-children) functional pseudo element.
+    ViewTransitionGroupChildren {
+        /// A part selector.
+        part: ViewTransitionPartSelector<'bump>,
+    },
+    /// The [::details-content](https://drafts.csswg.org/css-pseudo-4/#details-content-pseudo) pseudo element.
+    DetailsContent,
+    /// The [::picker-icon](https://drafts.csswg.org/css-forms-1/#picker-icon-pseudo) pseudo element.
+    PickerIcon,
+    /// The [::checkmark](https://drafts.csswg.org/css-forms-1/#checkmark-pseudo) pseudo element.
+    Checkmark,
+    /// The [::picker()](https://drafts.csswg.org/css-forms-1/#picker-pseudo) functional pseudo element.
+    PickerFunction {
+        /// The identifier argument, e.g. `select` in `::picker(select)`.
+        identifier: Ident<'bump>,
     },
     /// An unknown pseudo element.
     Custom {
         /// The name of the pseudo element.
-        name: Str,
+        name: &'bump [u8],
     },
     /// An unknown functional pseudo element.
     CustomFunction {
         /// The name of the pseudo element.
-        name: Str,
+        name: &'bump [u8],
         /// The arguments of the pseudo element function.
-        arguments: TokenList,
+        arguments: TokenList<'bump>,
     },
 }
 
-impl PseudoElement {
-    pub fn is_equivalent(&self, other: &PseudoElement) -> bool {
+impl<'bump> PseudoElement<'bump> {
+    pub(crate) fn is_equivalent(&self, other: &PseudoElement<'bump>) -> bool {
         use PseudoElement as PE;
         if matches!(self, PE::Selection(_)) && matches!(other, PE::Selection(_)) {
             return true;
@@ -3136,11 +2922,14 @@ impl PseudoElement {
     }
 
     // eql / hash — provided by `#[derive(CssEql, CssHash)]`.
-    pub fn deep_clone(&self) -> Self {
+    pub(crate) fn deep_clone(&self) -> Self {
         self.clone()
     }
 
-    pub fn get_necessary_prefixes(&mut self, targets: &css::targets::Targets) -> css::VendorPrefix {
+    pub(crate) fn get_necessary_prefixes(
+        &mut self,
+        targets: &css::targets::Targets,
+    ) -> css::VendorPrefix {
         use PseudoElement as PE;
         use css::prefixes::Feature as F;
         let (p, feature): (&mut css::VendorPrefix, F) = match self {
@@ -3154,7 +2943,7 @@ impl PseudoElement {
         *p
     }
 
-    pub fn get_prefix(&self) -> css::VendorPrefix {
+    pub(crate) fn get_prefix(&self) -> css::VendorPrefix {
         use PseudoElement as PE;
         match self {
             PE::Selection(p) | PE::Placeholder(p) | PE::Backdrop(p) | PE::FileSelectorButton(p) => {
@@ -3164,7 +2953,7 @@ impl PseudoElement {
         }
     }
 
-    pub fn valid_after_slotted(&self) -> bool {
+    pub(crate) fn valid_after_slotted(&self) -> bool {
         use PseudoElement as PE;
         matches!(
             self,
@@ -3172,24 +2961,24 @@ impl PseudoElement {
         )
     }
 
-    pub fn is_unknown(&self) -> bool {
+    pub(crate) fn is_unknown(&self) -> bool {
         matches!(
             self,
             PseudoElement::Custom { .. } | PseudoElement::CustomFunction { .. }
         )
     }
 
-    pub fn accepts_state_pseudo_classes(&self) -> bool {
+    pub(crate) fn accepts_state_pseudo_classes(&self) -> bool {
         let _ = self;
         // Be lienient.
         true
     }
 
-    pub fn is_webkit_scrollbar(&self) -> bool {
+    pub(crate) fn is_webkit_scrollbar(&self) -> bool {
         matches!(self, PseudoElement::WebkitScrollbar(_))
     }
 
-    pub fn is_view_transition(&self) -> bool {
+    pub(crate) fn is_view_transition(&self) -> bool {
         use PseudoElement as PE;
         matches!(
             self,
@@ -3197,21 +2986,49 @@ impl PseudoElement {
                 | PE::ViewTransitionImagePair { .. }
                 | PE::ViewTransitionNew { .. }
                 | PE::ViewTransitionOld { .. }
+                | PE::ViewTransitionGroupChildren { .. }
         )
     }
 
-    pub fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
-        // PERF(alloc): I don't like making small allocations here for the string.
-        // PORT NOTE: see PseudoClass::to_css — write directly until
-        // `Printer::new_buffered` lands.
-        serialize::serialize_pseudo_element(self, dest, None)
+    /// Whether pseudo-classes and pseudo-elements can follow, as after `::part()`.
+    pub(crate) fn is_element_backed(&self) -> bool {
+        matches!(
+            self,
+            PseudoElement::DetailsContent | PseudoElement::PickerFunction { .. }
+        )
     }
 }
 
-impl fmt::Display for PseudoElement {
+impl fmt::Display for PseudoElement<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // TODO(port): @tagName — needs strum::IntoStaticStr.
-        write!(f, "<pseudo_element>")
+        f.write_str(match self {
+            Self::After => "after",
+            Self::Before => "before",
+            Self::FirstLine => "first_line",
+            Self::FirstLetter => "first_letter",
+            Self::Selection(_) => "selection",
+            Self::Placeholder(_) => "placeholder",
+            Self::Marker => "marker",
+            Self::Backdrop(_) => "backdrop",
+            Self::FileSelectorButton(_) => "file_selector_button",
+            Self::WebkitScrollbar(_) => "webkit_scrollbar",
+            Self::Cue => "cue",
+            Self::CueRegion => "cue_region",
+            Self::CueFunction { .. } => "cue_function",
+            Self::CueRegionFunction { .. } => "cue_region_function",
+            Self::ViewTransition => "view_transition",
+            Self::ViewTransitionGroup { .. } => "view_transition_group",
+            Self::ViewTransitionImagePair { .. } => "view_transition_image_pair",
+            Self::ViewTransitionOld { .. } => "view_transition_old",
+            Self::ViewTransitionNew { .. } => "view_transition_new",
+            Self::ViewTransitionGroupChildren { .. } => "view_transition_group_children",
+            Self::DetailsContent => "details_content",
+            Self::PickerIcon => "picker_icon",
+            Self::Checkmark => "checkmark",
+            Self::PickerFunction { .. } => "picker_function",
+            Self::Custom { .. } => "custom",
+            Self::CustomFunction { .. } => "custom_function",
+        })
     }
 }
 
@@ -3229,19 +3046,7 @@ pub enum NthType {
 }
 
 impl NthType {
-    pub fn is_only(self) -> bool {
-        self == NthType::OnlyChild || self == NthType::OnlyOfType
-    }
-
-    pub fn is_of_type(self) -> bool {
-        self == NthType::OfType || self == NthType::LastOfType || self == NthType::OnlyOfType
-    }
-
-    pub fn is_from_end(self) -> bool {
-        self == NthType::LastChild || self == NthType::LastOfType || self == NthType::LastCol
-    }
-
-    pub fn allows_of_selector(self) -> bool {
+    pub(crate) fn allows_of_selector(self) -> bool {
         self == NthType::Child || self == NthType::LastChild
     }
 }
@@ -3253,12 +3058,12 @@ impl NthType {
 /// * `Err(())`: Invalid selector, abort
 /// * `Ok(false)`: Not a type selector, could be something else. `input` was not consumed.
 /// * `Ok(true)`: Length 0 (`*|*`), 1 (`*|E` or `ns|*`) or 2 (`|E` or `ns|E`)
-pub fn parse_type_selector<Impl: BunSelectorImpl>(
+pub(crate) fn parse_type_selector<'bump, Impl: BunSelectorImpl<'bump>>(
     parser: &mut SelectorParser,
-    input: &mut CssParser,
+    input: &mut CssParser<'_, 'bump>,
     state: SelectorParsingState,
-    sink: &mut SelectorBuilder<Impl>,
-) -> CResult<bool> {
+    sink: &mut SelectorBuilder<'bump, Impl>,
+) -> CResult<'bump, bool> {
     let result = match parse_qualified_name::<Impl>(parser, input, false) {
         Ok(v) => v,
         Err(e) => {
@@ -3325,14 +3130,11 @@ pub fn parse_type_selector<Impl: BunSelectorImpl>(
         sink.push_simple_selector(GenericComponent::LocalName(LocalName {
             lower_name: {
                 // PERF: check if it's already lowercase
-                // PERF(port): was arena alloc — profile if hot (see `arena_lowercase`).
                 Ident {
                     v: arena_lowercase(input.arena(), name),
                 }
             },
-            name: Ident {
-                v: std::ptr::from_ref::<[u8]>(name),
-            },
+            name: Ident { v: name },
         }));
     } else {
         sink.push_simple_selector(GenericComponent::ExplicitUniversalType);
@@ -3346,18 +3148,19 @@ pub fn parse_type_selector<Impl: BunSelectorImpl>(
 /// * `Err(())`: Invalid selector, abort
 /// * `Ok(None)`: Not a simple selector, could be something else. `input` was not consumed.
 /// * `Ok(Some(_))`: Parsed a simple selector or pseudo-element
-pub fn parse_one_simple_selector<Impl: BunSelectorImpl>(
+pub(crate) fn parse_one_simple_selector<'bump, Impl: BunSelectorImpl<'bump>>(
     parser: &mut SelectorParser,
-    input: &mut CssParser,
+    input: &mut CssParser<'_, 'bump>,
     state: &mut SelectorParsingState,
-) -> CResult<Option<SimpleSelectorParseResult<Impl>>> {
-    type S<Impl> = SimpleSelectorParseResult<Impl>;
+    builder: &SelectorBuilder<'bump, Impl>,
+) -> CResult<'bump, Option<SimpleSelectorParseResult<'bump, Impl>>> {
+    type S<'bump, Impl> = SimpleSelectorParseResult<'bump, Impl>;
 
     let start = input.state();
     let token_location = input.current_source_location();
     let token_loc = input.position();
     let token = match input.next_including_whitespace() {
-        Ok(v) => v.clone(),
+        Ok(v) => *v,
         Err(_) => {
             input.reset(&start);
             return Ok(None);
@@ -3395,11 +3198,11 @@ pub fn parse_one_simple_selector<Impl: BunSelectorImpl>(
         Token::Colon => {
             let location = input.current_source_location();
             let (is_single_colon, next_token): (bool, Token) =
-                match input.next_including_whitespace()?.clone() {
-                    Token::Colon => (false, input.next_including_whitespace()?.clone()),
+                match *input.next_including_whitespace()? {
+                    Token::Colon => (false, *input.next_including_whitespace()?),
                     t => (true, t),
                 };
-            let (name, is_functional): (Str, bool) = match next_token {
+            let (name, is_functional): (&'bump [u8], bool) = match next_token {
                 Token::Ident(name) => (name, false),
                 Token::Function(name) => (name, true),
                 t => {
@@ -3409,7 +3212,18 @@ pub fn parse_one_simple_selector<Impl: BunSelectorImpl>(
             };
             let is_pseudo_element = !is_single_colon || is_css2_pseudo_element(name);
             if is_pseudo_element {
-                if !state.allows_pseudos() {
+                // css-pseudo-4 allows `::before::marker` and `::after::marker`.
+                let is_marker_of_generated_content = !is_functional
+                    && strings::eql_case_insensitive_ascii_check_length(name, b"marker")
+                    && matches!(
+                        builder.last_simple_selector(),
+                        Some(GenericComponent::PseudoElement(
+                            PseudoElement::Before | PseudoElement::After
+                        ))
+                    );
+                if is_marker_of_generated_content {
+                    state.insert(SelectorParsingState::AFTER_NON_STATEFUL_PSEUDO_ELEMENT);
+                } else if !state.allows_pseudos() {
                     return Err(input.new_custom_error(
                         SelectorParseErrorKind::InvalidState.into_default_parser_error(),
                     ));
@@ -3427,7 +3241,6 @@ pub fn parse_one_simple_selector<Impl: BunSelectorImpl>(
                         let names = input.parse_nested_block(
                             |input2: &mut CssParser| -> CResult<Box<[Impl::Identifier]>> {
                                 // todo_stuff.think_about_mem_mgmt
-                                // PERF(port): was arena ArrayList with capacity 1 — profile if hot.
                                 let mut result: Vec<Impl::Identifier> = Vec::with_capacity(1);
 
                                 result.push(Ident {
@@ -3464,11 +3277,18 @@ pub fn parse_one_simple_selector<Impl: BunSelectorImpl>(
                     input.parse_nested_block(|i: &mut CssParser| {
                         parser.parse_functional_pseudo_element(name, i)
                     })?
-                    // TODO(port): `Impl::PseudoElement` is `PseudoElement` for the concrete
-                    // `impl_::Selectors`; the generic path would need a `From`/trait bound.
                 } else {
                     parser.parse_pseudo_element(location, name)?
                 };
+
+                if state.contains(SelectorParsingState::AFTER_ELEMENT_BACKED)
+                    && pseudo_element.is_unknown()
+                    && !name.starts_with(b"-webkit-")
+                {
+                    return Err(input.new_custom_error(
+                        SelectorParseErrorKind::InvalidState.into_default_parser_error(),
+                    ));
+                }
 
                 if state.contains(SelectorParsingState::AFTER_SLOTTED)
                     && pseudo_element.valid_after_slotted()
@@ -3499,7 +3319,7 @@ pub fn parse_one_simple_selector<Impl: BunSelectorImpl>(
                     ));
                 }
                 let location = input.current_source_location();
-                let class = match input.next_including_whitespace()?.clone() {
+                let class = match *input.next_including_whitespace()? {
                     Token::Ident(class) => class,
                     t => {
                         let e = SelectorParseErrorKind::ClassNeedsIdent(t);
@@ -3525,13 +3345,13 @@ pub fn parse_one_simple_selector<Impl: BunSelectorImpl>(
     Ok(None)
 }
 
-pub fn parse_attribute_selector<Impl: BunSelectorImpl>(
+pub(crate) fn parse_attribute_selector<'bump, Impl: BunSelectorImpl<'bump>>(
     parser: &mut SelectorParser,
-    input: &mut CssParser,
-) -> CResult<GenericComponent<Impl>> {
-    type N<Impl> = attrs::NamespaceConstraint<attrs::NamespaceUrl<Impl>>;
+    input: &mut CssParser<'_, 'bump>,
+) -> CResult<'bump, GenericComponent<'bump, Impl>> {
+    type N<'bump, Impl> = attrs::NamespaceConstraint<attrs::NamespaceUrl<'bump, Impl>>;
 
-    let (namespace, local_name): (Option<N<Impl>>, Str) = 'brk: {
+    let (namespace, local_name): (Option<N<Impl>>, &'bump [u8]) = 'brk: {
         input.skip_whitespace();
 
         let qname = parse_qualified_name::<Impl>(parser, input, true)?;
@@ -3568,11 +3388,10 @@ pub fn parse_attribute_selector<Impl: BunSelectorImpl>(
     let location = input.current_source_location();
     let operator: attrs::AttrSelectorOperator = 'operator: {
         let tok = match input.next() {
-            Ok(v) => v.clone(),
+            Ok(v) => *v,
             Err(_) => {
                 // [foo]
-                // PERF(port): was arena alloc — profile if hot (see `arena_lowercase`).
-                let local_name_lower: *const [u8] = arena_lowercase(input.arena(), local_name);
+                let local_name_lower = arena_lowercase(input.arena(), local_name);
                 if let Some(ns) = namespace {
                     let x = attrs::AttrSelectorWithOptionalNamespace::<Impl> {
                         namespace: Some(ns),
@@ -3618,12 +3437,9 @@ pub fn parse_attribute_selector<Impl: BunSelectorImpl>(
         ));
     };
 
-    // PORT NOTE: `expect_ident_or_string` returns `&'_ [u8]` (lifetime-tied to
-    // `&mut *input`); `parse_attribute_flags(input)` below needs `input` again.
-    // Clone the token so the borrow is released before we re-borrow.
-    let value_str: Str = {
+    let value_str: &'bump [u8] = {
         let value_loc = input.current_source_location();
-        let tok = input.next()?.clone();
+        let tok = *input.next()?;
         match tok {
             Token::Ident(v) | Token::QuotedString(v) => v,
             t => {
@@ -3645,8 +3461,8 @@ pub fn parse_attribute_selector<Impl: BunSelectorImpl>(
 
     let attribute_flags = parse_attribute_flags(input)?;
 
-    let value: Impl::AttrValue = std::ptr::from_ref::<[u8]>(value_str);
-    let (local_name_lower, local_name_is_ascii_lowercase): (Impl::LocalName, bool) = 'brk: {
+    let value: Impl::AttrValue = value_str;
+    let local_name_lower: Impl::LocalName = 'brk: {
         let first_uppercase = 'a: {
             for (i, &b) in local_name.iter().enumerate() {
                 if b >= b'A' && b <= b'Z' {
@@ -3657,27 +3473,19 @@ pub fn parse_attribute_selector<Impl: BunSelectorImpl>(
         };
         if let Some(first_uppercase) = first_uppercase {
             let str_ = &local_name[first_uppercase..];
-            // PERF(port): was arena alloc — profile if hot (see `arena_lowercase`).
-            let lowered: *const [u8] = arena_lowercase(input.arena(), str_);
-            break 'brk (Ident { v: lowered }, false);
+            let lowered = arena_lowercase(input.arena(), str_);
+            break 'brk Ident { v: lowered };
         } else {
-            break 'brk (
-                Ident {
-                    v: std::ptr::from_ref::<[u8]>(local_name),
-                },
-                true,
-            );
+            break 'brk Ident { v: local_name };
         }
     };
     let case_sensitivity: attrs::ParsedCaseSensitivity =
-        attribute_flags.to_case_sensitivity(local_name_lower.v(), namespace.is_some());
-    if namespace.is_some() && !local_name_is_ascii_lowercase {
+        attribute_flags.to_case_sensitivity(local_name_lower.v, namespace.is_some());
+    if namespace.is_some() {
         Ok(GenericComponent::AttributeOther(Box::new(
             attrs::AttrSelectorWithOptionalNamespace::<Impl> {
                 namespace,
-                local_name: Ident {
-                    v: std::ptr::from_ref::<[u8]>(local_name),
-                },
+                local_name: Ident { v: local_name },
                 local_name_lower,
                 never_matches,
                 operation: attrs::ParsedAttrSelectorOperation::WithValue {
@@ -3701,7 +3509,7 @@ pub fn parse_attribute_selector<Impl: BunSelectorImpl>(
 /// Returns whether the name corresponds to a CSS2 pseudo-element that
 /// can be specified with the single colon syntax (in addition to the
 /// double-colon syntax, which can be used for all pseudo-elements).
-pub fn is_css2_pseudo_element(name: &[u8]) -> bool {
+pub(crate) fn is_css2_pseudo_element(name: &[u8]) -> bool {
     // ** Do not add to this list! **
     crate::match_ignore_ascii_case! { name, {
         b"before" | b"after" | b"first-line" | b"first-letter" => true,
@@ -3710,37 +3518,41 @@ pub fn is_css2_pseudo_element(name: &[u8]) -> bool {
 }
 
 /// Parses one compound selector suitable for nested stuff like :-moz-any, etc.
-pub fn parse_inner_compound_selector<Impl: BunSelectorImpl>(
+pub(crate) fn parse_inner_compound_selector<'bump, Impl: BunSelectorImpl<'bump>>(
     parser: &mut SelectorParser,
-    input: &mut CssParser,
+    input: &mut CssParser<'_, 'bump>,
     state: &mut SelectorParsingState,
-) -> CResult<GenericSelector<Impl>> {
+) -> CResult<'bump, GenericSelector<'bump, Impl>> {
     let mut child_state = {
         let mut child_state = *state;
         child_state.insert(SelectorParsingState::DISALLOW_PSEUDOS);
         child_state.insert(SelectorParsingState::DISALLOW_COMBINATORS);
         child_state
     };
-    let result = parse_selector::<Impl>(parser, input, &mut child_state, NestingRequirement::None)?;
+    // A bare `:global` ends with its selector.
+    let flags = input.flags;
+    let result = parse_selector::<Impl>(parser, input, &mut child_state, NestingRequirement::None);
+    input.flags = flags;
+    let result = result?;
     if child_state.contains(SelectorParsingState::AFTER_NESTING) {
         state.insert(SelectorParsingState::AFTER_NESTING);
     }
     Ok(result)
 }
 
-pub fn parse_functional_pseudo_class<Impl: BunSelectorImpl>(
+pub(crate) fn parse_functional_pseudo_class<'bump, Impl: BunSelectorImpl<'bump>>(
     parser: &mut SelectorParser,
-    input: &mut CssParser,
-    name: Str,
+    input: &mut CssParser<'_, 'bump>,
+    name: &'bump [u8],
     state: &mut SelectorParsingState,
-) -> CResult<GenericComponent<Impl>> {
+) -> CResult<'bump, GenericComponent<'bump, Impl>> {
     crate::match_ignore_ascii_case! { name, {
-        b"nth-child" => return parse_nth_pseudo_class::<Impl>(parser, input, *state, NthType::Child),
-        b"nth-of-type" => return parse_nth_pseudo_class::<Impl>(parser, input, *state, NthType::OfType),
-        b"nth-last-child" => return parse_nth_pseudo_class::<Impl>(parser, input, *state, NthType::LastChild),
-        b"nth-last-of-type" => return parse_nth_pseudo_class::<Impl>(parser, input, *state, NthType::LastOfType),
-        b"nth-col" => return parse_nth_pseudo_class::<Impl>(parser, input, *state, NthType::Col),
-        b"nth-last-col" => return parse_nth_pseudo_class::<Impl>(parser, input, *state, NthType::LastCol),
+        b"nth-child" => return parse_nth_pseudo_class::<Impl>(parser, input, state, NthType::Child),
+        b"nth-of-type" => return parse_nth_pseudo_class::<Impl>(parser, input, state, NthType::OfType),
+        b"nth-last-child" => return parse_nth_pseudo_class::<Impl>(parser, input, state, NthType::LastChild),
+        b"nth-last-of-type" => return parse_nth_pseudo_class::<Impl>(parser, input, state, NthType::LastOfType),
+        b"nth-col" => return parse_nth_pseudo_class::<Impl>(parser, input, state, NthType::Col),
+        b"nth-last-col" => return parse_nth_pseudo_class::<Impl>(parser, input, state, NthType::LastCol),
         b"is" => if parser.parse_is_and_where() {
             return parse_is_or_where::<Impl, _>(parser, input, state, |s| GenericComponent::convert_helper_is(s));
         },
@@ -3768,7 +3580,12 @@ pub fn parse_functional_pseudo_class<Impl: BunSelectorImpl>(
         });
     }
 
-    if !state.allows_custom_functional_pseudo_classes() {
+    // Of these, `::part()` takes `:dir()`, `:lang()` and `:state()`.
+    let is_valid_after_part = crate::match_ignore_ascii_case! { name, {
+        b"dir" | b"lang" | b"state" => true,
+        _ => false,
+    }};
+    if !state.allows_custom_functional_pseudo_classes(is_valid_after_part) {
         return Err(input
             .new_custom_error(SelectorParseErrorKind::InvalidState.into_default_parser_error()));
     }
@@ -3776,16 +3593,14 @@ pub fn parse_functional_pseudo_class<Impl: BunSelectorImpl>(
     let result = parser.parse_non_ts_functional_pseudo_class(name, input)?;
 
     Ok(GenericComponent::NonTsPseudoClass(result))
-    // TODO(port): `Impl::NonTSPseudoClass` is `PseudoClass` for the concrete impl;
-    // generic path would need a `From` bound.
 }
 
-pub fn parse_simple_pseudo_class<Impl: BunSelectorImpl>(
+pub(crate) fn parse_simple_pseudo_class<'bump, Impl: BunSelectorImpl<'bump>>(
     parser: &mut SelectorParser,
     location: css::SourceLocation,
-    name: Str,
+    name: &'bump [u8],
     state: SelectorParsingState,
-) -> CResult<GenericComponent<Impl>> {
+) -> CResult<'bump, GenericComponent<'bump, Impl>> {
     if !state.allows_non_functional_pseudo_classes() {
         return Err(location
             .new_custom_error(SelectorParseErrorKind::InvalidState.into_default_parser_error()));
@@ -3826,15 +3641,27 @@ pub fn parse_simple_pseudo_class<Impl: BunSelectorImpl>(
             ));
         }
     } else if state.contains(SelectorParsingState::AFTER_PSEUDO_ELEMENT) {
-        if !pseudo_class.is_user_action_state() {
+        // WebKit and Blink take `:window-inactive` after `::selection`.
+        if !pseudo_class.is_user_action_state()
+            && !(state.contains(SelectorParsingState::AFTER_SELECTION)
+                && matches!(pseudo_class, PseudoClass::WindowInactive))
+        {
             return Err(location.new_custom_error(
                 SelectorParseErrorKind::InvalidPseudoClassAfterPseudoElement
                     .into_default_parser_error(),
             ));
         }
-    } else if !pseudo_class.is_valid_before_webkit_scrollbar() {
+    } else if state.intersects(match pseudo_class {
+        // Unlike lightningcss, valid in a plain compound, as in WebKit and Blink.
+        PseudoClass::WebkitScrollbar(_) => {
+            SelectorParsingState::AFTER_PART | SelectorParsingState::AFTER_UNKNOWN_PSEUDO_ELEMENT
+        }
+        PseudoClass::WindowInactive => SelectorParsingState::AFTER_UNKNOWN_PSEUDO_ELEMENT,
+        PseudoClass::Custom { .. } => SelectorParsingState::AFTER_ELEMENT_BACKED,
+        _ => SelectorParsingState::empty(),
+    }) {
         return Err(location.new_custom_error(
-            SelectorParseErrorKind::InvalidPseudoClassBeforeWebkitScrollbar
+            SelectorParseErrorKind::InvalidPseudoClassAfterPseudoElement
                 .into_default_parser_error(),
         ));
     }
@@ -3842,12 +3669,12 @@ pub fn parse_simple_pseudo_class<Impl: BunSelectorImpl>(
     Ok(GenericComponent::NonTsPseudoClass(pseudo_class))
 }
 
-pub fn parse_nth_pseudo_class<Impl: BunSelectorImpl>(
+pub(crate) fn parse_nth_pseudo_class<'bump, Impl: BunSelectorImpl<'bump>>(
     parser: &mut SelectorParser,
-    input: &mut CssParser,
-    state: SelectorParsingState,
+    input: &mut CssParser<'_, 'bump>,
+    state: &mut SelectorParsingState,
     ty: NthType,
-) -> CResult<GenericComponent<Impl>> {
+) -> CResult<'bump, GenericComponent<'bump, Impl>> {
     if !state.allows_tree_structural_pseudo_classes() {
         return Err(input
             .new_custom_error(SelectorParseErrorKind::InvalidState.into_default_parser_error()));
@@ -3873,19 +3700,25 @@ pub fn parse_nth_pseudo_class<Impl: BunSelectorImpl>(
     // Whitespace between "of" and the selector list is optional
     // https://github.com/w3c/csswg-drafts/issues/8285
     let mut child_state = {
-        let mut s = state;
+        let mut s = *state;
         s.insert(SelectorParsingState::SKIP_DEFAULT_NAMESPACE);
         s.insert(SelectorParsingState::DISALLOW_PSEUDOS);
         s
     };
 
+    // The of-list is a <complex-real-selector-list>, which is not forgiving: one
+    // invalid selector invalidates the whole pseudo-class. Forgiving recovery would
+    // leave the list empty, which has no valid serialization (`:nth-child(2n of )`).
     let selectors = GenericSelectorList::<Impl>::parse_with_state(
         parser,
         input,
         &mut child_state,
-        ParseErrorRecovery::IgnoreInvalidSelector,
+        ParseErrorRecovery::DiscardList,
         NestingRequirement::None,
     )?;
+    if child_state.contains(SelectorParsingState::AFTER_NESTING) {
+        state.insert(SelectorParsingState::AFTER_NESTING);
+    }
 
     Ok(GenericComponent::NthOf(NthOfSelectorData {
         data: nth_data,
@@ -3895,14 +3728,14 @@ pub fn parse_nth_pseudo_class<Impl: BunSelectorImpl>(
 
 /// `func` must take `Box<[GenericSelector<Impl>]>` (plus any captured extras) and
 /// return a `GenericComponent<Impl>`.
-pub fn parse_is_or_where<Impl: BunSelectorImpl, F>(
+pub(crate) fn parse_is_or_where<'bump, Impl: BunSelectorImpl<'bump>, F>(
     parser: &mut SelectorParser,
-    input: &mut CssParser,
+    input: &mut CssParser<'_, 'bump>,
     state: &mut SelectorParsingState,
     func: F,
-) -> CResult<GenericComponent<Impl>>
+) -> CResult<'bump, GenericComponent<'bump, Impl>>
 where
-    F: FnOnce(Box<[GenericSelector<Impl>]>) -> GenericComponent<Impl>,
+    F: FnOnce(Box<[GenericSelector<'bump, Impl>]>) -> GenericComponent<'bump, Impl>,
 {
     debug_assert!(parser.parse_is_and_where());
     // https://drafts.csswg.org/selectors/#matches-pseudo:
@@ -3930,24 +3763,26 @@ where
 
     let selector_slice = inner.into_boxed_selectors();
 
-    // PORT NOTE: Zig threaded extra `args_` through an ArgsTuple to `func`; in Rust
-    // the closure captures extras directly (e.g. `prefix` for `:any()`).
+    // The closure captures extra args directly (e.g. `prefix` for `:any()`).
     let result = func(selector_slice);
 
     Ok(result)
 }
 
-pub fn parse_has<Impl: BunSelectorImpl>(
+pub(crate) fn parse_has<'bump, Impl: BunSelectorImpl<'bump>>(
     parser: &mut SelectorParser,
-    input: &mut CssParser,
+    input: &mut CssParser<'_, 'bump>,
     state: &mut SelectorParsingState,
-) -> CResult<GenericComponent<Impl>> {
+) -> CResult<'bump, GenericComponent<'bump, Impl>> {
     let mut child_state = *state;
+    // Since https://github.com/w3c/csswg-drafts/issues/7676, :has() takes a
+    // <relative-selector-list>, which is not forgiving. Forgiving recovery would
+    // leave the list empty, which has no valid serialization (`:has()`).
     let inner = GenericSelectorList::<Impl>::parse_relative_with_state(
         parser,
         input,
         &mut child_state,
-        parser.is_and_where_error_recovery(),
+        ParseErrorRecovery::DiscardList,
         NestingRequirement::None,
     )?;
 
@@ -3959,11 +3794,11 @@ pub fn parse_has<Impl: BunSelectorImpl>(
 
 /// Level 3: Parse **one** simple_selector.  (Though we might insert a second
 /// implied "<defaultns>|*" type selector.)
-pub fn parse_negation<Impl: BunSelectorImpl>(
+pub(crate) fn parse_negation<'bump, Impl: BunSelectorImpl<'bump>>(
     parser: &mut SelectorParser,
-    input: &mut CssParser,
+    input: &mut CssParser<'_, 'bump>,
     state: &mut SelectorParsingState,
-) -> CResult<GenericComponent<Impl>> {
+) -> CResult<'bump, GenericComponent<'bump, Impl>> {
     let mut child_state = *state;
     child_state.insert(SelectorParsingState::SKIP_DEFAULT_NAMESPACE);
     child_state.insert(SelectorParsingState::DISALLOW_PSEUDOS);
@@ -3983,12 +3818,12 @@ pub fn parse_negation<Impl: BunSelectorImpl>(
     Ok(GenericComponent::Negation(list.into_boxed_selectors()))
 }
 
-pub enum OptionalQName<Impl: SelectorImpl> {
-    Some(QNamePrefix<Impl>, Option<Str>),
-    None(Token),
+pub(crate) enum OptionalQName<'bump, Impl: SelectorImpl<'bump>> {
+    Some(QNamePrefix<'bump, Impl>, Option<&'bump [u8]>),
+    None(Token<'bump>),
 }
 
-pub enum QNamePrefix<Impl: SelectorImpl> {
+pub(crate) enum QNamePrefix<'bump, Impl: SelectorImpl<'bump>> {
     ImplicitNoNamespace,                          // `foo` in attr selectors
     ImplicitAnyNamespace,                         // `foo` in type selectors, without a default ns
     ImplicitDefaultNamespace(Impl::NamespaceUrl), // `foo` in type selectors, with a default ns
@@ -4001,15 +3836,15 @@ pub enum QNamePrefix<Impl: SelectorImpl> {
 /// * `Ok(None(token))`: Not a simple selector, could be something else. `input` was not consumed,
 ///                      but the token is still returned.
 /// * `Ok(Some(namespace, local_name))`: `None` for the local name means a `*` universal selector
-pub fn parse_qualified_name<Impl: BunSelectorImpl>(
+pub(crate) fn parse_qualified_name<'bump, Impl: BunSelectorImpl<'bump>>(
     parser: &mut SelectorParser,
-    input: &mut CssParser,
+    input: &mut CssParser<'_, 'bump>,
     in_attr_selector: bool,
-) -> CResult<OptionalQName<Impl>> {
+) -> CResult<'bump, OptionalQName<'bump, Impl>> {
     let start = input.state();
 
     let tok = match input.next_including_whitespace() {
-        Ok(v) => v.clone(),
+        Ok(v) => *v,
         Err(e) => {
             input.reset(&start);
             return Err(e);
@@ -4026,8 +3861,7 @@ pub fn parse_qualified_name<Impl: BunSelectorImpl>(
             };
             if n {
                 let prefix: Impl::NamespacePrefix = Ident { v: value };
-                let result: Option<Impl::NamespaceUrl> =
-                    parser.namespace_for_prefix(Ident { v: value });
+                let result: Option<Impl::NamespaceUrl> = parser.namespace_for_prefix(value);
                 let url: Impl::NamespaceUrl = match result {
                     Some(url) => url,
                     None => {
@@ -4069,7 +3903,7 @@ pub fn parse_qualified_name<Impl: BunSelectorImpl>(
                         );
                     }
                 }
-                // PORT NOTE: reshaped for borrowck — clone token before reset.
+                // Reshaped for borrowck — clone token before reset.
                 let result_cloned = result.cloned();
                 input.reset(&after_star);
                 if in_attr_selector {
@@ -4098,10 +3932,10 @@ pub fn parse_qualified_name<Impl: BunSelectorImpl>(
     Ok(OptionalQName::None(tok))
 }
 
-fn parse_qualified_name_default_namespace_helper<Impl: BunSelectorImpl>(
+fn parse_qualified_name_default_namespace_helper<'bump, Impl: BunSelectorImpl<'bump>>(
     parser: &mut SelectorParser,
-    local_name: Option<Str>,
-) -> OptionalQName<Impl> {
+    local_name: Option<&'bump [u8]>,
+) -> OptionalQName<'bump, Impl> {
     let namespace: QNamePrefix<Impl> = if let Some(url) = parser.default_namespace() {
         QNamePrefix::ImplicitDefaultNamespace(url)
     } else {
@@ -4110,13 +3944,13 @@ fn parse_qualified_name_default_namespace_helper<Impl: BunSelectorImpl>(
     OptionalQName::Some(namespace, local_name)
 }
 
-fn parse_qualified_name_eplicit_namespace_helper<Impl: BunSelectorImpl>(
-    input: &mut CssParser,
-    namespace: QNamePrefix<Impl>,
+fn parse_qualified_name_eplicit_namespace_helper<'bump, Impl: BunSelectorImpl<'bump>>(
+    input: &mut CssParser<'_, 'bump>,
+    namespace: QNamePrefix<'bump, Impl>,
     in_attr_selector: bool,
-) -> CResult<OptionalQName<Impl>> {
+) -> CResult<'bump, OptionalQName<'bump, Impl>> {
     let location = input.current_source_location();
-    let t = input.next_including_whitespace()?.clone();
+    let t = *input.next_including_whitespace()?;
     match &t {
         Token::Ident(local_name) => return Ok(OptionalQName::Some(namespace, Some(*local_name))),
         // `*` is only a valid local name outside of attribute selectors;
@@ -4134,23 +3968,23 @@ fn parse_qualified_name_eplicit_namespace_helper<Impl: BunSelectorImpl>(
 }
 
 #[derive(Clone, PartialEq)]
-pub struct LocalName<Impl: SelectorImpl> {
+pub struct LocalName<'bump, Impl: SelectorImpl<'bump>> {
     pub name: Impl::LocalName,
-    pub lower_name: Impl::LocalName,
+    pub(crate) lower_name: Impl::LocalName,
 }
 
-impl<Impl: BunSelectorImpl> LocalName<Impl> {
+impl<'bump, Impl: BunSelectorImpl<'bump>> LocalName<'bump, Impl> {
     pub fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
         IdentFns::to_css(&self.name, dest)
     }
     pub fn eql(&self, rhs: &Self) -> bool {
         self.name.eql(&rhs.name) && self.lower_name.eql(&rhs.lower_name)
     }
-    pub fn hash(&self, hasher: &mut Wyhash) {
+    pub(crate) fn hash(&self, hasher: &mut Wyhash) {
         self.name.hash(hasher);
         self.lower_name.hash(hasher);
     }
-    pub fn deep_clone(&self) -> Self {
+    pub(crate) fn deep_clone(&self) -> Self {
         Self {
             name: self.name,
             lower_name: self.lower_name,
@@ -4170,7 +4004,7 @@ pub enum AttributeFlags {
 }
 
 impl AttributeFlags {
-    pub fn to_case_sensitivity(
+    pub(crate) fn to_case_sensitivity(
         self,
         local_name: &[u8],
         have_namespace: bool,
@@ -4182,7 +4016,7 @@ impl AttributeFlags {
             }
             AttributeFlags::CaseSensitivityDependsOnName => {
                 // <https://html.spec.whatwg.org/multipage/#selectors>
-                if !have_namespace && is_html_case_insensitive_attribute(local_name) {
+                if !have_namespace && HTML_CASE_INSENSITIVE_ATTRIBUTES.contains(local_name) {
                     return attrs::ParsedCaseSensitivity::AsciiCaseInsensitiveIfInHtmlElementInHtmlDocument;
                 }
                 attrs::ParsedCaseSensitivity::CaseSensitive
@@ -4191,127 +4025,88 @@ impl AttributeFlags {
     }
 }
 
-/// HTML attributes whose value is matched ASCII-case-insensitively when no
-/// explicit `s`/`i` flag is given on the attribute selector.
-/// <https://html.spec.whatwg.org/multipage/#selectors>
-///
-/// PERF(port): Zig used `ComptimeEnumMap.has` (zero-cost membership at
-/// comptime). An earlier `phf::Set` port paid, on every
-/// `[attr=val]` selector, a 32-bit FNV-ish hash over the name plus a
-/// bounds check, indirect load, and full key compare — measurable in CSS
-/// bundling profiles where the dominant inputs (`class`, `href`, `data-*`,
-/// `aria-*`) are *misses*. A 2-level open-coded dispatch (length →
-/// first-byte → exact bytes) rejects those misses in ≤2 scalar compares and
-/// resolves hits in ≤3 short slice compares; the 46-entry table is small
-/// enough that LLVM unrolls each leaf into a single word/SIMD compare.
-#[inline]
-fn is_html_case_insensitive_attribute(name: &[u8]) -> bool {
-    // 46 entries, lengths 3..=14. Buckets at len 5/7/8 are dense (11/7/8
-    // entries) so a flat `matches!` per length would degrade to a linear
-    // scan there; the inner first-byte gate keeps every leaf at ≤3 candidates.
-    match name.len() {
-        3 => match name[0] {
-            b'd' => name == b"dir",
-            b'r' => matches!(name, b"rel" | b"rev"),
-            _ => false,
-        },
-        4 => match name[0] {
-            b'a' => name == b"axis",
-            b'f' => name == b"face",
-            b'l' => matches!(name, b"lang" | b"link"),
-            b't' => matches!(name, b"text" | b"type"),
-            _ => false,
-        },
-        5 => match name[0] {
-            b'a' => matches!(name, b"align" | b"alink"),
-            b'c' => matches!(name, b"clear" | b"color"),
-            b'd' => name == b"defer",
-            b'f' => name == b"frame",
-            b'm' => name == b"media",
-            b'r' => name == b"rules",
-            b's' => matches!(name, b"scope" | b"shape"),
-            b'v' => name == b"vlink",
-            _ => false,
-        },
-        6 => match name[0] {
-            b'a' => name == b"accept",
-            b'm' => name == b"method",
-            b'n' => matches!(name, b"nohref" | b"nowrap"),
-            b't' => name == b"target",
-            b'v' => name == b"valign",
-            _ => false,
-        },
-        7 => match name[0] {
-            b'b' => name == b"bgcolor",
-            b'c' => matches!(name, b"charset" | b"checked" | b"compact"),
-            b'd' => name == b"declare",
-            b'e' => name == b"enctype",
-            b'n' => name == b"noshade",
-            _ => false,
-        },
-        8 => match name[0] {
-            // All 8 entries have distinct first bytes — single compare each.
-            b'c' => name == b"codetype",
-            b'd' => name == b"disabled",
-            b'h' => name == b"hreflang",
-            b'l' => name == b"language",
-            b'm' => name == b"multiple",
-            b'n' => name == b"noresize",
-            b'r' => name == b"readonly",
-            b's' => name == b"selected",
-            _ => false,
-        },
-        9 => match name[0] {
-            b'd' => name == b"direction",
-            b's' => name == b"scrolling",
-            b'v' => name == b"valuetype",
-            _ => false,
-        },
-        10 => name == b"http_equiv",
-        14 => name == b"accept_charset",
-        _ => false,
-    }
+bun_core::comptime_string_set! {
+    /// HTML attributes whose value is matched ASCII-case-insensitively when no
+    /// explicit `s`/`i` flag is given on the attribute selector.
+    /// <https://html.spec.whatwg.org/multipage/#selectors>
+    ///
+    /// PERF: probed on every `[attr=val]` selector, where the dominant inputs
+    /// (`class`, `href`, `data-*`, `aria-*`) are *misses*. The generated
+    /// length dispatch plus constant-length compare trees rejects those
+    /// without hashing; LLVM lowers each leaf to word loads compared against
+    /// immediates.
+    static HTML_CASE_INSENSITIVE_ATTRIBUTES = {
+        b"dir",
+        b"rel",
+        b"rev",
+        b"axis",
+        b"face",
+        b"lang",
+        b"link",
+        b"text",
+        b"type",
+        b"align",
+        b"alink",
+        b"clear",
+        b"color",
+        b"defer",
+        b"frame",
+        b"media",
+        b"rules",
+        b"scope",
+        b"shape",
+        b"vlink",
+        b"accept",
+        b"method",
+        b"nohref",
+        b"nowrap",
+        b"target",
+        b"valign",
+        b"bgcolor",
+        b"charset",
+        b"checked",
+        b"compact",
+        b"declare",
+        b"enctype",
+        b"noshade",
+        b"codetype",
+        b"disabled",
+        b"hreflang",
+        b"language",
+        b"multiple",
+        b"noresize",
+        b"readonly",
+        b"selected",
+        b"direction",
+        b"scrolling",
+        b"valuetype",
+        b"http_equiv",
+        b"accept_charset",
+    };
 }
 
 /// A [view transition part name](https://w3c.github.io/csswg-drafts/css-view-transitions-1/#typedef-pt-name-selector).
 #[derive(Clone)]
-pub enum ViewTransitionPartName {
+pub enum ViewTransitionPartName<'bump> {
     /// *
     All,
     /// <custom-ident>
-    Name(CustomIdent),
-    /// .<custom-ident>
-    Class(CustomIdent),
+    Name(CustomIdent<'bump>),
 }
 
-impl ViewTransitionPartName {
+impl<'bump> ViewTransitionPartName<'bump> {
     pub fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
-        // PORT NOTE: `CustomIdentFns::to_css` is ``-gated on
-        // `Printer::{css_module,write_ident}`; inline the
-        // `write_ident(v, false)` body (CSS-modules custom-ident scoping is a
-        // serializer concern, not a grammar concern — the gated impl just
-        // toggles the second arg).
-        let write_ci = |name: &CustomIdent, dest: &mut Printer| -> Result<(), PrintErr> {
-            dest.serialize_identifier(name.v())
-        };
         match self {
             Self::All => dest.write_str("*"),
-            Self::Name(name) => write_ci(name, dest),
-            Self::Class(name) => {
-                dest.write_char(b'.')?;
-                write_ci(name, dest)
-            }
+            Self::Name(name) => name.to_css(dest),
         }
     }
 
-    pub fn parse(input: &mut CssParser) -> CResult<ViewTransitionPartName> {
+    pub fn parse(
+        input: &mut CssParser<'_, 'bump>,
+    ) -> CResult<'bump, ViewTransitionPartName<'bump>> {
         if input.try_parse(|i| i.expect_delim(b'*')).is_ok() {
             return Ok(Self::All);
-        }
-
-        // Try to parse a class selector (.<custom-ident>)
-        if input.try_parse(|i| i.expect_delim(b'.')).is_ok() {
-            return Ok(Self::Class(CustomIdent::parse(input)?));
         }
 
         Ok(Self::Name(CustomIdent::parse(input)?))
@@ -4320,34 +4115,120 @@ impl ViewTransitionPartName {
     pub fn eql(&self, rhs: &Self) -> bool {
         match (self, rhs) {
             (Self::All, Self::All) => true,
-            (Self::Name(a), Self::Name(b)) | (Self::Class(a), Self::Class(b)) => a.eql(b),
+            (Self::Name(a), Self::Name(b)) => a.eql(b),
             _ => false,
         }
     }
 
-    pub fn hash(&self, hasher: &mut Wyhash) {
+    pub(crate) fn hash(&self, hasher: &mut Wyhash) {
         match self {
             Self::All => hasher.update(&0u32.to_ne_bytes()),
             Self::Name(n) => {
                 hasher.update(&1u32.to_ne_bytes());
                 n.hash(hasher);
             }
-            Self::Class(n) => {
-                hasher.update(&2u32.to_ne_bytes());
-                n.hash(hasher);
-            }
         }
-    }
-
-    pub fn deep_clone(&self) -> Self {
-        self.clone()
     }
 }
 
-pub fn parse_attribute_flags(input: &mut CssParser) -> CResult<AttributeFlags> {
+/// A [view transition part selector](https://w3c.github.io/csswg-drafts/css-view-transitions-2/#typedef-pt-name-and-class-selector).
+#[derive(Clone)]
+pub struct ViewTransitionPartSelector<'bump> {
+    /// The view transition part name.
+    pub name: Option<ViewTransitionPartName<'bump>>,
+    /// The view transition classes, each written as `.<custom-ident>`.
+    pub classes: Box<[<impl_::Selectors as SelectorImpl<'bump>>::LocalIdentifier]>,
+}
+
+impl<'bump> ViewTransitionPartSelector<'bump> {
+    pub fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
+        if let Some(name) = &self.name {
+            name.to_css(dest)?;
+        }
+        for class in self.classes.iter() {
+            dest.write_char(b'.')?;
+            dest.write_ident_or_ref(*class)?;
+        }
+        Ok(())
+    }
+
+    pub fn parse(
+        parser: &mut SelectorParser<'_>,
+        input: &mut CssParser<'_, 'bump>,
+    ) -> CResult<'bump, ViewTransitionPartSelector<'bump>> {
+        input.skip_whitespace();
+        let name = input.try_parse(ViewTransitionPartName::parse);
+
+        // White space is not allowed between the name and a class, or inside the classes.
+        let mut classes = Vec::new();
+        loop {
+            let start = input.state();
+            let loc = input.position();
+            let is_dot = matches!(
+                input.next_including_whitespace(),
+                Ok(Token::Delim(d)) if *d == u32::from(b'.')
+            );
+            if !is_dot {
+                input.reset(&start);
+                break;
+            }
+            let location = input.current_source_location();
+            let class = match *input.next_including_whitespace()? {
+                Token::Ident(class) => class,
+                t => {
+                    let e = SelectorParseErrorKind::ClassNeedsIdent(t);
+                    return Err(location.new_custom_error(e.into_default_parser_error()));
+                }
+            };
+            if crate::values::ident::is_reserved_custom_ident(class) {
+                return Err(location.new_unexpected_token_error(Token::Ident(class)));
+            }
+            classes.push(parser.new_local_identifier(input, css::CssRefTag::CLASS, class, loc));
+        }
+
+        let name = match name {
+            Ok(name) => Some(name),
+            Err(e) if classes.is_empty() => return Err(e),
+            Err(_) => None,
+        };
+        Ok(ViewTransitionPartSelector {
+            name,
+            classes: classes.into_boxed_slice(),
+        })
+    }
+
+    pub fn eql(&self, rhs: &Self) -> bool {
+        let names_eql = match (&self.name, &rhs.name) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.eql(b),
+            _ => false,
+        };
+        names_eql
+            && self.classes.len() == rhs.classes.len()
+            && self
+                .classes
+                .iter()
+                .zip(rhs.classes.iter())
+                .all(|(a, b)| a.eql(b))
+    }
+
+    pub(crate) fn hash(&self, hasher: &mut Wyhash) {
+        if let Some(name) = &self.name {
+            name.hash(hasher);
+        }
+        for class in self.classes.iter() {
+            hasher.update(&2u32.to_ne_bytes());
+            class.hash(hasher);
+        }
+    }
+}
+
+pub(crate) fn parse_attribute_flags<'bump>(
+    input: &mut CssParser<'_, 'bump>,
+) -> CResult<'bump, AttributeFlags> {
     let location = input.current_source_location();
     let token = match input.next() {
-        Ok(v) => v.clone(),
+        Ok(v) => *v,
         Err(_) => {
             // Selectors spec says language-defined; HTML says it depends on the
             // exact attribute name.
@@ -4358,7 +4239,7 @@ pub fn parse_attribute_flags(input: &mut CssParser) -> CResult<AttributeFlags> {
     let ident = if let Token::Ident(ident) = &token {
         *ident
     } else {
-        return Err(location.new_basic_unexpected_token_error(token));
+        return Err(location.new_unexpected_token_error(token));
     };
 
     if strings::eql_case_insensitive_ascii_check_length(ident, b"i") {
@@ -4366,10 +4247,8 @@ pub fn parse_attribute_flags(input: &mut CssParser) -> CResult<AttributeFlags> {
     } else if strings::eql_case_insensitive_ascii_check_length(ident, b"s") {
         Ok(AttributeFlags::CaseSensitive)
     } else {
-        Err(location.new_basic_unexpected_token_error(token))
+        Err(location.new_unexpected_token_error(token))
     }
 }
 
 crate::css_eql_partialeq!(NthSelectorData, SpecificityAndFlags, Combinator);
-
-// ported from: src/css/selectors/parser.zig

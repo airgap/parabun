@@ -4,138 +4,234 @@
 //! the run loop entry live in `runner.rs`; this file is the per-run state
 //! and its methods.
 
-use core::ffi::c_void;
 #[cfg(unix)]
-use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::ffi::c_void;
+use core::sync::atomic::{AtomicI32, Ordering};
 use std::io::Write as _;
 
 use bun_core::strings;
 use bun_core::{Global, Output};
-use bun_jsc::virtual_machine::VirtualMachine;
-use bun_ptr::Interned;
-use bun_sys::FdExt as _;
+use bun_ptr::CellExt as _;
+use bun_test_schedule::{Free, Next, Phase, Schedule};
 
 use super::frame::{self, Frame};
-use super::worker::{PipeRole, Worker, WorkerPipe};
+use super::worker::{SpawnContext, Worker};
+use crate::api::bun::process::Status as SpawnStatus;
+use crate::cli::run_compiled::log_first_time_in_test_run;
+use crate::cli::test::timings::Timings;
 use crate::test_command::CommandLineReporter;
 
-// PORT NOTE: `bun.spawn.Status` lives in src/runtime/api/bun/process.zig
-// (not the lower-tier `bun_spawn` crate). Worker.exit_status is this type.
-use crate::api::bun::process::Process;
-use crate::api::bun::process::Status as SpawnStatus;
-
-pub struct Coordinator<'a> {
-    pub vm: &'a VirtualMachine,
-    /// Typed enum mirror of `vm.event_loop()` for the io-layer FilePoll vtable
-    /// (`bun_io::EventLoopHandle` wraps `*const EventLoopHandle`).
-    pub event_loop_handle: bun_jsc::EventLoopHandle,
-    pub reporter: &'a mut CommandLineReporter,
-    pub files: Vec<Interned>,
-    pub cwd: &'a [u8],
-    // [:null]?[*:0]const u8 — null-sentinel-terminated slice of C strings;
-    // backing storage has a null at [len] for execve-style consumers.
-    pub argv: Box<[bun_spawn::CStrPtr]>,
-    /// One envp per worker slot — same base, with that slot's JEST_WORKER_ID
-    /// and BUN_TEST_WORKER_ID appended.
-    pub envps: Vec<bun_dotenv::NullDelimitedEnvMap>,
-
-    pub workers: &'a mut [Worker],
-    /// Temp dir for per-worker JUnit XML and LCOV coverage fragments; None
-    /// when neither was requested.
-    pub worker_tmpdir: Option<&'a [u8]>,
-    pub junit_fragments: Vec<Box<[u8]>>,
-    pub coverage_fragments: Vec<Box<[u8]>>,
+pub(crate) struct Coordinator<'a> {
+    pub(crate) reporter: &'a CommandLineReporter,
+    /// `reporter.timings`, until `drive` returns.
+    pub(crate) timings: Option<Box<Timings>>,
+    /// Its slots are those of `workers`.
+    pub(crate) schedule: Schedule,
+    pub(crate) spawn: SpawnContext<'a>,
+    pub(crate) workers: &'a mut [Worker],
+    /// Per file index, when a structured reporter (JUnit) is configured: the
+    /// `TestDone` records received for it, replayed in file order at the end
+    /// so the document matches a serial run. Empty otherwise.
+    pub(crate) test_records: Vec<FileTestRecords>,
+    /// Per source path: coverage folded across every worker that loaded it.
+    pub(crate) coverage_files:
+        bun_collections::StringArrayHashMap<bun_sourcemap_jsc::code_coverage::MergedReport>,
     /// File index whose `path:` header was most recently written. Result lines
     /// from concurrent workers interleave; whenever the source file changes the
     /// header is re-emitted so every line has visible context. None at start.
-    pub last_header_idx: Option<u32>,
+    pub(crate) last_header_idx: Option<usize>,
     pub frame: Frame,
-    pub parallel_limit: u32,
-    pub scale_up_after_ms: i64,
-    pub bail: u32,
-    pub dots: bool,
-    pub files_done: u32,
-    pub spawned_count: u32,
-    pub live_workers: u32,
-    pub crashed_files: Vec<u32>,
-    pub bailed: bool,
-    pub last_printed_dot: bool,
-    /// Kill-on-close Job Object so the OS reaps workers if the coordinator dies
-    /// without running its signal handler (e.g. SIGKILL / TerminateProcess).
-    #[cfg(windows)]
-    pub windows_job: Option<*mut c_void>,
+    /// A compiled run with `--update-timings`.
+    pub(crate) children_of_workers: Option<ChildrenOfWorkers>,
+    pub(crate) max_worker_peak_rss_mb: u32,
+    pub(crate) scale_up_after_ms: i64,
+    pub(crate) spawned_count: usize,
+    pub(crate) aborted: Option<u32>,
+    pub(crate) stop_reason: Option<StopReason>,
+}
+
+/// What the processes that test files start hold. A worker leads a process group, and what it starts stays in the group. Five times a
+/// second the coordinator adds up the memory of their own that the members of each group hold beside the worker, and keeps the highest
+/// sum. What a process says when it has ended is no help where a test starts nine at once: that is its own highest size, and not even
+/// that where it stayed smaller than the worker.
+#[derive(Default)]
+pub(crate) struct ChildrenOfWorkers {
+    groups: Vec<GroupOfWorker>,
+    looked_at_ms: i64,
+}
+
+struct GroupOfWorker {
+    /// The worker's process, which leads the group.
+    leader: i64,
+    /// The highest sum so far, in kilobytes.
+    highest: u64,
+}
+
+/// What a process holds and shares with nobody, out of its /proc/<pid>/statm: "size resident shared ..", counted in pages, which are 4, 16 or
+/// 64 KB by the kernel.
+fn own_kilobytes_in(statm: &[u8], page_size: usize) -> Option<u64> {
+    let mut pages = bun_core::strings::split(statm, b" ")
+        .map(|field| bun_core::fmt::parse_int::<u64>(field, 10).ok());
+    let (resident, shared) = (pages.nth(1)??, pages.next()??);
+    Some(resident.saturating_sub(shared) * (page_size as u64 / 1024))
+}
+
+impl ChildrenOfWorkers {
+    pub(crate) const MS_BETWEEN_LOOKS: i64 = 200;
+
+    fn look(&mut self) {
+        let now = bun_core::time::milli_timestamp();
+        if now - self.looked_at_ms < Self::MS_BETWEEN_LOOKS {
+            return;
+        }
+        self.looked_at_ms = now;
+        let Ok(processes) = bun_sys::Dir::open(b"/proc") else {
+            return;
+        };
+        let mut sums = vec![0u64; self.groups.len()];
+        let number = |field: Option<&[u8]>| {
+            field.and_then(|field| bun_core::fmt::parse_int::<i64>(field, 10).ok())
+        };
+        let read = |pid: &[u8], file: &[u8]| {
+            let path = bun_paths::Path::from_parts(&[b"/proc", pid, file]);
+            bun_sys::File::read_from(bun_sys::Fd::cwd(), &path).ok()
+        };
+        let mut iterator = bun_sys::dir_iterator::iterate(processes.fd());
+        while let Ok(Some(entry)) = iterator.next() {
+            let name = entry.name.slice_u8();
+            let (Some(pid), Some(stat)) = (number(Some(name)), read(name, b"stat")) else {
+                continue;
+            };
+            // "pid (name) state parent group ..": the name may hold anything.
+            let Some(after_name) = bun_core::strings::last_index_of_char(&stat, b')') else {
+                continue;
+            };
+            let mut fields = bun_core::strings::split(&stat[after_name + 1..], b" ")
+                .filter(|field| !field.is_empty());
+            let group = number(fields.nth(2));
+            let is_its_group = |of: &GroupOfWorker| Some(of.leader) == group && of.leader != pid;
+            let Some(at) = self.groups.iter().position(is_its_group) else {
+                continue;
+            };
+            // "session terminal foreground-group flags". Until a child starts its program, what it has is its parent's memory.
+            const FORKED_AND_NOT_YET_STARTED: i64 = 0x40;
+            if number(fields.nth(3)).is_none_or(|flags| flags & FORKED_AND_NOT_YET_STARTED != 0) {
+                continue;
+            }
+            let Some(statm) = read(name, b"statm") else {
+                continue;
+            };
+            sums[at] += own_kilobytes_in(&statm, bun_sys::page_size()).unwrap_or(0);
+        }
+        for (group, sum) in self.groups.iter_mut().zip(sums) {
+            group.highest = group.highest.max(sum);
+        }
+    }
+
+    /// In megabytes, since this was last asked for `leader`, whose group is looked at from now on.
+    fn take_highest(&mut self, leader: i64) -> u32 {
+        let kilobytes = match self.groups.iter_mut().find(|group| group.leader == leader) {
+            Some(group) => core::mem::take(&mut group.highest),
+            None => {
+                self.groups.push(GroupOfWorker { leader, highest: 0 });
+                0
+            }
+        };
+        u32::try_from(kilobytes / 1024).unwrap_or(u32::MAX)
+    }
+
+    fn forget(&mut self, leader: i64) {
+        self.groups.retain(|group| group.leader != leader);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct FileTestRecords {
+    /// `TestDone` payloads past the formatted line; see `runner::decode_test_case`.
+    pub(crate) tests: Vec<Box<[u8]>>,
+    pub(crate) elapsed_ns: u64,
+    pub(crate) started_unix_ms: Option<i64>,
+    /// The name and message of the failing test case that stands for what the file didn't get to run.
+    pub(crate) unfinished: Option<(&'static str, &'static str)>,
+}
+
+impl FileTestRecords {
+    fn ran_until_now(&mut self, elapsed_ns: u64) {
+        let elapsed_ms = (elapsed_ns / bun_core::time::NS_PER_MS) as i64;
+        self.elapsed_ns = elapsed_ns;
+        self.started_unix_ms = Some(bun_core::time::milli_timestamp() - elapsed_ms);
+    }
+}
+
+/// Consecutive pre-`.ready` exits a worker slot tolerates before the slot
+/// stops respawning.
+const MAX_STARTUP_FAILURES: u8 = 2;
+
+/// Why the run stopped dispatching files. A worker panic overrides `Bail`
+/// (see `abort_on_worker_panic`); nothing clears it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopReason {
+    /// `--bail=N` reached: idle workers are shut down, inflight files finish.
+    Bail,
+    /// A worker died of a crash signal and every other worker was terminated,
+    /// so the siblings' inflight files are collateral, not crashes of their own.
+    WorkerPanicked,
 }
 
 impl<'a> Coordinator<'a> {
-    fn is_done(&self) -> bool {
-        (self.files_done as usize >= self.files.len() || self.bailed) && self.live_workers == 0
+    /// Until the last one is reaped, which aborts the files that are still queued.
+    fn has_live_workers(&self) -> bool {
+        self.workers.iter().any(|w| w.process.is_some())
     }
 
-    fn has_undispatched_files(&self) -> bool {
-        for w in self.workers.iter() {
-            if !w.range.is_empty() {
-                return true;
-            }
-        }
-        false
+    fn has_work_to_hand_out(&self) -> bool {
+        self.stop_reason.is_none() && self.schedule.has_queued()
     }
 
-    /// The worker (spawned or not) whose range has the most files remaining.
-    fn find_steal_victim(&mut self) -> Option<*mut Worker> {
-        // PORT NOTE: callers (assign_work) hold a live `&mut Worker` pointing
-        // into `self.workers`. `iter_mut()` would materialize a second
-        // `&mut Worker` for that same slot — instant UB under Stacked Borrows
-        // regardless of what the loop body does. Iterate via raw pointers
-        // instead, mirroring Zig's `for (this.workers) |*v|` (raw `*Worker`).
-        let mut victim: Option<*mut Worker> = None;
-        let mut most: u32 = 0;
-        let base: *mut Worker = self.workers.as_mut_ptr();
-        let len = self.workers.len();
-        for i in 0..len {
-            // SAFETY: `i < len`; read-only inspection of `range` through *mut.
-            let v = unsafe { base.add(i) };
-            // SAFETY: `v = base.add(i)` with `i < len` is in-bounds for
-            // `self.workers`; field read through *mut so no `&mut Worker` is
-            // formed that could alias the caller's live `w`.
-            let n = unsafe { (*v).range.len() };
-            if n > most {
-                most = n;
-                victim = Some(v);
-            }
-        }
-        victim
+    fn may_scale_up(&self) -> bool {
+        self.spawned_count < self.workers.len() && self.has_work_to_hand_out()
     }
 
-    pub(crate) fn drive(&mut self) {
+    pub(crate) fn drive(&mut self, abort_guard: &abort_handler::Guard) {
         let _ = self.spawn_worker();
-        while !self.is_done() {
-            if abort_handler::SHOULD_ABORT.load(Ordering::Acquire) {
-                self.abort_all();
+        self.handle_worker_events();
+        while self.has_live_workers() {
+            let signal = abort_handler::ABORT_SIGNAL.load(Ordering::Acquire);
+            if signal != 0 {
+                abort_guard.uninstall();
+                self.abort_all(signal);
+                return;
             }
-            self.vm.event_loop_ref().tick();
+            self.spawn.vm.event_loop().tick();
+            self.handle_worker_events();
+            self.assign_work_to_waiting_workers();
+            if let Some(children) = &mut self.children_of_workers {
+                children.look();
+            }
             self.maybe_scale_up();
-            if self.is_done() {
+            self.handle_worker_events();
+            if !self.has_live_workers() {
                 break;
             }
-            if self.spawned_count < self.parallel_limit
-                && self.has_undispatched_files()
-                && !self.bailed
-            {
-                // Bound the wait so we wake to scale up even if no I/O arrives.
+            // Bound the wait so we wake to scale up, or to look at the workers' children, even if no I/O arrives.
+            let longest_wait_ms = [
+                self.may_scale_up().then_some(self.scale_up_after_ms),
+                (self.children_of_workers.as_ref()).map(|_| ChildrenOfWorkers::MS_BETWEEN_LOOKS),
+            ];
+            if let Some(wait_ms) = longest_wait_ms.into_iter().flatten().min() {
                 const MS_PER_S: i64 = bun_core::time::MS_PER_S as i64;
                 let ts = bun_core::Timespec {
-                    sec: self.scale_up_after_ms / MS_PER_S,
-                    nsec: (self.scale_up_after_ms % MS_PER_S) * bun_core::time::NS_PER_MS as i64,
+                    sec: wait_ms / MS_PER_S,
+                    nsec: (wait_ms % MS_PER_S) * bun_core::time::NS_PER_MS as i64,
                 };
-                // SAFETY: event_loop()/usockets_loop() return live pointers for the VM lifetime.
-                unsafe {
-                    (*(*self.vm.event_loop()).usockets_loop()).tick_with_timeout(Some(&ts));
-                }
+                let loop_ = self.spawn.vm.event_loop().usockets_loop();
+                loop_.tick_with_timeout(Some(&ts), bun_uws::NOW_NS_UNKNOWN);
             } else {
-                self.vm.event_loop_ref().auto_tick();
+                self.spawn.vm.event_loop().auto_tick();
             }
+            self.handle_worker_events();
         }
+        debug_assert!(self.schedule.running().next().is_none() && !self.has_work_to_hand_out());
     }
 
     /// SIGINT/SIGTERM: terminate every worker (and its descendants) and exit.
@@ -144,49 +240,55 @@ impl<'a> Coordinator<'a> {
     /// the coordinator can't run this (SIGKILL): PDEATHSIG on Linux,
     /// kill-on-close Job Object on Windows. macOS has neither; the process
     /// group kill here plus stdin EOF in the worker loop is the best effort.
-    fn abort_all(&mut self) -> ! {
-        abort_handler::uninstall();
-        for w in self.workers[..self.spawned_count as usize].iter_mut() {
-            if let Some(p) = w.process {
-                #[cfg(unix)]
-                {
-                    // SAFETY: `p` is the live intrusive-refcounted *mut Process;
-                    // FFI call; -pid targets the worker's process group.
-                    unsafe {
-                        let _ = libc::kill(-((*p).pid as libc::pid_t), libc::SIGTERM);
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    // SAFETY: `p` is the live intrusive-refcounted *mut Process.
-                    let _ = unsafe { (*p).kill(1) };
-                }
+    /// Exits with 128 + `signal`, the status a shell reports for a signal death.
+    fn abort_all(&mut self, signal: i32) {
+        let now = bun_core::time::milli_timestamp();
+        let running: Vec<(usize, i64)> = self
+            .schedule
+            .running()
+            .map(|(file, since_ms)| (file, now - since_ms))
+            .collect();
+        for &(file, ran_ms) in &running {
+            let test_case = ("(interrupted)", "interrupted while still running");
+            self.count_unfinished(file, test_case, Some(ran_ms));
+        }
+        for file in self.schedule.queued() {
+            if let Some(records) = self.test_records.get_mut(file) {
+                records.unfinished = Some(("(aborted)", "interrupted before it started"));
             }
         }
-        if let Some(d) = self.worker_tmpdir {
-            let _ = bun_sys::Fd::cwd().delete_tree(d);
+        if !running.is_empty() {
+            bun_core::pretty_errorln!("<r>\n<red>Interrupted<r> while still running:");
+            for (idx, running_ms) in &running {
+                bun_core::pretty_errorln!(
+                    "  {} <d>({}s)<r>",
+                    bstr::BStr::new(self.rel_path(*idx).as_bytes()),
+                    running_ms / 1000
+                );
+            }
+            let not_started = self.schedule.queued().count();
+            if not_started > 0 {
+                bun_core::pretty_errorln!("{} file(s) had not started:", not_started);
+                for idx in self.schedule.queued() {
+                    bun_core::pretty_errorln!(
+                        "  {}",
+                        bstr::BStr::new(self.rel_path(idx).as_bytes())
+                    );
+                }
+            }
+            Output::flush();
         }
-        Global::exit(130);
+        self.workers.iter().for_each(terminate);
+        self.aborted = Some(u32::from(bun_sys::SignalCode(signal as u8).to_exit_code()));
     }
 
     fn spawn_worker(&mut self) -> bool {
-        debug_assert!(self.spawned_count < self.parallel_limit);
-        let w = &mut self.workers[self.spawned_count as usize];
-        // A prior failed start()'s errdefer leaves ipc.done = true; reset so a
-        // retry on the same slot starts with a fresh channel.
-        w.ipc = Default::default();
-        // The Zig stores a back-pointer; in Rust this is an intrusive backref (raw ptr).
-        w.out = WorkerPipe::new(PipeRole::Stdout, std::ptr::from_ref::<Worker>(w));
-        w.err = WorkerPipe::new(PipeRole::Stderr, std::ptr::from_ref::<Worker>(w));
-        match w.start() {
-            Ok(()) => {}
-            Err(e) => {
-                Output::err(e, "failed to spawn test worker", ());
-                if self.live_workers == 0 {
-                    Global::exit(1);
-                }
-                return false;
+        if let Err(e) = self.workers[self.spawned_count].start(&self.spawn) {
+            Output::err(e, "failed to spawn test worker", ());
+            if !self.has_live_workers() {
+                Global::exit(1);
             }
+            return false;
         }
         self.spawned_count += 1;
         true
@@ -197,27 +299,19 @@ impl<'a> Coordinator<'a> {
     /// runs on one worker with zero spawn overhead; the first slow file
     /// triggers full scale-up so longer suites aren't staircased.
     fn maybe_scale_up(&mut self) {
-        if self.spawned_count >= self.parallel_limit {
-            return;
-        }
-        if self.bailed || !self.has_undispatched_files() {
+        if !self.may_scale_up() {
             return;
         }
         let now = bun_core::time::milli_timestamp();
-        for w in self.workers[..self.spawned_count as usize].iter() {
-            if !w.alive {
-                continue;
-            }
-            if w.inflight.is_none() {
-                return;
-            }
-            if now - w.dispatched_at < self.scale_up_after_ms {
-                return;
-            }
+        let is_busy = |slot| {
+            let running = self.schedule.phase(slot).running();
+            running.is_some_and(|(_, since_ms)| now - since_ms >= self.scale_up_after_ms)
+        };
+        if (0..self.spawned_count).any(|slot| self.workers[slot].alive && !is_busy(slot)) {
+            return;
         }
-        let want = self
-            .parallel_limit
-            .min(u32::try_from(self.files.len()).unwrap() - self.files_done);
+        let files_left = self.schedule.queued().count() + self.schedule.running().count();
+        let want = self.workers.len().min(files_left);
         while self.spawned_count < want {
             // On failure, leave the slot unconsumed so the next drive() tick
             // can retry; don't loop here or a hard spawn error would spin.
@@ -227,104 +321,115 @@ impl<'a> Coordinator<'a> {
         }
     }
 
-    fn assign_work(&mut self, w: &mut Worker) {
-        if self.bailed {
-            return w.shutdown();
-        }
-        if let Some(idx) = w.range.pop_front() {
-            return w.dispatch(idx, self.files[idx as usize].as_bytes());
-        }
-        // Steal the back half of the largest remaining range as a contiguous
-        // block. The thief walks it forward via popFront, so both workers keep
-        // directory locality and total steals are O(K log N) instead of O(N).
-        // Stealing from not-yet-spawned workers is fine — their range is just
-        // an unclaimed reservation.
-        // PORT NOTE: reshaped for borrowck — find_steal_victim returns *mut so
-        // we can borrow `w` and the victim disjointly.
-        if let Some(v_ptr) = self.find_steal_victim() {
-            // SAFETY: v_ptr points into self.workers. `w` cannot be the victim:
-            // `w.range` is empty here (pop_front just returned None) while the
-            // victim has the largest *non-empty* range, so `v_ptr != w` and the
-            // two `&mut Worker` are disjoint. find_steal_victim itself iterates
-            // via raw pointers and never forms a `&mut Worker` for `w`'s slot.
-            let v = unsafe { &mut *v_ptr };
-            if let Some(stolen) = v.range.steal_back_half() {
-                w.range = stolen;
-                if let Some(idx) = w.range.pop_front() {
-                    return w.dispatch(idx, self.files[idx as usize].as_bytes());
-                }
+    /// A worker that found only heavy files, and no room for one, waits. It asks again and again: a heavy file may have ended.
+    fn assign_work_to_waiting_workers(&mut self) {
+        for slot in 0..self.spawned_count {
+            if let Some(free) = self.schedule.ask_again(slot) {
+                self.assign_work(free);
             }
         }
-        w.shutdown();
     }
 
-    fn bail_out(&mut self) {
-        if self.bailed {
+    fn assign_work(&mut self, free: Free) {
+        let w = &self.workers[free.slot()];
+        // Its reap respawns the slot.
+        if !w.can_take_work() {
             return;
         }
-        self.bailed = true;
+        if self.stop_reason.is_some() {
+            return w.shutdown(&mut self.frame);
+        }
+        let now = bun_core::time::milli_timestamp();
+        match self.schedule.assign(free, now) {
+            Next::Run(idx) => {
+                let is_growth_written = self.children_of_workers.is_some();
+                let file = self.schedule.path(idx);
+                w.dispatch(&mut self.frame, idx, file, is_growth_written);
+            }
+            Next::Wait => {}
+            Next::ShutDown => w.shutdown(&mut self.frame),
+        }
+    }
+
+    fn bail_out_if_due(&mut self) {
+        let bail = self.reporter.jest.bail;
+        if bail == 0 || self.reporter.summary().fail < bail || self.stop_reason.is_some() {
+            return;
+        }
+        self.stop_reason = Some(StopReason::Bail);
         self.break_dots();
         bun_core::pretty_error!(
             "\nBailed out after {} failure{}<r>\n",
-            self.bail,
-            if self.bail == 1 { "" } else { "s" }
+            bail,
+            if bail == 1 { "" } else { "s" }
         );
         Output::flush();
-        // PORT NOTE: reachable from on_frame/account_crash with the caller's
-        // `w: &mut Worker` still live and used afterward; iter_mut() here
-        // would create a second `&mut Worker` for `w`'s slot (UB). Iterate
-        // via raw pointers — mirrors Zig `for (this.workers[..]) |*other|`.
-        let base: *mut Worker = self.workers.as_mut_ptr();
-        let n = self.spawned_count as usize;
-        for i in 0..n {
-            // SAFETY: `i < spawned_count <= workers.len()`; access through
-            // *mut so no `&mut Worker` aliases the caller's `w`.
-            unsafe {
-                let other = base.add(i);
-                if (*other).alive && (*other).inflight.is_none() {
-                    (*other).shutdown();
-                }
+        for (slot, w) in self.workers.iter().enumerate() {
+            if w.alive && self.schedule.phase(slot).file().is_none() {
+                w.shutdown(&mut self.frame);
             }
         }
     }
 
-    pub(crate) fn rel_path(&self, file_idx: u32) -> &[u8] {
-        bun_paths::resolve_path::relative(
+    /// In megabytes, since this was last asked. From now on the worker's children are looked at.
+    fn take_highest_of_children(&mut self, slot: usize) -> u32 {
+        let pid = (self.workers[slot].process.as_ref()).map(|process| process.pid);
+        match (&mut self.children_of_workers, pid) {
+            (Some(children), Some(pid)) => children.take_highest(pid as i64),
+            _ => 0,
+        }
+    }
+
+    fn rel_path(&self, file_idx: usize) -> bun_paths::Path {
+        bun_paths::Path::relative(
             bun_paths::fs::FileSystem::instance().top_level_dir(),
-            self.files[file_idx as usize].as_bytes(),
+            self.schedule.path(file_idx),
         )
     }
 
-    fn ensure_header(&mut self, file_idx: u32) {
-        if self.dots {
-            return;
-        }
+    fn ensure_header(&mut self, file_idx: usize) {
         if self.last_header_idx == Some(file_idx) {
             return;
         }
+        self.end_group();
         self.last_header_idx = Some(file_idx);
+        let file_prefix: &[u8] = if Output::is_github_action() {
+            b"::group::"
+        } else {
+            b""
+        };
+        let mut header: Vec<u8> = Vec::with_capacity(64);
         let _ = write!(
-            Output::error_writer(),
-            "\n{}:\n",
-            bstr::BStr::new(self.rel_path(file_idx))
+            header,
+            "\n{}{}:\n",
+            bstr::BStr::new(file_prefix),
+            bstr::BStr::new(self.rel_path(file_idx).as_bytes())
         );
+        let _ = Output::error_writer().write_all(&header);
     }
 
-    fn break_dots(&mut self) {
-        if self.last_printed_dot {
-            let _ = Output::error_writer().write_all(b"\n");
-            self.last_printed_dot = false;
+    pub(crate) fn end_group(&mut self) {
+        if self.last_header_idx.take().is_some() && Output::is_github_action() {
+            let _ = Output::error_writer().write_all(b"\n::endgroup::\n");
         }
     }
 
-    fn flush_captured(&mut self, w: &mut Worker) {
-        if w.captured.is_empty() {
+    fn break_dots(&self) {
+        if self.reporter.last_printed_dot.take() {
+            let _ = Output::error_writer().write_all(b"\n");
+        }
+    }
+
+    /// Under the header of `file_idx`, if any.
+    fn flush_captured(&mut self, slot: usize, file_idx: Option<usize>) {
+        if self.workers[slot].captured.is_empty() {
             return;
         }
         self.break_dots();
-        if let Some(idx) = w.inflight {
+        if let Some(idx) = file_idx {
             self.ensure_header(idx);
         }
+        let w = &mut self.workers[slot];
         let _ = Output::error_writer().write_all(&w.captured);
         if !strings::ends_with_char(&w.captured, b'\n') {
             let _ = Output::error_writer().write_all(b"\n");
@@ -332,403 +437,426 @@ impl<'a> Coordinator<'a> {
         w.captured.clear();
     }
 
-    pub(crate) fn on_frame(&mut self, w: &mut Worker, kind: frame::Kind, rd: &mut frame::Reader) {
+    /// fd 3 is writable from test JS, so `Ready`, `TestDone` and `FileDone` count only in the phase that expects them.
+    fn on_frame(&mut self, slot: usize, kind: frame::Kind, rd: &mut frame::Reader) {
         match kind {
-            frame::Kind::Ready => self.assign_work_or_retry(w),
-            frame::Kind::FileStart => {
-                let _ = rd.u32_();
-            }
-            frame::Kind::TestDone => {
-                let idx = rd.u32_();
-                let formatted = rd.str();
-                if w.inflight != Some(idx) {
+            frame::Kind::Ready => {
+                log_first_time_in_test_run("the first worker is ready");
+                // A worker that has exited stays `Starting`, so the exit counts in `startup_failures`.
+                if !self.workers[slot].can_take_work() {
                     return;
                 }
-                self.flush_captured(w);
+                if let Some(free) = self.schedule.ready(slot) {
+                    self.workers[slot].startup_failures = 0;
+                    self.take_highest_of_children(slot);
+                    self.assign_work(free);
+                } else if !self.has_work_to_hand_out() {
+                    // The slot is reaped only when every holder of its channel has gone.
+                    self.workers[slot].shutdown(&mut self.frame);
+                }
+            }
+            frame::Kind::FileStart => {
+                log_first_time_in_test_run("the first test file has begun");
+            }
+            frame::Kind::TestDone => {
+                log_first_time_in_test_run("the first result is there");
+                let idx = rd.u32() as usize;
+                let formatted = rd.str();
+                if self.schedule.phase(slot).file() != Some(idx) {
+                    return;
+                }
+                if let Some(file) = self.test_records.get_mut(idx) {
+                    file.tests.push(Box::from(rd.p));
+                }
+                self.flush_captured(slot, Some(idx));
                 if formatted.is_empty() {
                     return; // e.g. pass under --only-failures
                 }
                 // dots-mode failures print a full line (writeTestStatusLine);
                 // dots themselves are unterminated.
-                let is_dot = self.dots && !strings::ends_with_char(formatted, b'\n');
+                let is_dot =
+                    self.reporter.reporters.dots && !strings::ends_with_char(formatted, b'\n');
                 if !is_dot {
                     self.break_dots();
                     self.ensure_header(idx);
                 }
                 let _ = Output::error_writer().write_all(formatted);
-                self.last_printed_dot = is_dot;
+                self.reporter.last_printed_dot.set(is_dot);
                 Output::flush();
             }
-            frame::Kind::FileDone => {
-                let mut nums = [0u32; 9];
-                for n in nums.iter_mut() {
-                    *n = rd.u32_();
-                }
-                let [
-                    idx,
-                    pass,
-                    fail,
-                    skip,
-                    todo,
-                    expectations,
-                    skipped_label,
-                    files,
-                    unhandled,
-                ] = nums;
-
-                self.flush_captured(w);
-
-                // A worker can write file_done and crash before the coordinator
-                // reads the frame; onWorkerExit() will already have called
-                // accountCrash() and cleared inflight. Ignore the buffered frame
-                // so we don't double-count.
-                if w.inflight != Some(idx) {
-                    return;
-                }
-
-                // PORT NOTE: reshaped for borrowck — `summary()` mutably borrows
-                // `self.reporter`, so the unhandled-errors counter (also on
-                // `self.reporter.jest`) and `bail_out()` must run after the
-                // summary borrow is released.
-                {
-                    let summary = self.reporter.summary();
-                    summary.pass += pass;
-                    summary.fail += fail;
-                    summary.skip += skip;
-                    summary.todo += todo;
-                    summary.expectations += expectations;
-                    summary.skipped_because_label += skipped_label;
-                    summary.files += files;
-                }
-                self.reporter.jest.unhandled_errors_between_tests += unhandled;
-
-                w.inflight = None;
-                self.files_done += 1;
-                let fail_now = self.reporter.summary().fail;
-                if self.bail > 0 && fail_now >= self.bail {
-                    self.bail_out();
-                }
-                // A dead worker can deliver a buffered file_done during the
-                // pre-reap drain; don't dispatch into it (stdin is gone, the
-                // file index would be consumed and skipped). reapWorker()
-                // handles the next dispatch via respawn.
-                if w.alive {
-                    self.assign_work(w);
-                }
-            }
+            frame::Kind::FileDone => self.on_file_done(slot, rd),
             frame::Kind::RepeatBufs => {
-                // PORT NOTE: Zig `inline for` over a 3-tuple of &mut buffers;
-                // unrolled here because an array of disjoint &mut fields needs
-                // explicit splitting.
-                self.reporter
-                    .failures_to_repeat_buf
-                    .extend_from_slice(rd.str());
-                self.reporter
-                    .skips_to_repeat_buf
-                    .extend_from_slice(rd.str());
-                self.reporter
-                    .todos_to_repeat_buf
-                    .extend_from_slice(rd.str());
-            }
-            frame::Kind::JunitFile | frame::Kind::CoverageFile => {
-                let path = rd.str();
-                if path.is_empty() {
-                    return;
+                for to_repeat in [
+                    &self.reporter.failures_to_repeat_buf,
+                    &self.reporter.skips_to_repeat_buf,
+                    &self.reporter.todos_to_repeat_buf,
+                ] {
+                    to_repeat.with_taken(|buf| buf.extend_from_slice(rd.str()));
                 }
-                let list = if kind == frame::Kind::JunitFile {
-                    &mut self.junit_fragments
-                } else {
-                    &mut self.coverage_fragments
-                };
-                list.push(Box::<[u8]>::from(path));
+            }
+            frame::Kind::CoverageFile => {
+                use bun_sourcemap_jsc::code_coverage::wire;
+                // fd 3 is writable from test JS, so a frame that doesn't
+                // decode is dropped rather than trusted.
+                if let Some(report) = wire::decode(rd.str()) {
+                    let merged =
+                        bun_core::handle_oom(self.coverage_files.get_or_put(&report.source_url));
+                    bun_core::handle_oom(merged.value_ptr.add(&report));
+                }
+            }
+            frame::Kind::RefusedChange => {
+                crate::cli::run_compiled::add_refused_change(rd.str().to_vec());
             }
             frame::Kind::Run | frame::Kind::Shutdown => {}
         }
     }
 
-    pub(crate) fn on_worker_exit(&mut self, w: &mut Worker, status: SpawnStatus) {
-        w.exit_status = Some(status);
-        // The Channel delivers any remaining buffered data then close (which
-        // sets ipc.done and calls tryReap), so no explicit drain is needed —
-        // tryReap here covers the case where the channel already closed first.
-        self.try_reap(w);
-    }
-
-    pub(crate) fn try_reap(&mut self, w: &mut Worker) {
-        // PORT NOTE: SpawnStatus is not Copy (Err arm owns a path); take()
-        // instead of pattern-match-by-copy.
-        if w.exit_status.is_none() || !w.ipc.done {
+    fn on_file_done(&mut self, slot: usize, rd: &mut frame::Reader) {
+        let idx = rd.u32() as usize;
+        let Some((free, since_ms)) = self.schedule.finish(slot, idx) else {
             return;
+        };
+        self.reporter.update_summary(|summary| {
+            for counter in frame::counters(summary) {
+                *counter += rd.u32();
+            }
+        });
+        (self.reporter.jest.unhandled_errors_between_tests).update(|n| n + rd.u32());
+        let elapsed_ns = rd.u64();
+        let (growth_of_worker, largest_child) = (rd.u32(), rd.u32());
+        self.max_worker_peak_rss_mb = self.max_worker_peak_rss_mb.max(rd.u32());
+        rd.str().clone_into(&mut self.workers[slot].first_loads);
+        // Of the two views of the children, one sees the short-lived and one sees those that run at once.
+        let growth = growth_of_worker + largest_child.max(self.take_highest_of_children(slot));
+        if let Some(file) = self.test_records.get_mut(idx) {
+            file.ran_until_now(elapsed_ns);
         }
-        let status = w.exit_status.take().expect("checked above");
-        self.reap_worker(w, &status);
+
+        self.workers[slot].read_output_written_so_far();
+        self.flush_captured(slot, Some(idx));
+        if self.last_header_idx == Some(idx) {
+            self.end_group();
+        }
+        if let Some(timings) = &mut self.timings {
+            timings.record_since(self.schedule.path(idx), since_ms);
+            if growth > 0 {
+                timings.record_growth(self.schedule.path(idx), growth);
+            }
+        }
+        self.bail_out_if_due();
+        self.assign_work(free);
     }
 
-    fn reap_worker(&mut self, w: &mut Worker, status: &SpawnStatus) {
-        // Decrement here (not in onProcessExit) so drive() keeps pumping until
-        // the IPC pipe has been drained and this reap actually runs.
-        self.live_workers -= 1;
-        self.flush_captured(w);
-        if let Some(idx) = w.inflight {
-            self.break_dots();
-            self.ensure_header(idx);
-            // A worker dying mid-file is never silently retried. If a test
-            // intentionally exits (process.exit) that file is marked failed
-            // and the run continues in a fresh worker. If the worker was
-            // killed by a fatal signal — SIGILL/SIGTRAP from Bun's own panic
-            // handler, SIGSEGV/SIGBUS/SIGFPE from native code, SIGABRT from a
-            // JSC/WTF assertion — that's a Bun or addon bug and must not be
-            // masked by the rest of the suite passing: abort the whole run so
-            // the exit status reflects the crash. SIGKILL is treated as a
-            // regular failure (commonly the OOM killer or the user).
-            let panicked = is_panic_status(status);
-            self.account_crash(idx, status);
-            Output::flush();
-            w.inflight = None;
-            if panicked {
-                self.abort_on_worker_panic(idx, status);
-            }
-        }
-
-        if let Some(p) = w.process.take() {
-            // SAFETY: `p` is the live `*mut Process` from `to_process`; sole owner now.
-            unsafe {
-                (*p).detach();
-                Process::deref(p);
-            }
-        }
-
-        let mut respawned = false;
-        if !self.bailed && self.has_undispatched_files() {
-            w.ipc = Default::default();
-            w.out = WorkerPipe::new(PipeRole::Stdout, std::ptr::from_ref::<Worker>(w));
-            w.err = WorkerPipe::new(PipeRole::Stderr, std::ptr::from_ref::<Worker>(w));
-            match w.start() {
-                Ok(()) => {
-                    respawned = true;
+    /// Acts on what the event loop has left in the workers.
+    #[optimize(size)]
+    fn handle_worker_events(&mut self) {
+        for slot in 0..self.spawned_count {
+            let w = &mut self.workers[slot];
+            if let Some(mut incoming) = w.ipc.take_incoming() {
+                // Once is enough: frames that arrive together are all of one file.
+                w.read_output_written_so_far();
+                while let Some((kind, mut rd)) = incoming.next_frame() {
+                    self.on_frame(slot, kind, &mut rd);
                 }
-                Err(e) => {
-                    Output::err(e, "failed to respawn test worker", ());
-                }
+                self.workers[slot].ipc.restore_incoming(incoming);
             }
         }
-
-        if !respawned {
-            if !self.bailed && self.live_workers == 0 {
-                self.abort_queued_files(b"no live workers");
-            }
-            // Explicit early release: `w` is a borrowed slot in self.workers, so
-            // Drop won't fire until Coordinator teardown. Assigning defaults
-            // drops the old values now (pipe FDs, capture buffer) to match the
-            // Zig's explicit deinit() calls.
-            w.ipc = Default::default();
-            w.out = WorkerPipe::new(PipeRole::Stdout, core::ptr::null());
-            w.err = WorkerPipe::new(PipeRole::Stderr, core::ptr::null());
-            let _ = core::mem::take(&mut w.captured);
-        }
-    }
-
-    fn account_crash(&mut self, file_idx: u32, status: &SpawnStatus) {
-        self.break_dots();
-        let mut buf = [0u8; 32];
-        bun_core::pretty_error!(
-            "<r><red>✗<r> <b>{}<r> <d>(worker crashed: {})<r>\n",
-            bstr::BStr::new(self.rel_path(file_idx)),
-            bstr::BStr::new(describe_status(&mut buf, status)),
-        );
-        self.reporter.summary().fail += 1;
-        self.reporter.summary().files += 1;
-        self.crashed_files.push(file_idx);
-        self.files_done += 1;
-        if self.bail > 0 && self.reporter.summary().fail >= self.bail {
-            self.bail_out();
-        }
-    }
-
-    /// A worker was killed by a crash signal — treat this as a Bun bug, not
-    /// a test failure. Print the panic banner (even if --bail already set
-    /// `bailed`), terminate every other worker, and mark all remaining
-    /// files as aborted so the run ends immediately with a non-zero exit
-    /// and the panic's stderr (already flushed via flushCaptured) is the
-    /// last meaningful output, not buried under hundreds of later passes.
-    fn abort_on_worker_panic(&mut self, file_idx: u32, status: &SpawnStatus) {
-        self.break_dots();
-        let mut buf = [0u8; 32];
-        bun_core::pretty_error!(
-            concat!(
-                "\n<red>error<r>: a test worker process crashed with <b>{}<r> while running <b>{}<r>.\n",
-                "This indicates a bug in Bun or in a native addon, not in the test itself. Aborting.\n",
-            ),
-            bstr::BStr::new(describe_status(&mut buf, status)),
-            bstr::BStr::new(self.rel_path(file_idx)),
-        );
-        Output::flush();
-        // .shutdown() only takes effect between files, so a worker that's
-        // mid-file would keep producing output after the panic banner.
-        // Terminate the whole process group (same as the SIGINT path) so the
-        // run ends now; reapWorker() will account each inflight file as a
-        // crash when the exit arrives. Runs even if --bail already set
-        // `bailed`, since bailOut() only shutdown()s idle workers and would
-        // leave inflight ones running past the banner.
-        // PORT NOTE: reachable from reap_worker with the caller's
-        // `w: &mut Worker` still live and used afterward; iter_mut() would
-        // create a second `&mut Worker` for `w`'s slot (UB). Iterate via raw
-        // pointers — mirrors Zig `for (this.workers[..]) |*other|`.
-        let base: *mut Worker = self.workers.as_mut_ptr();
-        let n = self.spawned_count as usize;
-        for i in 0..n {
-            // SAFETY: `i < spawned_count <= workers.len()`; field reads
-            // through *mut so no `&mut Worker` aliases the caller's `w`.
-            let other = unsafe { base.add(i) };
-            // SAFETY: `other` is in-bounds (see above); reading `.alive`
-            // through *mut forms no `&mut Worker` aliasing the caller's `w`.
-            if unsafe { !(*other).alive } {
-                continue;
-            }
-            // SAFETY: `other` is in-bounds (see above); reading `.process`
-            // through *mut forms no `&mut Worker` aliasing the caller's `w`.
-            if let Some(p) = unsafe { (*other).process } {
-                #[cfg(unix)]
-                {
-                    // SAFETY: `p` is the live intrusive-refcounted *mut Process;
-                    // FFI call; -pid targets the worker's process group.
-                    unsafe {
-                        let _ = libc::kill(-((*p).pid as libc::pid_t), libc::SIGTERM);
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    // SAFETY: `p` is the live intrusive-refcounted *mut Process.
-                    let _ = unsafe { (*p).kill(1) };
-                }
-            }
-        }
-        if self.bailed {
-            return;
-        }
-        self.bailed = true;
-        self.abort_queued_files(b"aborted: worker panicked");
-    }
-
-    /// Mark every not-yet-dispatched file as failed so `drive()` can exit
-    /// instead of spinning when no live worker remains to make progress.
-    fn abort_queued_files(&mut self, reason: &[u8]) {
-        // PORT NOTE: reachable from reap_worker/abort_on_worker_panic with the
-        // caller's `w: &mut Worker` still live and used afterward; iter_mut()
-        // would create a second `&mut Worker` for `w`'s slot (UB). Iterate via
-        // raw pointers — mirrors Zig `for (this.workers) |*w|`.
-        let base: *mut Worker = self.workers.as_mut_ptr();
-        let len = self.workers.len();
-        for i in 0..len {
-            // SAFETY: `i < len`; range mutation through *mut so no
-            // `&mut Worker` aliases the caller's live `w`.
-            let wp = unsafe { base.add(i) };
-            // SAFETY: `wp` is in-bounds (see above); mutating `.range` through
-            // *mut forms no `&mut Worker` aliasing the caller's live `w`.
-            while let Some(idx) = unsafe { (*wp).range.pop_front() } {
-                bun_core::pretty_error!(
-                    "<r><red>✗<r> <b>{}<r> <d>({})<r>\n",
-                    // PORT NOTE: reshaped for borrowck — inline rel_path body
-                    // since `self.workers` is mutably borrowed.
-                    bstr::BStr::new(bun_paths::resolve_path::relative(
-                        bun_paths::fs::FileSystem::instance().top_level_dir(),
-                        self.files[idx as usize].as_bytes(),
-                    )),
-                    bstr::BStr::new(reason),
-                );
-                self.reporter.summary().fail += 1;
-                self.reporter.summary().files += 1;
-                self.crashed_files.push(idx);
-                self.files_done += 1;
-            }
-        }
-        Output::flush();
-    }
-
-    fn assign_work_or_retry(&mut self, w: &mut Worker) {
-        // Kept as a separate entry point from assign_work so the .ready
-        // handler has one call site; retry is gone but the indirection
-        // costs nothing.
-        self.assign_work(w);
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn create_windows_kill_on_close_job() -> Option<*mut c_void> {
-        use bun_sys::windows;
-        // SAFETY: Win32 FFI calls.
-        unsafe {
-            let job = windows::CreateJobObjectA(core::ptr::null_mut(), core::ptr::null_mut());
-            if job.is_null() {
-                return None;
-            }
-            let mut jeli: windows::JOBOBJECT_EXTENDED_LIMIT_INFORMATION = bun_core::ffi::zeroed();
-            jeli.BasicLimitInformation.LimitFlags = windows::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if windows::SetInformationJobObject(
-                job,
-                windows::JobObjectExtendedLimitInformation,
-                (&mut jeli as *mut windows::JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                core::mem::size_of::<windows::JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            ) == 0
+        // Only now: what a reap does depends on what the other workers have reported.
+        for slot in 0..self.spawned_count {
+            let w = &mut self.workers[slot];
+            if w.ipc.kill_pending.take()
+                && let Some(p) = &w.process
             {
-                windows::CloseHandle(job);
-                return None;
+                // So that the exit accounts for the in-flight file and the slot can respawn.
+                let _ = p.kill(9);
             }
-            Some(job)
+            if let Some((pid, status)) = w.take_exit() {
+                self.reap_worker(slot, pid, &status);
+            }
         }
     }
+
+    #[optimize(size)]
+    fn reap_worker(&mut self, slot: usize, pid: bun_spawn::PidT, status: &SpawnStatus) {
+        if let Some(children) = &mut self.children_of_workers {
+            children.forget(pid as i64);
+        }
+        let phase = self.schedule.vacate(slot);
+        self.workers[slot].read_output_written_so_far();
+        self.flush_captured(slot, phase.file());
+        let panicked = is_panic_status(status);
+        let is_after_panic = self.stop_reason == Some(StopReason::WorkerPanicked);
+        match phase {
+            // Never retried: a second attempt that passes would hide the crash.
+            Phase::Running { file, since_ms } => {
+                // The worker did not get to end what its test has started.
+                #[cfg(unix)]
+                terminate_process_group(pid);
+                self.break_dots();
+                self.ensure_header(file);
+                if is_after_panic && !panicked {
+                    self.abort_file(file, "aborted: sibling worker panicked");
+                } else {
+                    if let Some(timings) = &mut self.timings {
+                        timings.keep(self.schedule.path(file));
+                    }
+                    // The status of a worker that was killed for it says nothing the user can act on.
+                    if self.workers[slot].ipc.corrupt_frame.get() && !panicked {
+                        let cause = "corrupt IPC frame, something wrote to fd 3";
+                        self.print_unfinished(file, format_args!("worker killed: {cause}"));
+                    } else {
+                        let status = describe_status(status);
+                        self.print_unfinished(file, format_args!("worker crashed: {status}"));
+                    }
+                    let ran_ms = bun_core::time::milli_timestamp() - since_ms;
+                    let message = "worker process crashed before reporting results";
+                    self.count_unfinished(file, ("(worker crashed)", message), Some(ran_ms));
+                    self.bail_out_if_due();
+                }
+                Output::flush();
+                if panicked {
+                    self.abort_on_worker_panic(phase, status);
+                }
+            }
+            Phase::Starting => {
+                self.workers[slot].startup_failures += 1;
+                if panicked {
+                    self.abort_on_worker_panic(phase, status);
+                }
+            }
+            Phase::WaitingForRoom | Phase::Idle => {
+                if panicked && !is_after_panic {
+                    self.abort_on_worker_panic(phase, status);
+                }
+            }
+        }
+
+        let startup_failures = self.workers[slot].startup_failures;
+        let can_respawn = startup_failures < MAX_STARTUP_FAILURES && self.has_work_to_hand_out();
+
+        if phase == Phase::Starting && self.stop_reason.is_none() {
+            // A false `can_respawn` is benign when no work remains; only the
+            // cap warrants the red error.
+            self.break_dots();
+            let desc = describe_status(status);
+            if can_respawn {
+                bun_core::pretty_error!(
+                    "<r><yellow>warn<r>: test worker {} exited during startup ({}), retrying\n",
+                    slot + 1,
+                    desc,
+                );
+            } else if startup_failures >= MAX_STARTUP_FAILURES {
+                bun_core::pretty_error!(
+                    "<r><red>error<r>: test worker {} exited during startup ({}) {} times\n",
+                    slot + 1,
+                    desc,
+                    startup_failures,
+                );
+            } else {
+                bun_core::pretty_error!(
+                    "<r><d>test worker {} exited during startup ({})<r>\n",
+                    slot + 1,
+                    desc,
+                );
+            }
+            Output::flush();
+        }
+
+        let w = &mut self.workers[slot];
+        w.reset_pipes();
+        if can_respawn {
+            match w.start(&self.spawn) {
+                Ok(()) => return,
+                Err(e) => Output::err(e, "failed to respawn test worker", ()),
+            }
+        }
+        w.captured = Vec::new();
+        if self.stop_reason.is_none() && !self.has_live_workers() {
+            self.abort_queued_files("no live workers");
+        }
+    }
+
+    fn print_unfinished(&self, file_idx: usize, why: core::fmt::Arguments<'_>) {
+        bun_core::pretty_error!(
+            "<r><red>✗<r> <b>{}<r> <d>({})<r>\n",
+            bstr::BStr::new(self.rel_path(file_idx).as_bytes()),
+            why,
+        );
+    }
+
+    fn count_unfinished(
+        &mut self,
+        file_idx: usize,
+        test_case: (&'static str, &'static str),
+        ran_ms: Option<i64>,
+    ) {
+        self.reporter.count_failed_file();
+        if let Some(file) = self.test_records.get_mut(file_idx) {
+            file.unfinished = Some(test_case);
+            if let Some(ms) = ran_ms {
+                file.ran_until_now(u64::try_from(ms).unwrap_or(0) * bun_core::time::NS_PER_MS);
+            }
+        }
+    }
+
+    fn abort_file(&mut self, file_idx: usize, reason: &'static str) {
+        self.print_unfinished(file_idx, format_args!("{reason}"));
+        self.count_unfinished(file_idx, ("(aborted)", reason), None);
+    }
+
+    /// Ends the run at once, also after `--bail`, so that what the crash printed is the last output that matters.
+    fn abort_on_worker_panic(&mut self, phase: Phase, status: &SpawnStatus) {
+        self.break_dots();
+        bun_core::pretty_error!(
+            "\n<red>error<r>: a test worker process crashed with <b>{}<r> ",
+            describe_status(status),
+        );
+        let sweep_reason = match phase {
+            Phase::Running { file, .. } => {
+                let path = self.rel_path(file);
+                let path = bstr::BStr::new(path.as_bytes());
+                bun_core::pretty_error!("while running <b>{}<r>", path);
+                "aborted: worker panicked"
+            }
+            Phase::Starting => {
+                bun_core::pretty_error!("during startup");
+                "aborted: worker panicked during startup"
+            }
+            Phase::WaitingForRoom | Phase::Idle => {
+                bun_core::pretty_error!("while it was not running a test file");
+                // Every file may have passed already, so the crash is an error of its own.
+                (self.reporter.jest.unhandled_errors_between_tests).update(|n| n + 1);
+                "aborted: worker panicked between files"
+            }
+        };
+        bun_core::pretty_error!(
+            ".\nThis indicates a bug in Bun or in a native addon, not in the test itself. Aborting.\n"
+        );
+        Output::flush();
+        // `Shutdown` is read between files only.
+        self.workers.iter().filter(|w| w.alive).for_each(terminate);
+        // The queued files are swept only where this is what stopped the run.
+        let earlier_stop = self.stop_reason.replace(StopReason::WorkerPanicked);
+        if earlier_stop.is_none() {
+            self.abort_queued_files(sweep_reason);
+        }
+    }
+
+    fn abort_queued_files(&mut self, reason: &'static str) {
+        while let Some(idx) = self.schedule.give_up_queued() {
+            self.abort_file(idx, reason);
+        }
+        Output::flush();
+    }
+}
+
+fn terminate(worker: &Worker) {
+    if let Some(process) = &worker.process {
+        #[cfg(unix)]
+        terminate_process_group(process.pid);
+        // TerminateProcess. Most other signals are ENOSYS.
+        #[cfg(not(unix))]
+        let _ = process.kill(9);
+    }
+}
+
+/// SIGTERM to the process group a worker leads: the worker and everything it
+/// spawned. Safe after the worker exited: the pid stays reserved while any
+/// member of the group lives, and an empty group gives ESRCH.
+#[cfg(unix)]
+fn terminate_process_group(pid: libc::pid_t) {
+    let _ = bun_spawn::ffi::kill(-pid, libc::SIGTERM);
 }
 
 /// Fatal signals that indicate Bun itself (or a native addon) crashed,
 /// as opposed to the test calling process.exit() or being SIGKILL'd by
-/// the OOM killer. Bun's panic handler ends in @trap() → SIGILL on
-/// POSIX; JSC/WTF assertion failures abort() → SIGABRT. On Windows
-/// neither surfaces as a signal — abort() is exit code 3 and NTSTATUS
-/// fault codes arrive as a plain exit status, both indistinguishable
-/// from process.exit(N) — so this classification is effectively
-/// POSIX-only and Windows worker crashes fall into the non-panic
-/// per-file-failure branch.
+/// the OOM killer. Bun's panic handler re-raises the original fault
+/// (SIGSEGV/SIGBUS/SIGFPE/SIGILL) or SIGABRT for panics; JSC/WTF
+/// assertion failures abort() → SIGABRT.
+///
+/// Windows delivers no signals: an unhandled exception or `__fastfail`
+/// exits with the NTSTATUS as the exit code, so recognized fatal values of
+/// `Exited.raw` (the untruncated code; `Exited.code` is `u8`) classify as
+/// panics too. A fault Bun's crash handler catches still exits with code
+/// 3, indistinguishable from process.exit(3), and stays a per-file
+/// failure, recognizable only by its banner in stderr.
 fn is_panic_status(status: &SpawnStatus) -> bool {
-    let Some(sig) = status.signal_code() else {
-        return false;
-    };
-    use bun_core::SignalCode;
+    #[cfg(unix)]
+    if let Some(sig) = status.signal_code() {
+        use bun_core::SignalCode;
+        return matches!(
+            sig,
+            SignalCode::SIGILL
+                | SignalCode::SIGTRAP
+                | SignalCode::SIGABRT
+                | SignalCode::SIGBUS
+                | SignalCode::SIGFPE
+                | SignalCode::SIGSEGV
+                | SignalCode::SIGSYS
+        );
+    }
+    #[cfg(windows)]
+    if let SpawnStatus::Exited(e) = status {
+        return is_fatal_windows_exit_code(e.raw);
+    }
+    false
+}
+
+/// Fatal NTSTATUS exit codes — the Windows mirror of the signal list
+/// above. An allowlist, not `>= 0xC0000000`, because high exit codes are
+/// not all faults: 0xC000013A is Ctrl+C (the SIGINT analog), and foreign
+/// code in the worker can exit with arbitrary DWORDs (CRT `exit(-1)` is
+/// 0xFFFFFFFF). TerminateProcess (taskkill, job limits) stays a per-file
+/// failure, like SIGKILL.
+#[cfg(windows)]
+#[rustfmt::skip]
+fn is_fatal_windows_exit_code(code: u32) -> bool {
     matches!(
-        sig,
-        SignalCode::SIGILL
-            | SignalCode::SIGTRAP
-            | SignalCode::SIGABRT
-            | SignalCode::SIGBUS
-            | SignalCode::SIGFPE
-            | SignalCode::SIGSEGV
-            | SignalCode::SIGSYS
+        code,
+        0x8000_0003                  // STATUS_BREAKPOINT: unhandled int3 (SIGTRAP)
+        | 0x8000_0004                // STATUS_SINGLE_STEP (SIGTRAP)
+        | 0xC000_0005                // STATUS_ACCESS_VIOLATION (SIGSEGV)
+        | 0xC000_0006                // STATUS_IN_PAGE_ERROR (SIGBUS)
+        | 0xC000_001D                // STATUS_ILLEGAL_INSTRUCTION (SIGILL)
+        | 0xC000_0025                // STATUS_NONCONTINUABLE_EXCEPTION
+        | 0xC000_008C                // STATUS_ARRAY_BOUNDS_EXCEEDED
+        | 0xC000_008D..=0xC000_0093  // STATUS_FLOAT_* faults (SIGFPE)
+        | 0xC000_0094                // STATUS_INTEGER_DIVIDE_BY_ZERO (SIGFPE)
+        | 0xC000_0095                // STATUS_INTEGER_OVERFLOW (SIGFPE)
+        | 0xC000_0096                // STATUS_PRIVILEGED_INSTRUCTION (SIGILL)
+        | 0xC000_00FD                // STATUS_STACK_OVERFLOW
+        | 0xC000_0374                // STATUS_HEAP_CORRUPTION
+        | 0xC000_0409                // STATUS_STACK_BUFFER_OVERRUN: __fastfail —
+                                     // UCRT abort(), Rust abort, /GS checks (SIGABRT)
+        | 0xC000_0417                // STATUS_INVALID_CRUNTIME_PARAMETER
+        | 0xC000_041D                // STATUS_FATAL_USER_CALLBACK_EXCEPTION
+        | 0xC000_0420                // STATUS_ASSERTION_FAILURE
+        | 0xC000_0602                // STATUS_FAIL_FAST_EXCEPTION
     )
 }
 
-fn describe_status<'b>(buf: &'b mut [u8; 32], status: &SpawnStatus) -> &'b [u8] {
-    match status {
+fn describe_status(status: &SpawnStatus) -> impl core::fmt::Display {
+    core::fmt::from_fn(move |f| match status {
         SpawnStatus::Exited(e) => {
-            let mut cursor: &mut [u8] = &mut buf[..];
-            write!(cursor, "exit code {}", e.code).expect("unreachable");
-            let remaining = cursor.len();
-            &buf[..buf.len() - remaining]
-        }
-        // SignalCode is non-exhaustive (`_`); @tagName on an unnamed value
-        // (e.g. Linux RT signals 32–64) is safety-checked illegal behavior.
-        SpawnStatus::Signaled(sig) => {
-            // PORT NOTE: bun_process::Status::Signaled carries the raw u8 (RT
-            // signals included); bun_sys::SignalCode wraps it for name lookup.
-            if let Some(name) = bun_sys::SignalCode(*sig).name() {
-                name.as_bytes()
+            // Windows: report the untruncated code; NTSTATUS values print in
+            // hex ("exit code 0xC0000409"), the form Windows tooling uses.
+            #[cfg(windows)]
+            let code: u32 = e.raw;
+            #[cfg(not(windows))]
+            let code: u32 = u32::from(e.code);
+            if code >= 0x8000_0000 {
+                write!(f, "exit code 0x{code:08X}")
             } else {
-                let mut cursor: &mut [u8] = &mut buf[..];
-                write!(cursor, "signal {}", *sig as u32).expect("unreachable");
-                let remaining = cursor.len();
-                &buf[..buf.len() - remaining]
+                write!(f, "exit code {code}")
             }
         }
-        SpawnStatus::Err(e) => <&'static str>::from(e.get_errno()).as_bytes(),
-        SpawnStatus::Running => b"running",
-    }
+        SpawnStatus::Signaled(sig) => match bun_sys::SignalCode(*sig).name() {
+            Some(name) => f.write_str(name),
+            None => write!(f, "signal {sig}"),
+        },
+        SpawnStatus::Err(e) => write!(f, "{}", bstr::BStr::new(e.name())),
+        SpawnStatus::Running => f.write_str("running"),
+    })
 }
 
 /// Coordinator-side SIGINT/SIGTERM handling. The signal handler only sets a
@@ -736,24 +864,15 @@ fn describe_status<'b>(buf: &'b mut [u8; 32], status: &SpawnStatus) -> &'b [u8] 
 /// don't do non-signal-safe work in the handler. Linux PDEATHSIG and the
 /// Windows Job Object are the safety net for when the coordinator can't run
 /// this (SIGKILL).
-pub mod abort_handler {
+pub(crate) mod abort_handler {
     use super::*;
 
-    pub(crate) static SHOULD_ABORT: AtomicBool = AtomicBool::new(false);
-
-    // PORTING.md §Global mutable state: written once in `install()` (single
-    // call site), read once in `uninstall()`. RacyCell — `sigaction` is POD,
-    // no concurrent access.
-    #[cfg(unix)]
-    static PREV_INT: bun_core::RacyCell<MaybeUninit<libc::sigaction>> =
-        bun_core::RacyCell::new(MaybeUninit::uninit());
-    #[cfg(unix)]
-    static PREV_TERM: bun_core::RacyCell<MaybeUninit<libc::sigaction>> =
-        bun_core::RacyCell::new(MaybeUninit::uninit());
+    /// The signal that asked for the abort, or 0. Windows console events count as SIGINT.
+    pub(crate) static ABORT_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
     #[cfg(unix)]
-    extern "C" fn posix_handler(_: i32, _: *const libc::siginfo_t, _: *const c_void) {
-        SHOULD_ABORT.store(true, Ordering::Release);
+    extern "C" fn posix_handler(sig: i32, _: *const libc::siginfo_t, _: *const c_void) {
+        ABORT_SIGNAL.store(sig, Ordering::Release);
     }
 
     #[cfg(windows)]
@@ -763,7 +882,7 @@ pub mod abort_handler {
         use bun_sys::windows;
         match ctrl {
             windows::CTRL_C_EVENT | windows::CTRL_BREAK_EVENT | windows::CTRL_CLOSE_EVENT => {
-                SHOULD_ABORT.store(true, Ordering::Release);
+                ABORT_SIGNAL.store(libc::SIGINT, Ordering::Release);
                 windows::TRUE
             }
             _ => windows::FALSE,
@@ -773,69 +892,46 @@ pub mod abort_handler {
     /// Restores the previous SIGINT/SIGTERM (or Windows console-ctrl) handlers
     /// when dropped. Returned by [`install`].
     #[must_use = "dropping the guard uninstalls the abort handler"]
-    pub(crate) struct Guard(());
+    pub(crate) struct Guard {
+        #[cfg(unix)]
+        previous: [(i32, libc::sigaction); 2],
+    }
 
     impl Drop for Guard {
         fn drop(&mut self) {
-            uninstall();
+            self.uninstall();
         }
     }
 
     pub(crate) fn install() -> Guard {
-        #[cfg(unix)]
-        {
-            // SAFETY: signal handler installation; PREV_* are written before
-            // any read in uninstall(), single-threaded coordinator setup.
-            // PORT NOTE: `&raw mut` + cast (MaybeUninit<T> is repr(transparent))
-            // avoids creating &mut to a `static mut` (Rust 2024 hard error).
-            unsafe {
-                // SAFETY: POD, zero-valid — sigaction with handler=0/flags=0 is SIG_DFL.
+        #[cfg(windows)]
+        let _ =
+            bun_sys::c::SetConsoleCtrlHandler(Some(windows_ctrl_handler), bun_sys::windows::TRUE);
+        Guard {
+            #[cfg(unix)]
+            previous: [libc::SIGINT, libc::SIGTERM].map(|signal| {
                 let mut act: libc::sigaction = bun_core::ffi::zeroed();
                 act.sa_sigaction = posix_handler as *const () as usize;
-                libc::sigemptyset(&raw mut act.sa_mask);
                 act.sa_flags = libc::SA_SIGINFO;
-                libc::sigaction(
-                    libc::SIGINT,
-                    &raw const act,
-                    PREV_INT.get().cast::<libc::sigaction>(),
-                );
-                libc::sigaction(
-                    libc::SIGTERM,
-                    &raw const act,
-                    PREV_TERM.get().cast::<libc::sigaction>(),
-                );
-            }
+                let mut previous = bun_core::ffi::zeroed();
+                // SAFETY: the handler has the signature that `SA_SIGINFO` asks for, and only stores to an atomic.
+                unsafe {
+                    libc::sigemptyset(&raw mut act.sa_mask);
+                    libc::sigaction(signal, &raw const act, &raw mut previous);
+                }
+                (signal, previous)
+            }),
         }
-        #[cfg(windows)]
-        {
-            let _ = bun_sys::c::SetConsoleCtrlHandler(
-                Some(windows_ctrl_handler),
-                bun_sys::windows::TRUE,
-            );
-        }
-        Guard(())
     }
 
-    pub(crate) fn uninstall() {
-        #[cfg(unix)]
-        {
-            // SAFETY: PREV_* were initialized by install().
-            // PORT NOTE: `&raw const` + cast avoids creating & to a `static mut`.
-            unsafe {
-                libc::sigaction(
-                    libc::SIGINT,
-                    PREV_INT.get().cast::<libc::sigaction>(),
-                    core::ptr::null_mut(),
-                );
-                libc::sigaction(
-                    libc::SIGTERM,
-                    PREV_TERM.get().cast::<libc::sigaction>(),
-                    core::ptr::null_mut(),
-                );
+    impl Guard {
+        pub(crate) fn uninstall(&self) {
+            #[cfg(unix)]
+            for (signal, previous) in &self.previous {
+                // SAFETY: `install` got `previous` from `sigaction` for this signal.
+                unsafe { libc::sigaction(*signal, previous, core::ptr::null_mut()) };
             }
-        }
-        #[cfg(windows)]
-        {
+            #[cfg(windows)]
             let _ = bun_sys::c::SetConsoleCtrlHandler(
                 Some(windows_ctrl_handler),
                 bun_sys::windows::FALSE,
@@ -844,4 +940,17 @@ pub mod abort_handler {
     }
 }
 
-// ported from: src/cli/test/parallel/Coordinator.zig
+#[cfg(test)]
+mod tests {
+    use super::own_kilobytes_in;
+
+    #[test]
+    fn pages_are_counted_at_the_size_that_the_kernel_has() {
+        let statm = b"30000 1500 500 10 0 900 0\n";
+        assert_eq!(own_kilobytes_in(statm, 4 << 10), Some(4_000));
+        assert_eq!(own_kilobytes_in(statm, 16 << 10), Some(16_000));
+        assert_eq!(own_kilobytes_in(statm, 64 << 10), Some(64_000));
+        assert_eq!(own_kilobytes_in(b"30000 500 1500", 4 << 10), Some(0));
+        assert_eq!(own_kilobytes_in(b"", 4 << 10), None);
+    }
+}

@@ -1,7 +1,6 @@
 import { $ } from "bun";
 import { expect, test } from "bun:test";
-import "harness";
-import { bunEnv, bunExe, normalizeBunSnapshot } from "harness";
+import { bunEnv, bunExe, bunRun, normalizeBunSnapshot, tempDir } from "harness";
 import { join } from "node:path";
 
 test("name property is used for function calls in Error.stack", () => {
@@ -71,8 +70,8 @@ test.todo("name property is used for function calls in Bun.inspect with bound ob
   expect(WRONG()).toContain("at RIGHT");
 });
 
-test("err.line and err.column are set", () => {
-  expect([join(import.meta.dir, "err-stack-fixture.js")]).toRun(
+test("err.line and err.column are set", async () => {
+  expect(await bunRun(join(import.meta.dir, "err-stack-fixture.js"))).toSpawn(
     JSON.stringify(
       {
         line: 3,
@@ -82,7 +81,7 @@ test("err.line and err.column are set", () => {
       },
       null,
       2,
-    ) + "\n",
+    ),
   );
 });
 
@@ -106,6 +105,32 @@ test("throwing inside an error suppresses the error and prints the stack", async
   expect(exitCode).toBe(1);
 });
 
+test("uncaught error thrown from a data: URL module longer than a path buffer is annotated for GitHub Actions", async () => {
+  // Longer than a path buffer on every platform (98302 bytes on Windows).
+  const padding = 100_000;
+  const dataUrlModule = 'export default function fromDataUrl() { throw new Error("boom"); }//';
+  const base64 = btoa(dataUrlModule + Buffer.alloc(padding, "x").toString());
+
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const source = ${JSON.stringify(dataUrlModule)} + Buffer.alloc(${padding}, "x").toString();
+       const m = await import("data:text/javascript;base64," + btoa(source));
+       m.default();`,
+    ],
+    env: { ...bunEnv, GITHUB_ACTIONS: "true" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+  const annotation = stderr.split("\n").find(line => line.startsWith("::error"));
+  expect(annotation).toStartWith(`::error file=data%3Atext/javascript;base64%2C${base64},line=1,col=`);
+  expect(annotation).toContain(`%0A      at fromDataUrl (data:text/javascript;base64,${base64}:1:`);
+  expect(exitCode).toBe(1);
+});
+
 test("throwing inside an error suppresses the error and continues printing properties on the object", async () => {
   $.throws(false);
   $.env(bunEnv);
@@ -116,7 +141,7 @@ test("throwing inside an error suppresses the error and continues printing prope
   expect(stderr.toString().trim()).toStartWith(`ENOENT: no such file or directory, open 'this-file-path-is-bad'
     path: "this-file-path-is-bad",
  syscall: "open",
-   errno: -2,
+   errno: ${process.binding("uv").UV_ENOENT},
     code: "ENOENT"
 `);
   expect(exitCode).toBe(1);
@@ -149,4 +174,83 @@ test("Async functions frame should be included in stack trace", async () => {
         at async foo (file:NN:NN)
         at async <anonymous> (file:NN:NN)"
   `);
+});
+
+test("Bun.inspect shows async frames whether or not the stack of the error has been read", async () => {
+  async function later(depth: number): Promise<number> {
+    await Promise.resolve();
+    if (depth === 0) throw new Error("two awaits down");
+    return (await later(depth - 1)) + 1;
+  }
+
+  const shown: string[] = [];
+  for (const reads of [false, true]) {
+    try {
+      await later(2);
+    } catch (error) {
+      if (reads) expect((error as Error).stack).toContain("at async later");
+      shown.push(Bun.inspect(error));
+    }
+  }
+
+  expect(shown[0].match(/at async later /g)).toHaveLength(2);
+  expect(shown[1]).toBe(shown[0]);
+});
+
+test("Bun.inspect shows functions without a name whether or not the stack of the error has been read", () => {
+  function throwsInside() {
+    (() => {
+      throw new Error("no name");
+    })();
+  }
+
+  for (const colors of [false, true]) {
+    const shown: string[] = [];
+    for (const reads of [false, true]) {
+      try {
+        throwsInside();
+      } catch (error) {
+        if (reads) expect((error as Error).stack).toContain("at <anonymous> (");
+        shown.push(Bun.inspect(error, { colors }));
+      }
+    }
+
+    expect(Bun.stripANSI(shown[0])).toMatch(/at <anonymous> \(.*\n +at throwsInside \(.*\n +at <anonymous> \(/);
+    expect(shown[1]).toBe(shown[0]);
+  }
+});
+
+test.concurrent.each([
+  ["error.stack", `error.stack`, /at async suspendedCaller \(.*main\.mjs:6:\d+\)/],
+  ["Bun.inspect", `Bun.inspect(error)`, /at async suspendedCaller \(.*main\.mjs:6:\d+\)/],
+  [
+    "Error.prepareStackTrace",
+    `(Error.prepareStackTrace = (_, sites) => sites.map(describeSite).join("\\n"), error.stack)`,
+    /^suspendedCaller main\.mjs:6 isNative=false isAsync=true$/m,
+  ],
+])("async frames keep their file and line after their code is dropped: %s", async (_, read, expected) => {
+  using dir = tempDir("async-frame-without-code", {
+    "main.mjs": `const { promise, resolve } = Promise.withResolvers();
+      async function leaf() {
+        await promise;
+        throw new Error("boom");
+      }
+      async function suspendedCaller() {
+        await leaf();
+      }
+      const describeSite = site =>
+        \`\${site.getFunctionName()} \${site.getFileName().split(/[\\\\/]/).pop()}:\${site.getLineNumber()} isNative=\${site.isNative()} isAsync=\${site.isAsync()}\`;
+      suspendedCaller().catch(error => console.log(${read}));
+      Bun.shrink();
+      await Bun.sleep(1); // Bun.shrink() runs once no JS is on the stack
+      resolve();
+    `,
+  });
+  // Line 6 is where the function starts. With its code still there, the frame is at the await on line 7.
+  expect(await bunRun(join(String(dir), "main.mjs"))).toEqual({
+    stdout: expect.stringMatching(expected),
+    stderr: "",
+    exitCode: 0,
+    signalCode: null,
+  });
 });

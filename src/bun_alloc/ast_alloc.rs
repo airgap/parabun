@@ -2,7 +2,7 @@
 //!
 //! Strategy B for the require-cache ESM leak (docs/BABYLIST_REPLACEMENT.md):
 //! `G::DeclList` / `G::PropertyList` / `ExprNodeList` / `ClassStaticBlock::stmts`
-//! were ported from Zig `BabyList<T>` to global-heap `Vec<T>`. The AST *nodes*
+//! use global-heap `Vec<T>`. The AST *nodes*
 //! that embed those `Vec` headers live in `ASTMemoryAllocator`'s `MimallocArena`
 //! and are bulk-freed (no `Drop`) on `enter()` → `arena.reset()`, so the global
 //! buffers leak — one full AST's worth of `Vec` backing storage per imported
@@ -36,8 +36,8 @@ use core::ptr::NonNull;
 use crate::{MimallocArena, mimalloc};
 
 // The parser builds thousands of tiny `AstVec`s; allocations `<= BUMP_MAX` are
-// carved from a 16 KB buffer stored inline in the state (mirroring Zig's
-// `StackFallbackAllocator`), so the small case never touches mimalloc. The
+// carved from a 16 KB buffer stored inline in the state, so the small case
+// never touches mimalloc. The
 // cursor, the buffer, and the spill target live in one struct, so none of them
 // can outlive the others.
 
@@ -159,6 +159,11 @@ impl AstAllocState {
 #[thread_local]
 static AST_ALLOC: Cell<Option<Box<AstAllocState>>> = Cell::new(None);
 
+/// Unique among running threads.
+pub(crate) fn thread_key() -> usize {
+    core::ptr::from_ref(&AST_ALLOC).addr()
+}
+
 // One-slot recycler so a per-job `acquire_state`/`release_state` pair doesn't
 // pay a 16 KB malloc each time. Uses `thread_local!` (unlike `AST_ALLOC`) so
 // the destructor frees a parked box at thread exit; only touched on scope
@@ -273,35 +278,6 @@ impl ScopedAstAlloc {
             prev: swap_state(Some(state)),
         }
     }
-
-    /// Install a state with a lazily created owned spill heap.
-    #[inline]
-    pub fn new() -> Self {
-        Self {
-            prev: swap_state(Some(acquire_state())),
-        }
-    }
-
-    /// Uninstall the scope's state and return it **without** bulk-freeing it,
-    /// restoring the previous occupant exactly as `drop` would. For callers
-    /// that hand the parsed AST to an async consumer: small `AstVec`s live in
-    /// the state's inline chunk, so the returned box must be kept alive until
-    /// the consumer is done with the AST.
-    #[inline]
-    pub fn take_state(self) -> Option<Box<AstAllocState>> {
-        let mut this = core::mem::ManuallyDrop::new(self);
-        let installed = swap_state(this.prev.take());
-        debug_assert!(
-            installed.is_some(),
-            "ScopedAstAlloc state was uninstalled by someone else"
-        );
-        installed
-    }
-}
-impl Default for ScopedAstAlloc {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 impl Drop for ScopedAstAlloc {
     #[inline]
@@ -327,6 +303,20 @@ pub struct AstAlloc;
 
 /// `Vec` whose backing buffer lives in the thread-local AST allocation state.
 pub type AstVec<T> = Vec<T, AstAlloc>;
+
+/// `Box` whose header lives in the thread-local AST allocation state.
+/// `AstAlloc::deallocate` is a no-op, so the header is reclaimed by spill-heap
+/// reset rather than `Drop` — same lifetime story as `AstVec`. As with any
+/// arena-backed value, **`T::drop` is not guaranteed to run**: a `T` that owns
+/// a global-heap allocation, refcount, or fd will leak it. Use only for
+/// AST-lifetime payloads whose own storage is also `AstAlloc`/arena-backed.
+pub type AstBox<T> = Box<T, AstAlloc>;
+
+/// See [`AstBox`] for the drop-safety contract.
+#[inline]
+pub fn ast_box<T>(value: T) -> AstBox<T> {
+    Box::new_in(value, AstAlloc)
+}
 
 use crate::alloc_result;
 
@@ -377,7 +367,7 @@ fn heap_alloc(layout: Layout) -> *mut u8 {
 //   block + `memcpy` rather than `mi_realloc`: when no state is installed we
 //   cannot tell whether `ptr` is a global-fallback `mi_malloc` block head or a
 //   bump-chunk interior pointer from a since-exited AST scope on another
-//   thread (`BundleV2::clone_ast` does exactly this), so passing it to
+//   thread (`BundleV2::create_linker_graph` does exactly this), so passing it to
 //   `mi_realloc` would be unsound. The old block is abandoned (same leak
 //   semantics as `deallocate` — and under a state it, like every other block,
 //   is reclaimed when the owner resets the state).
@@ -388,8 +378,8 @@ fn heap_alloc(layout: Layout) -> *mut u8 {
 //   the "pointers may be freed by any clone" requirement is satisfied.
 // - `Send + Sync` (auto-derived for a fieldless ZST) is sound: each call reads
 //   the *calling* thread's `AST_ALLOC`, and allocation is gated to that thread
-//   by `ASTMemoryAllocator`'s single-threaded contract (mirrored from Zig's
-//   `ThreadLock`; see `MimallocArena::assert_owning_thread`). The no-op
+//   by `ASTMemoryAllocator`'s single-threaded contract (see
+//   `MimallocArena::assert_owning_thread`). The no-op
 //   `deallocate` removes the only cross-thread hazard a `Vec<_,A>: Send` would
 //   otherwise introduce.
 unsafe impl Allocator for AstAlloc {
@@ -439,8 +429,7 @@ unsafe impl Allocator for AstAlloc {
         // bookkeeping) *without* moving the block — so it stays in whatever heap
         // owns it and never thrashes the `heap → theap` TLS lookup. When it
         // succeeds there is no allocation, no `memcpy`, and no abandoned block,
-        // matching `MimallocArena`'s `resize_in_place` (Zig's arena `remap` is
-        // `mi_expand`-then-`mi_realloc`).
+        // matching `MimallocArena`'s `resize_in_place`.
         //
         // Gated on:
         //  - `old.size() > BUMP_MAX`: smaller blocks may be bump-chunk interior
@@ -487,10 +476,12 @@ unsafe impl Allocator for AstAlloc {
         // `old.align()` alignment, and `new.size() <= old.size()` per the
         // `Allocator::shrink` contract. No `mi_realloc`: see `grow` note.
         debug_assert!(new.align() <= old.align());
-        let _ = old;
         Ok(NonNull::slice_from_raw_parts(ptr, new.size()))
     }
 }
+
+// `Vec::{drain, splice, extract_if}` require it of any allocator but `Global`.
+impl core::alloc::AllocatorNightly for AstAlloc {}
 
 // ── AstVec construction helpers ──────────────────────────────────────────
 // `Vec<T, A>` has no `Default` / `From<&[T]>` for non-`Global` `A`, so the
@@ -512,7 +503,7 @@ impl AstAlloc {
         Vec::with_capacity_in(cap, AstAlloc)
     }
 
-    /// `<[T]>::to_vec` parity (Zig: `BabyList.fromSlice`).
+    /// `<[T]>::to_vec` parity.
     #[inline]
     pub fn vec_from_slice<T: Clone>(items: &[T]) -> AstVec<T> {
         let mut v = Vec::with_capacity_in(items.len(), AstAlloc);
@@ -520,10 +511,7 @@ impl AstAlloc {
         v
     }
 
-    /// Move `items` element-wise into a fresh AST-heap allocation. Replaces
-    /// both `VecExt::from_owned_slice` (`Box<[T]>` → `Vec`) and
-    /// `VecExt::from_bump_slice` (leaked `&mut [T]` → `Vec`): in either case
-    /// the source storage is on the wrong heap, so a copy is unavoidable.
+    /// Moves the items of `iter` into a fresh AST-heap allocation.
     #[inline]
     pub fn vec_from_iter<T, I: IntoIterator<Item = T>>(iter: I) -> AstVec<T> {
         let iter = iter.into_iter();

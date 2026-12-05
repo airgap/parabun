@@ -37,10 +37,16 @@ impl Default for LengthOrNumber {
     }
 }
 
-// Zig `deinit` only freed the owned `calc` Box inside Length — handled by Drop now.
-// Zig `eql` → derive(PartialEq); Zig `deepClone` → derive(Clone).
-
 pub(crate) type LengthPercentage = DimensionPercentage<LengthValue>;
+
+impl LengthPercentage {
+    /// `<length-percentage [0,∞]>`
+    pub(crate) fn parse_non_negative<'bump>(
+        input: &mut Parser<'_, 'bump>,
+    ) -> CssResult<'bump, Self> {
+        input.parse_with_non_negative(true, Self::parse)
+    }
+}
 
 /// Either a [`<length-percentage>`](https://www.w3.org/TR/css-values-4/#typedef-length-percentage), or the `auto` keyword.
 #[derive(Clone, PartialEq, css::Parse, css::ToCss)]
@@ -54,15 +60,13 @@ pub enum LengthPercentageOrAuto {
 impl LengthPercentageOrAuto {
     // parse + to_css — provided by #[derive(css::Parse, css::ToCss)]. is_compatible KEPT.
 
-    pub fn is_compatible(&self, browsers: &Browsers) -> bool {
+    pub(crate) fn is_compatible(&self, browsers: &Browsers) -> bool {
         match self {
             Self::Length(l) => l.is_compatible(browsers),
             _ => true,
         }
     }
 }
-
-// Zig `eql` → derive(PartialEq); Zig `deepClone` → derive(Clone).
 
 const PX_PER_IN: f32 = 96.0;
 const PX_PER_CM: f32 = PX_PER_IN / 2.54;
@@ -74,15 +78,13 @@ const PX_PER_PC: f32 = PX_PER_IN / 6.0;
 // ──────────────────────────────────────────────────────────────────────────
 // LengthValue
 //
-// The Zig original is a `union(enum)` with ~50 variants, each carrying a single
-// `CSSNumber` (f32). Nearly every method iterates `std.meta.fields(@This())` /
-// `bun.meta.EnumFields(@This())` to dispatch by tag — Zig comptime reflection.
+// An enum with ~50 variants, each carrying a single `CSSNumber` (f32).
 //
 // Per PORTING.md §"Comptime reflection": >8 variants → small macro generator.
 // `define_length_units!` generates the enum plus the handful of per-variant
 // dispatch helpers (`value()`, `unit()`, `from_unit_ci()`, `map_value()`,
 // `try_same_unit_op()`, `feature()`); all higher-level methods are then written
-// in terms of those, keeping the logic 1:1 with the Zig.
+// in terms of those.
 // ──────────────────────────────────────────────────────────────────────────
 
 macro_rules! define_length_units {
@@ -138,7 +140,7 @@ macro_rules! define_length_units {
                 }
             }
 
-            /// Compat-feature gate for this unit (the Zig `FeatureMap`).
+            /// Compat-feature gate for this unit.
             #[inline]
             fn feature(&self) -> Option<Feature> {
                 match self { $( Self::$variant(_) => $feature, )* }
@@ -268,21 +270,21 @@ define_length_units! {
     Cqmax: b"cqmax" => Some(Feature::ContainerQueryLengthUnits),
 }
 
-// The Zig `comptime { ... }` block at :253-262 statically asserts that
-// `FeatureMap` covers every variant. The macro above guarantees this by
+// The macro above guarantees feature coverage of every variant by
 // construction (one `=> $feature` per variant), so no separate assert needed.
 
 impl LengthValue {
-    pub(crate) fn parse(input: &mut Parser) -> CssResult<Self> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         let location = input.current_source_location();
-        let token = input.next()?.clone();
+        let token = *input.next()?;
         match &token {
-            Token::Dimension(dim) => {
+            Token::Dimension(dim) if !(input.flags.non_negative() && dim.num.value < 0.0) => {
                 if let Some(v) = Self::from_unit_ci(dim.unit, dim.num.value) {
                     return Ok(v);
                 }
             }
-            Token::Number(num) => return Ok(Self::Px(num.value)),
+            // Outside of quirks mode only `0` is a length without a unit.
+            Token::Number(num) if num.value == 0.0 => return Ok(Self::Px(num.value)),
             _ => {}
         }
         Err(location.new_unexpected_token_error(token))
@@ -326,11 +328,11 @@ impl LengthValue {
         }
     }
 
-    pub(crate) fn try_sign(self) -> Option<f32> {
+    fn try_sign(self) -> Option<f32> {
         Some(self.sign())
     }
 
-    pub(crate) fn sign(self) -> f32 {
+    fn sign(self) -> f32 {
         css::signfns::sign_f32(self.value())
     }
 
@@ -350,16 +352,15 @@ impl LengthValue {
         (self.value(), self.unit())
     }
 
-    pub(crate) fn map(self, map_fn: impl FnOnce(f32) -> f32) -> LengthValue {
-        // PERF(port): was comptime monomorphization (`comptime map_fn: *const fn`).
+    fn map(self, map_fn: impl FnOnce(f32) -> f32) -> LengthValue {
         self.map_value(map_fn)
     }
 
-    pub(crate) fn mul_f32(self, other: f32) -> LengthValue {
+    fn mul_f32(self, other: f32) -> LengthValue {
         self.map_value(|v| v * other)
     }
 
-    pub(crate) fn partial_cmp(self, other: LengthValue) -> Option<Ordering> {
+    fn partial_cmp(self, other: LengthValue) -> Option<Ordering> {
         if core::mem::discriminant(&self) == core::mem::discriminant(&other) {
             let a = self.value();
             let b = other.value();
@@ -374,7 +375,7 @@ impl LengthValue {
         None
     }
 
-    pub(crate) fn try_add(self, rhs: LengthValue) -> Option<LengthValue> {
+    fn try_add(self, rhs: LengthValue) -> Option<LengthValue> {
         if let Some(v) = self.try_same_unit_op(&rhs, |a, b| a + b) {
             return Some(v);
         }
@@ -397,7 +398,7 @@ impl LengthValue {
 impl PartialEq for LengthValue {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        // Zig `eql`: same tag AND equal payload (f32 `==`).
+        // Same tag AND equal payload (f32 `==`).
         core::mem::discriminant(self) == core::mem::discriminant(other)
             && self.value() == other.value()
     }
@@ -422,15 +423,16 @@ impl Length {
         self.clone()
     }
 
-    // Zig `deinit` → Drop on Box<Calc<Length>> handles this.
-
-    pub(crate) fn parse(input: &mut Parser) -> CssResult<Length> {
-        if let Ok(calc_value) = input.try_parse(Calc::<Length>::parse) {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Length> {
+        match input.try_parse(Calc::<Length>::parse) {
             // PERF: I don't like this redundant allocation
-            if let Calc::Value(v) = calc_value {
-                return Ok(*v);
+            Ok(Calc::Value(v)) => return Ok(*v),
+            // `calc(0)` is a number, and unlike `0` not a length.
+            Ok(Calc::Number(_)) => {
+                return Err(input.new_custom_error(css::ParserError::invalid_value));
             }
-            return Ok(Self::Calc(Box::new(calc_value)));
+            Ok(calc) => return Ok(Self::Calc(Box::new(calc))),
+            Err(_) => {}
         }
 
         let len = LengthValue::parse(input)?;
@@ -439,8 +441,6 @@ impl Length {
 
     // to_css — provided by #[derive(css::ToCss)] (Box<Calc<Length>> auto-derefs
     // to Calc::<V: CalcValue>::to_css inherent). parse KEPT (custom Calc::Value unwrap).
-
-    // Zig `eql` → derive(PartialEq).
 
     pub(crate) fn px(p: CSSNumber) -> Length {
         Self::Value(LengthValue::Px(p))
@@ -526,8 +526,7 @@ impl Length {
                 right: Box::new(b.into_calc()),
             })),
         }
-        // PORT NOTE: reshaped for borrowck — Zig matched on tags then accessed
-        // `a.calc.value` / `b.calc.value` while both were still bound; Rust needs
+        // For borrowck this needs
         // to move out of the Box, so the conditions are folded into match guards.
     }
 
@@ -557,9 +556,8 @@ impl Length {
                 }
                 _ => return None,
             }
-            // TODO(port): the Zig builds `Length{ .calc = s.left }` without
-            // cloning (alias of the same heap node). With `Box` ownership we
-            // must clone here; revisit if Calc nodes become arena-backed refs.
+            // `Box` ownership requires cloning the sub-nodes here (no aliasing
+            // of the same heap node).
         }
 
         if let Self::Calc(c) = other {
@@ -596,8 +594,7 @@ impl Length {
             },
             _ => length,
         }
-        // PORT NOTE: reshaped for borrowck — Zig rebinds `c` while reading `c.*`;
-        // Rust moves out of the Box once and rebuilds.
+        // For borrowck, this moves out of the Box once and rebuilds.
     }
 
     pub(crate) fn try_sign(&self) -> Option<f32> {
@@ -607,14 +604,14 @@ impl Length {
         }
     }
 
-    pub(crate) fn is_sign_negative(&self) -> bool {
+    fn is_sign_negative(&self) -> bool {
         let Some(s) = self.try_sign() else {
             return false;
         };
         s.is_sign_negative()
     }
 
-    pub(crate) fn is_sign_positive(&self) -> bool {
+    fn is_sign_positive(&self) -> bool {
         let Some(s) = self.try_sign() else {
             return false;
         };
@@ -635,7 +632,7 @@ impl Length {
         }
     }
 
-    pub(crate) fn is_zero(&self) -> bool {
+    fn is_zero(&self) -> bool {
         match self {
             Self::Value(v) => v.is_zero(),
             _ => false,
@@ -653,9 +650,7 @@ impl Length {
 // ─── protocol-trait impls for the calc lattice ────────────────────────────
 // These wire `LengthValue`/`Angle` into `DimensionPercentage<D>`'s bound set
 // (`protocol::{Zero,MulF32,TryAdd,TrySign,TryMap,TryOp,PartialCmp,Parse,
-// ToCss,IsCompatible}`). All forward to the inherent methods above; once
-// `crate::generics::parse_tocss_numeric_gated` un-gates these collapse into
-// blanket impls there.
+// ToCss,IsCompatible}`). All forward to the inherent methods above.
 impl protocol::Zero for LengthValue {
     #[inline]
     fn zero() -> Self {
@@ -699,20 +694,11 @@ impl protocol::TryMap for LengthValue {
 impl protocol::TryOp for LengthValue {
     #[inline]
     fn try_op<C>(&self, rhs: &Self, ctx: C, f: impl Fn(C, f32, f32) -> f32) -> Option<Self> {
-        // PORT NOTE: `LengthValue::try_op` takes a 2-arg closure (ctx folded
-        // in by caller); the `protocol::TryOp` shape passes `C` by-value with
-        // no `Copy` bound, so we can't capture `ctx` in an `Fn` closure that
-        // might be called more than once. Inline the same-unit + px-convert
-        // dispatch here so `f` is invoked exactly once on the chosen path.
         if core::mem::discriminant(self) == core::mem::discriminant(rhs) {
             let v = f(ctx, self.value(), rhs.value());
             return Some(self.map_value(|_| v));
         }
-        // PORT NOTE: Zig calls `this.toPx()` for BOTH operands here (length.zig:447) —
-        // preserving that behavior verbatim; likely an upstream bug.
-        if let (Some(a), Some(b)) = (self.to_px(), self.to_px()) {
-            return Some(LengthValue::Px(f(ctx, a, b)));
-        }
+        // A px fold can land a whole step off: `to_px` rounds, and round()/rem()/mod() jump.
         None
     }
 }
@@ -722,9 +708,7 @@ impl protocol::TryOpTo for LengthValue {
         if core::mem::discriminant(self) == core::mem::discriminant(rhs) {
             return Some(f(ctx, self.value(), rhs.value()));
         }
-        // PORT NOTE: Zig calls `this.toPx()` for BOTH operands here (length.zig:473) —
-        // preserving that behavior verbatim; likely an upstream bug.
-        if let (Some(a), Some(b)) = (self.to_px(), self.to_px()) {
+        if let (Some(a), Some(b)) = (self.to_px(), rhs.to_px()) {
             return Some(f(ctx, a, b));
         }
         None
@@ -736,9 +720,9 @@ impl protocol::PartialCmp for LengthValue {
         LengthValue::partial_cmp(*self, *rhs)
     }
 }
-impl protocol::Parse for LengthValue {
+impl<'bump> protocol::Parse<'bump> for LengthValue {
     #[inline]
-    fn parse(input: &mut Parser) -> CssResult<Self> {
+    fn parse(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         LengthValue::parse(input)
     }
 }
@@ -799,9 +783,8 @@ impl protocol::TryMap for Angle {
 impl protocol::TryOp for Angle {
     #[inline]
     fn try_op<C>(&self, rhs: &Self, ctx: C, f: impl Fn(C, f32, f32) -> f32) -> Option<Self> {
-        // PORT NOTE: `Angle::op` takes a `fn(C, f32, f32)` pointer (Zig
-        // `comptime`-monomorphized fn arg), so we can't pass the generic
-        // closure through it. Inline the per-variant dispatch here instead.
+        // `Angle::op` takes a `fn(C, f32, f32)` pointer, so we can't pass the
+        // generic closure through it. Inline the per-variant dispatch here instead.
         Some(match (self, rhs) {
             (Angle::Deg(a), Angle::Deg(b)) => Angle::Deg(f(ctx, *a, *b)),
             (Angle::Rad(a), Angle::Rad(b)) => Angle::Rad(f(ctx, *a, *b)),
@@ -829,9 +812,9 @@ impl protocol::PartialCmp for Angle {
         Angle::partial_cmp(*self, *rhs)
     }
 }
-impl protocol::Parse for Angle {
+impl<'bump> protocol::Parse<'bump> for Angle {
     #[inline]
-    fn parse(input: &mut Parser) -> CssResult<Self> {
+    fn parse(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         Angle::parse(input)
     }
 }
@@ -847,5 +830,3 @@ impl protocol::IsCompatible for Angle {
         true
     }
 }
-
-// ported from: src/css/values/length.zig

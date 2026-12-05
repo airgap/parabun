@@ -1,35 +1,9 @@
 //! CSS property definitions.
-//!
-//! Ported from `src/css/properties/properties.zig`.
 
 #![warn(unused_must_use)]
 
-// `properties_generated.rs` carries the 249-variant `Property` /
-// `PropertyId` / `PropertyIdTag` enums referenced by `declaration.rs`,
-// `context.rs`, and `rules/`. Every *value type* the `Property` enum names is
-// re-exposed below via `pub mod $name`. When a leaf .rs file un-gates, its
-// real type replaces the stub transparently (same path, same name).
-//
-// `prefixes::Feature` and the entire `values/` lattice are real, so
-// `PropertyId::set_prefixes_for_targets` / `from_name_and_prefix` and the
-// `Property` payloads that name `css_values::*` resolve directly.
-
-/// Declares a property-handler ZST with the `handle_property` / `finalize`
-/// surface that `DeclarationHandler` (declaration.rs) composes over. The
-/// real handler bodies live in the gated leaf .rs files; until those
-/// un-gate, these no-op stubs keep `DeclarationHandler` compiling against
-/// the now-real `Property` enum.
-///
-/// PORT NOTE: Zig handlers are plain structs with `handleProperty(*Self,
-/// *const Property, *DeclarationList, *PropertyHandlerContext) bool` +
-/// `finalize(*Self, *DeclarationList, *PropertyHandlerContext) void`. Same
-/// shape here; lifetimes on `DeclarationList<'bump>` / context are erased
-/// behind anonymous lifetimes since the stub bodies touch neither.
-
 // ─── Rect / Size shorthand impl + define macros ────────────────────────────
-// Shared by `border.rs` and `margin_padding.rs`. These are the Rust port of
-// Zig's `css.DefineRectShorthand` / `css.DefineSizeShorthand` comptime mixins
-// (src/css/css_parser.zig:502 / :532).
+// Shared by `border.rs` and `margin_padding.rs`.
 //
 // `impl_rect_shorthand!` / `impl_size_shorthand!` stamp out the inherent
 // `parse`/`to_css` pair (and the `generic::{Parse,ToCss}` forwarders) for a
@@ -38,8 +12,8 @@
 // margin_padding).
 //
 // `define_rect_shorthand!` is the full mixin: it emits the struct
-// `{top,right,bottom,left}`, `PROPERTY_FIELD_MAP`, `deep_clone`/`eql`, the
-// `RectShorthand` marker impl, *and* calls `impl_rect_shorthand!`. Used by
+// `{top,right,bottom,left}`, `deep_clone`/`eql`, *and* calls
+// `impl_rect_shorthand!`. Used by
 // the 8 rect-shorthand value types in border.rs / margin_padding.rs so the
 // boilerplate isn't hand-copied per type.
 //
@@ -49,7 +23,9 @@
 macro_rules! impl_rect_shorthand {
     ($T:ident, $V:ty) => {
         impl $T {
-            pub fn parse(input: &mut $crate::css_parser::Parser) -> $crate::Result<Self> {
+            pub fn parse<'bump>(
+                input: &mut $crate::css_parser::Parser<'_, 'bump>,
+            ) -> $crate::Result<'bump, Self> {
                 let r = $crate::css_values::rect::Rect::<$V>::parse(input)?;
                 Ok(Self {
                     top: r.top,
@@ -94,21 +70,7 @@ macro_rules! define_rect_shorthand {
             pub left: $inner,
         }
 
-        impl $name {
-            // TODO(port): bring this back
-            // (old using name space) css::DefineShorthand(@This(), PropertyIdTag::$shorthand_id);
-
-            pub const PROPERTY_FIELD_MAP: &[(&str, $crate::properties::PropertyIdTag)] = &[
-                ("top", $crate::properties::PropertyIdTag::$top_id),
-                ("right", $crate::properties::PropertyIdTag::$right_id),
-                ("bottom", $crate::properties::PropertyIdTag::$bottom_id),
-                ("left", $crate::properties::PropertyIdTag::$left_id),
-            ];
-        }
-        impl $crate::properties::margin_padding::RectShorthand for $name {
-            type Value = $inner;
-        }
-        // Zig `css.DefineRectShorthand(@This(), V)` — parse/to_css via `Rect<V>`.
+        // parse/to_css via `Rect<V>`.
         impl_rect_shorthand!($name, $inner);
     };
 }
@@ -116,7 +78,9 @@ macro_rules! define_rect_shorthand {
 macro_rules! impl_size_shorthand {
     ($T:ident, $V:ty, $start:ident, $end:ident) => {
         impl $T {
-            pub fn parse(input: &mut $crate::css_parser::Parser) -> $crate::Result<Self> {
+            pub fn parse<'bump>(
+                input: &mut $crate::css_parser::Parser<'_, 'bump>,
+            ) -> $crate::Result<'bump, Self> {
                 let s = $crate::css_values::size::Size2D::<$V>::parse(input)?;
                 Ok(Self {
                     $start: s.a,
@@ -140,83 +104,42 @@ macro_rules! impl_size_shorthand {
 }
 
 // ─── Submodule declarations ────────────────────────────────────────────────
-// (Zig: `pub const X = @import("./X.zig");`)
 //
 pub mod align;
-// `animation`: un-gated — real AnimationName / Animation / AnimationIterationCount /
-// AnimationDirection / AnimationPlayState / AnimationFillMode / AnimationTimeline /
-// Scroller / ScrollAxis / ViewTimeline / AnimationRangeStart / AnimationRangeEnd /
-// AnimationRange / TimelineRangeName / AnimationComposition / AnimationHandler
-// live in `animation.rs`.
 pub mod animation;
 pub mod background;
 pub mod border;
-// `border_image`: un-gated — real BorderImage / BorderImageSlice /
-// BorderImageSideWidth / BorderImageRepeat / BorderImageHandler live in
-// `border_image.rs`. parse/to_css for BorderImageSideWidth remain internally
-// gated on the DeriveParse/DeriveToCss proc-macros.
 pub mod border_image;
-// `border_radius`: un-gated — real BorderRadius + BorderRadiusHandler
-// (handle_property/finalize bodies) live in `border_radius.rs`.
 pub mod border_radius;
-// `box_shadow`: un-gated — real BoxShadow + BoxShadowHandler live in
-// `box_shadow.rs`.
 pub mod box_shadow;
 pub mod display;
-pub mod effects;
 pub mod flex;
-// `font`: un-gated — real data types (FontWeight / FontSize / FontStretch /
-// FontFamily / FontStyle / FontVariantCaps / LineHeight / Font / FontHandler)
-// live in `font.rs`. parse/to_css/handle_property bodies remain internally
-// ``-gated there until DeriveParse/DeriveToCss proc-macros +
-// EnumProperty derive land.
 pub mod font;
-pub mod grid;
-// `list`: un-gated — real ListStyleType / CounterStyle / Symbols / Symbol
-// live in `list.rs`. PredefinedCounterStyle / SymbolsType / ListStylePosition /
-// ListStyle / MarkerSide are uninhabited (Zig source is `@compileError`).
-pub mod list;
 pub mod margin_padding;
 pub mod masking;
 pub mod outline;
 pub mod overflow;
 pub mod position;
-// `prefix_handler`: un-gated — real FallbackHandler (handle_property/finalize
-// bodies) lives in `prefix_handler.rs`.
 pub mod prefix_handler;
-pub mod shape;
 pub mod size;
-pub mod svg;
 pub mod text;
 pub mod transform;
 pub mod transition;
 pub mod ui;
 
-// `css_modules`: un-gated — real `Composes` payload (names/from/loc/
-// cssparser_loc) + `Specifier` enum (Global/ImportRecordIndex) live in
-// `css_modules.rs`. `Composes::to_css` stays internally ``-gated
-// on `CustomIdent::to_css` (Printer::write_ident).
 pub mod css_modules;
 
-// `custom`: un-gated — real data types (TokenList / TokenOrValue /
-// CustomProperty / CustomPropertyName / UnparsedProperty / EnvironmentVariable
-// / Variable / Function / UnresolvedColor / UAEnvironmentVariable) live in
-// `custom.rs`. parse/to_css/deep_clone/eql/hash bodies remain internally
-// ``-gated there until their leaf deps (ident/url/color/
-// generics) un-gate.
 pub mod custom;
 
-pub mod properties_generated;
-mod properties_impl;
+mod property_table;
 
 // ─── Re-exports ────────────────────────────────────────────────────────────
 
 pub use self::custom::CustomPropertyName;
-pub use self::properties_generated::{Property, PropertyId, PropertyIdTag};
+pub use self::property_table::{Property, PropertyId, PropertyIdTag};
 
 /// A [CSS-wide keyword](https://drafts.csswg.org/css-cascade-5/#defaulting-keywords).
-// Zig: `css.DefineEnumProperty(@This())` provides eql/hash/parse/toCss/deepClone via
-// comptime reflection over @tagName. The Rust derive emits `EnumProperty` +
+// The `DefineEnumProperty` derive emits `EnumProperty` +
 // `From<Self> for &'static str` + inherent `parse`/`to_css`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, crate::DefineEnumProperty)]
 pub enum CSSWideKeyword {
@@ -233,7 +156,7 @@ pub enum CSSWideKeyword {
 }
 
 // ─── generic::{Parse,ToCss,ParseWithOptions} leaf-type registrations ───────
-// `Property::parse` / `Property::value_to_css` (properties_generated.rs)
+// `Property::parse` / `Property::value_to_css` (property_table.rs)
 // dispatch through `css::generic::{parse_with_options,to_css}`, which require
 // every payload type to implement the protocol traits in `crate::generics`.
 // Each leaf already has inherent `parse` / `to_css` (hand-written or via
@@ -252,7 +175,7 @@ mod generic_registrations {
     // hand-written inherent `parse`/`to_css`, so forward via the macro.
     impl_parse_tocss_via_inherent!(
         css_values::alpha::AlphaValue,
-        css_values::image::Image,
+        css_values::image::Image<'bump>,
         css_values::length::LengthPercentage,
         css_values::easing::EasingFunction,
         css_values::time::Time,
@@ -260,38 +183,34 @@ mod generic_registrations {
         css_values::position::HorizontalPosition,
         css_values::position::VerticalPosition,
         css_values::percentage::NumberOrPercentage,
+        css_values::ident::NoneOrCustomIdentList<'bump>,
     );
 
     // Length derives `css::ToCss` only (custom Calc-unwrapping `parse` is
     // inherent); CssColor has a hand-written `generics::ToCss` in
     // `values/color.rs`. Supply `Parse` / `ParseWithOptions` only for both.
-    impl crate::generics::Parse for css_values::length::Length {
+    impl<'bump> crate::generics::Parse<'bump> for css_values::length::Length {
         #[inline]
-        fn parse(input: &mut crate::css_parser::Parser) -> crate::css_parser::CssResult<Self> {
+        fn parse(
+            input: &mut crate::css_parser::Parser<'_, 'bump>,
+        ) -> crate::css_parser::CssResult<'bump, Self> {
             css_values::length::Length::parse(input)
         }
     }
-    impl crate::generics::ParseWithOptions for css_values::length::Length {
+    impl<'bump> crate::generics::Parse<'bump> for css_values::color::CssColor {
         #[inline]
-        fn parse_with_options(
-            input: &mut crate::css_parser::Parser,
-            _o: &crate::css_parser::ParserOptions,
-        ) -> crate::css_parser::CssResult<Self> {
-            css_values::length::Length::parse(input)
-        }
-    }
-    impl crate::generics::Parse for css_values::color::CssColor {
-        #[inline]
-        fn parse(input: &mut crate::css_parser::Parser) -> crate::css_parser::CssResult<Self> {
+        fn parse(
+            input: &mut crate::css_parser::Parser<'_, 'bump>,
+        ) -> crate::css_parser::CssResult<'bump, Self> {
             css_values::color::CssColor::parse(input)
         }
     }
-    impl crate::generics::ParseWithOptions for css_values::color::CssColor {
+    impl<'bump> crate::generics::ParseWithOptions<'bump> for css_values::color::CssColor {
         #[inline]
         fn parse_with_options(
-            input: &mut crate::css_parser::Parser,
+            input: &mut crate::css_parser::Parser<'_, 'bump>,
             _o: &crate::css_parser::ParserOptions,
-        ) -> crate::css_parser::CssResult<Self> {
+        ) -> crate::css_parser::CssResult<'bump, Self> {
             css_values::color::CssColor::parse(input)
         }
     }
@@ -311,12 +230,12 @@ mod generic_registrations {
         align::PlaceItems,
         align::PlaceSelf,
         // background
-        background::Background,
+        background::Background<'bump>,
         background::BackgroundPosition,
         background::BackgroundRepeat,
         background::BackgroundSize,
         // border_image
-        border_image::BorderImage,
+        border_image::BorderImage<'bump>,
         border_image::BorderImageRepeat,
         border_image::BorderImageSlice,
         border_image::BorderImageSideWidth,
@@ -325,22 +244,22 @@ mod generic_registrations {
         // box_shadow
         box_shadow::BoxShadow,
         // css_modules
-        css_modules::Composes,
+        css_modules::Composes<'bump>,
         // display
         display::Display,
         // flex
         flex::Flex,
         flex::FlexFlow,
         // font
-        font::Font,
-        font::FontFamily,
+        font::Font<'bump>,
+        font::FontFamily<'bump>,
         font::FontStretch,
         font::FontStyle,
         font::FontWeight,
         font::LineHeight,
         // masking
-        masking::Mask,
-        masking::MaskBorder,
+        masking::Mask<'bump>,
+        masking::MaskBorder<'bump>,
         // overflow
         overflow::Overflow,
         // position
@@ -358,33 +277,27 @@ mod generic_registrations {
         transform::TransformList,
         transform::Translate,
         // transition
-        transition::Transition,
+        transition::Transition<'bump>,
+        // animation
+        animation::Animation<'bump>,
+        animation::AnimationName<'bump>,
         // ui
         ui::ColorScheme,
         // PropertyId (used as `SmallList<PropertyId, 1>` for `transition-property`)
-        properties_generated::PropertyId,
+        PropertyId<'bump>,
     );
 
     // `GenericBorder<S, P>` covers Border / BorderTop / … / Outline. The
     // inherent impl block bounds `S` on the protocol traits; mirror here.
-    impl<S, const P: u8> crate::generics::Parse for GenericBorder<S, P>
-    where
-        GenericBorder<S, P>: GenericBorderImpl,
-    {
-        #[inline]
-        fn parse(input: &mut crate::css_parser::Parser) -> crate::css_parser::CssResult<Self> {
-            <Self as GenericBorderImpl>::parse(input)
-        }
-    }
-    impl<S, const P: u8> crate::generics::ParseWithOptions for GenericBorder<S, P>
+    impl<'bump, S, const P: u8> crate::generics::ParseWithOptions<'bump> for GenericBorder<S, P>
     where
         GenericBorder<S, P>: GenericBorderImpl,
     {
         #[inline]
         fn parse_with_options(
-            input: &mut crate::css_parser::Parser,
+            input: &mut crate::css_parser::Parser<'_, 'bump>,
             _o: &crate::css_parser::ParserOptions,
-        ) -> crate::css_parser::CssResult<Self> {
+        ) -> crate::css_parser::CssResult<'bump, Self> {
             <Self as GenericBorderImpl>::parse(input)
         }
     }
@@ -405,7 +318,9 @@ mod generic_registrations {
     /// repeat `GenericBorder`'s `S`-bounds (which name the same protocol
     /// traits and would otherwise create a coherence cycle).
     pub(crate) trait GenericBorderImpl: Sized {
-        fn parse(input: &mut crate::css_parser::Parser) -> crate::css_parser::CssResult<Self>;
+        fn parse<'bump>(
+            input: &mut crate::css_parser::Parser<'_, 'bump>,
+        ) -> crate::css_parser::CssResult<'bump, Self>;
         fn to_css(
             &self,
             dest: &mut crate::printer::Printer,
@@ -413,12 +328,3 @@ mod generic_registrations {
     }
 }
 pub(crate) use generic_registrations::GenericBorderImpl;
-
-// ─── Dead code (not ported) ────────────────────────────────────────────────
-// The original Zig file contains ~1800 lines of commented-out code (lines 60–1876)
-// implementing the old `DefineProperties(...)` comptime-reflection approach that
-// predates `properties_generated.zig`. It is dead reference material and is
-// intentionally omitted here. See `src/css/properties/properties.zig` for the
-// historical block; the live definitions come from `properties_generated`.
-
-// ported from: src/css/properties/properties.zig

@@ -1,23 +1,24 @@
 use crate::shell::ExitCode;
 use crate::shell::ast;
-use crate::shell::interpreter::{
-    EventLoopHandle, Interpreter, Node, NodeId, ShellExecEnv, StateKind, log,
-};
+use crate::shell::interpreter::{EventLoopHandle, Interpreter, Node, NodeId, ShellExecEnv, log};
 use crate::shell::io::IO;
-use crate::shell::states::base::Base;
+use crate::shell::states::base::{Base, Env};
 use crate::shell::states::cmd::Cmd;
 use crate::shell::states::cond_expr::CondExpr;
 use crate::shell::states::r#if::If;
 use crate::shell::states::pipeline::Pipeline;
 use crate::shell::yield_::Yield;
+use bun_event_loop::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, MiniTask};
 
-pub struct Async {
-    pub base: Base,
+pub(crate) struct Async {
+    pub(crate) base: Base,
+    shell: *mut ShellExecEnv,
     pub node: bun_ptr::BackRef<ast::Expr>,
-    pub io: IO,
-    pub state: AsyncState,
-    pub event_loop: EventLoopHandle,
-    // TODO(port): bun_jsc::EventLoopTask — concurrent_task field
+    pub(crate) io: IO,
+    pub(crate) state: AsyncState,
+    pub(crate) event_loop: EventLoopHandle,
+    /// `None` while it is queued.
+    task: Option<Box<ShellAsyncTask>>,
 }
 
 #[derive(Default, strum::IntoStaticStr)]
@@ -31,7 +32,7 @@ pub enum AsyncState {
 }
 
 impl Async {
-    pub fn init(
+    pub(crate) fn init(
         interp: &Interpreter,
         shell: *mut ShellExecEnv,
         node: &ast::Expr,
@@ -42,16 +43,24 @@ impl Async {
             .async_commands_executing
             .set(interp.async_commands_executing.get() + 1);
         let evtloop = interp.event_loop;
-        interp.alloc_node(Node::Async(Async {
-            base: Base::new(StateKind::Async, parent, shell),
+        let id = interp.alloc_node(Node::Async(Async {
+            base: Base::new(parent),
+            shell,
             node: bun_ptr::BackRef::new(node),
             io,
             state: AsyncState::Idle,
             event_loop: evtloop,
-        }))
+            task: None,
+        }));
+        interp.as_async_mut(id).task = Some(Box::new(ShellAsyncTask {
+            interp: interp.as_ctx_ptr(),
+            node: id,
+            mini_task: AnyTaskWithExtraContext::default(),
+        }));
+        id
     }
 
-    pub fn start(interp: &Interpreter, this: NodeId) -> Yield {
+    pub(crate) fn start(interp: &Interpreter, this: NodeId) -> Yield {
         log!("Async {} start", this);
         Self::enqueue_self(interp, this);
         let parent = interp.as_async(this).base.parent;
@@ -60,7 +69,7 @@ impl Async {
         interp.child_done(parent, this, 0)
     }
 
-    pub fn next(interp: &Interpreter, this: NodeId) -> Yield {
+    pub(crate) fn next(interp: &Interpreter, this: NodeId) -> Yield {
         log!(
             "Async {} next {}",
             this,
@@ -92,19 +101,19 @@ impl Async {
             NextAction::SpawnChild => {
                 let (shell, io, node) = {
                     let me = interp.as_async(this);
-                    (me.base.shell, me.io.clone(), me.node)
+                    (me.shell, me.io.clone(), me.node)
                 };
-                // Spec (Async.zig next() `.exec` arm, child==null): init the
-                // child WITHOUT starting it, store it, enqueue self, return
+                // Init the child WITHOUT starting it, store it, enqueue self, return
                 // suspended. The child is started on the NEXT event-loop tick
                 // via the `StartChild` arm above. Restricted to
-                // pipeline/cmd/if/condexpr — other Expr variants panic
-                // (Async.zig:102-104).
+                // pipeline/cmd/if/condexpr — other Expr variants panic.
                 let child = match node.get() {
                     ast::Expr::Pipeline(p) => Pipeline::init(interp, shell, *p, this, io),
-                    ast::Expr::Cmd(c) => Cmd::init(interp, shell, *c, this, io),
-                    ast::Expr::If(i) => If::init(interp, shell, *i, this, io),
-                    ast::Expr::CondExpr(c) => CondExpr::init(interp, shell, *c, this, io),
+                    ast::Expr::Cmd(c) => Cmd::init(interp, Env::inherited(shell), *c, this, io),
+                    ast::Expr::If(i) => If::init(interp, Env::inherited(shell), *i, this, io),
+                    ast::Expr::CondExpr(c) => {
+                        CondExpr::init(interp, Env::inherited(shell), *c, this, io)
+                    }
                     ast::Expr::Assign(_)
                     | ast::Expr::Binary(_)
                     | ast::Expr::Subshell(_)
@@ -125,7 +134,7 @@ impl Async {
         }
     }
 
-    pub fn child_done(
+    pub(crate) fn child_done(
         interp: &Interpreter,
         this: NodeId,
         child: NodeId,
@@ -138,21 +147,20 @@ impl Async {
         Yield::suspended()
     }
 
-    fn enqueue_self(_interp: &Interpreter, _this: NodeId) {
-        // TODO(port): bun_jsc::EventLoopHandle/EventLoopTask — schedule
-        // `run_from_main_thread` on the JS or mini event loop.
-    }
-
-    /// `deinit` is purposefully empty: an `Async` appears "done" to its parent
-    /// immediately (see `start`), so the parent must not free it. Real cleanup
-    /// happens in `actually_deinit` once the background body finishes.
-    pub fn actually_deinit(interp: &Interpreter, this: NodeId) {
+    /// Bounce `next` through the event loop so the async body runs on subsequent ticks while the
+    /// parent proceeds.
+    fn enqueue_self(interp: &Interpreter, this: NodeId) {
         let me = interp.as_async_mut(this);
-        me.base.end_scope();
-    }
-
-    pub fn run_from_main_thread(interp: &Interpreter, this: NodeId) {
-        Self::next(interp, this).run(interp);
+        let task = me.task.take().expect("queued once at a time");
+        match me.event_loop {
+            // Next loop iteration, after I/O has had a turn.
+            EventLoopHandle::Js { owner } => {
+                owner.enqueue_task_after_yield(bun_jsc::Task::from_boxed(task))
+            }
+            EventLoopHandle::Mini(mini) => {
+                mini.inbox.post_intrusive(task, |task| &mut task.mini_task)
+            }
+        }
     }
 }
 
@@ -163,4 +171,27 @@ enum NextAction {
     Finish,
 }
 
-// ported from: src/shell/states/Async.zig
+/// The bounce back to the main thread.
+pub(crate) struct ShellAsyncTask {
+    interp: *mut Interpreter,
+    node: NodeId,
+    mini_task: AnyTaskWithExtraContext,
+}
+
+impl bun_event_loop::BoxedTask for ShellAsyncTask {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ShellAsync;
+    fn release_unrun(self: Box<Self>) {}
+    /// See [`ShellTask`](crate::shell::interpreter::ShellTask): a step of a shell script always runs.
+    fn context(&self) -> bun_event_loop::ContextId {
+        bun_event_loop::ContextId::NONE
+    }
+}
+
+impl MiniTask for ShellAsyncTask {
+    fn run_from_main_thread(self: Box<Self>) {
+        // SAFETY: the interpreter does not finish before `async_cmd_done`; this is its thread.
+        let (interp, node) = (unsafe { &*self.interp }, self.node);
+        interp.as_async_mut(node).task = Some(self);
+        Async::next(interp, node).run(interp);
+    }
+}

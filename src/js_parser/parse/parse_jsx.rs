@@ -5,21 +5,15 @@ use crate::parser::{JSXTag, options};
 use bun_ast::expr::Data as ExprData;
 use bun_ast::flags;
 use bun_ast::op::Level;
-use bun_ast::{E, Expr, ExprNodeIndex, ExprNodeList, G};
-use bun_collections::VecExt;
-use bun_core::err;
-
-// Zig: `pub fn ParseJSXElement(comptime ...) type { return struct { ... } }`
-// — file-split mixin pattern. Round-C lowered `const JSX: JSXTransformType` → `J: JsxT`
-// (sealed trait + ZST), so this becomes a direct `impl` on `P` instead of a wrapper struct.
+use bun_ast::{E, Expr, ExprNodeIndex, G};
 
 impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
-    pub fn parse_jsx_element(&mut self, loc: bun_ast::Loc) -> Result<Expr, bun_core::Error> {
+    pub(crate) fn parse_jsx_element(&mut self, loc: bun_ast::Loc) -> crate::CrateResult<Expr> {
         let p = self;
         // Nested child elements (`<a><b><c>...`) recurse back into this function,
         // so guard the stack the same way the other recursive parse entry points do.
         if !p.stack_check.is_safe_to_recurse() {
-            return Err(err!("StackOverflow"));
+            return Err(crate::Error::StackOverflow);
         }
         if SCAN_ONLY {
             p.needs_jsx_import = true;
@@ -30,7 +24,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // The tag may have TypeScript type arguments: "<Foo<T>/>"
         if TYPESCRIPT {
             // Pass a flag to the type argument skipper because we need to call
-            let _ = p.skip_type_script_type_arguments::<true>()?;
+            let _ = p.skip_type_script_type_arguments::<true, false>()?;
         }
 
         let mut previous_string_with_backslash_loc = bun_ast::Loc::default();
@@ -53,7 +47,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             'parse_attributes: loop {
                 match p.lexer.token {
                     T::TIdentifier => {
-                        // PORT NOTE: `defer i += 1` inlined at each exit point of this arm.
+                        // `i` must be incremented whenever this arm pushes a property.
+                        // The early `continue` for an ignored bare `key` prop
+                        // intentionally skips the increment: no property is pushed there, so
+                        // `key_prop_i`/`first_spread_prop_i` stay valid indices into `props`.
                         // Parse the prop name
                         let key_range = p.lexer.range();
                         let prop_name_literal = p.lexer.identifier;
@@ -101,10 +98,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             value: Some(value),
                             ..Default::default()
                         });
-                        i += 1; // defer i += 1
+                        i += 1;
                     }
                     T::TOpenBrace => {
-                        // PORT NOTE: `defer i += 1` inlined at end of this arm.
+                        // This arm must increment `i` once before exiting.
                         // Use Next() not ExpectInsideJSXElement() so we can parse "..."
                         p.lexer.next()?;
 
@@ -175,7 +172,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                         expr.loc,
                                         b"Invalid JSX prop shorthand, must be identifier, dot or string",
                                     );
-                                    return Err(err!("SyntaxError"));
+                                    return Err(crate::Error::SyntaxError);
                                 };
 
                                 props.push(G::Property {
@@ -208,7 +205,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         }
 
                         p.lexer.next_inside_jsx_element()?;
-                        i += 1; // defer i += 1
+                        i += 1;
                     }
                     _ => {
                         break 'parse_attributes;
@@ -221,7 +218,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             if is_key_after_spread {
                 flags.insert(flags::JSXElement::IsKeyAfterSpread);
             }
-            properties = G::PropertyList::move_from_list(props);
+            properties = bun_alloc::AstAlloc::vec_from_iter(props);
             if is_key_after_spread
                 && p.options.jsx.runtime == options::JSXRuntime::Automatic
                 && !p.has_classic_runtime_warned
@@ -259,7 +256,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 r,
                 b"Invalid JSX escape - use XML entity codes quotes or pass a JavaScript string instead",
             );
-            return Err(err!("SyntaxError"));
+            return Err(crate::Error::SyntaxError);
         }
 
         // A slash here is a self-closing element
@@ -332,7 +329,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
                         let child = Self::parse_jsx_element(p, less_than_loc)?;
                         children.push(child);
-                        // PERF(port): was `catch unreachable` on append — Vec::push is infallible
 
                         // The call to parseJSXElement() above doesn't consume the last
                         // TGreaterThan because the caller knows what Next() function to call.
@@ -351,13 +347,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             Some(p.source),
                             end_tag.range,
                             format_args!(
-                                "Expected closing JSX tag to match opening tag \"\\<{}\\>\"",
+                                "Expected closing JSX tag to match opening tag \"<{}>\"",
                                 bstr::BStr::new(tag.name)
                             ),
                             format_args!("Opening tag here:"),
                             tag.range,
                         );
-                        return Err(err!("SyntaxError"));
+                        return Err(crate::Error::SyntaxError);
                     }
 
                     if p.lexer.token != T::TGreaterThan {
@@ -366,8 +362,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
                     return Ok(p.new_expr(
                         E::JSXElement {
-                            tag: end_tag.data.as_expr(),
-                            children: ExprNodeList::move_from_list(children),
+                            tag: tag.data.as_expr(),
+                            children: bun_alloc::AstAlloc::vec_from_iter(children),
                             properties,
                             key_prop_index: key_prop_i,
                             flags,
@@ -379,11 +375,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
                 _ => {
                     p.lexer.unexpected()?;
-                    return Err(err!("SyntaxError"));
+                    return Err(crate::Error::SyntaxError);
                 }
             }
         }
     }
 }
-
-// ported from: src/js_parser/ast/parseJSXElement.zig

@@ -28,8 +28,7 @@ enum PositionKeyword {
 }
 
 fn lookup_keyword(ident: &[u8]) -> Option<PositionKeyword> {
-    // ≤8 entries → plain match per PORTING.md (Zig: `bun.ComptimeEnumMap` +
-    // `getASCIIICaseInsensitive`).
+    // ≤8 entries → plain match.
     use bun_core::eql_case_insensitive_ascii_check_length as eq;
     Some(if eq(ident, b"static") {
         PositionKeyword::Static
@@ -49,9 +48,9 @@ fn lookup_keyword(ident: &[u8]) -> Option<PositionKeyword> {
 }
 
 impl Position {
-    pub(crate) fn parse(input: &mut Parser) -> css::Result<Position> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> css::Result<'bump, Position> {
         let location = input.current_source_location();
-        let ident = input.expect_ident_cloned()?;
+        let ident = input.expect_ident()?;
 
         let Some(keyword) = lookup_keyword(ident) else {
             return Err(location.new_unexpected_token_error(Token::Ident(ident)));
@@ -80,5 +79,3 @@ impl Position {
         }
     }
 }
-
-// ported from: src/css/properties/position.zig

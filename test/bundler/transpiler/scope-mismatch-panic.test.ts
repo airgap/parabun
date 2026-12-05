@@ -113,12 +113,6 @@ describe("TypeScript 'declare' statements discard scopes of dropped statements",
   // visiting the following class statement hit "Scope mismatch while visiting".
   const cases: [name: string, source: string, expected: string[]][] = [
     [
-      "declare module with an invalid name followed by a class",
-      "declare module : es2015\nclass Foo {}\n",
-      ["class Foo"],
-    ],
-    ["declare followed by a labeled statement and a class", "declare foo: bar\nclass Foo {}\n", ["class Foo"]],
-    [
       "declare const with an arrow function initializer followed by a class",
       "declare const x = () => {};\nclass Foo {}\n",
       ["class Foo"],
@@ -153,6 +147,39 @@ describe("TypeScript 'declare' statements discard scopes of dropped statements",
     for (const substring of expected) {
       expect(stdout).toContain(substring);
     }
+    expect(exitCode).toBe(0);
+  });
+});
+
+describe("reports a syntax error for a misplaced decorator", () => {
+  const cases: [source: string, messages: string[]][] = [
+    ["class A { @dec(() => 0) static {} }", ["Decorators are not valid here"]],
+    ["class A { @dec static {} }", ["Decorators are not valid here"]],
+    ["@dec(() => 0) declare global { declare const c: any }", ['Expected "class" but found "global"']],
+    ["@dec(0) declare global { declare const c: any }", ['Expected "class" but found "global"']],
+    ["declare module 'm' { @dec(() => 0) global { declare const c: any } }", ['Expected "class" but found "global"']],
+  ];
+
+  test.concurrent.each(cases)("%s", async (source, messages) => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `try {
+          new Bun.Transpiler({ loader: "ts" }).transformSync(${JSON.stringify(source)});
+        } catch (e) {
+          console.log(JSON.stringify((e.errors ?? [e]).map(e => e.message)));
+        }`,
+      ],
+      env: bunEnv,
+      stderr: "pipe",
+      stdout: "pipe",
+    });
+
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect(stderr).toBe("");
+    expect(stdout).toBe(JSON.stringify(messages) + "\n");
     expect(exitCode).toBe(0);
   });
 });

@@ -1,5 +1,5 @@
-use core::fmt;
-
+use crate::postgres::AnyPostgresError;
+use crate::postgres::pipeline::ErrorKind;
 use crate::postgres::protocol::field_message::FieldMessage;
 use crate::postgres::protocol::new_reader::NewReader;
 
@@ -8,51 +8,49 @@ pub struct ErrorResponse {
     pub messages: Vec<FieldMessage>,
 }
 
-impl fmt::Display for ErrorResponse {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for message in &self.messages {
-            writeln!(f, "{}", message)?;
-        }
-        Ok(())
-    }
-}
-
-// Zig `deinit` only frees owned fields (per-element `message.deinit()` then
-// `messages.deinit(bun.default_allocator)`); Vec<FieldMessage> + FieldMessage's
-// Drop handle both automatically, so no explicit Drop impl is needed.
-
 impl ErrorResponse {
-    // PORT NOTE: reshaped from `(this: *@This(), ...) !void` out-param constructor
-    // to `-> Result<Self, E>`; the Zig `remaining_bytes == 0` branch left `this.*`
-    // at its default-init state, so we return `Self::default()` there.
-    pub fn decode_internal<Container: super::new_reader::ReaderContext>(
-        mut reader: NewReader<Container>,
-    ) -> Result<Self, bun_core::Error> {
-        // TODO(port): narrow error set
-        let mut remaining_bytes = reader.length()?;
-        if remaining_bytes < 4 {
-            return Err(bun_core::err!("InvalidMessageLength"));
-        }
-        remaining_bytes = remaining_bytes.saturating_sub(4);
-
+    pub fn decode_internal(reader: &NewReader<'_>) -> Result<Self, AnyPostgresError> {
+        let remaining_bytes = reader.body_length()?;
         if remaining_bytes > 0 {
             return Ok(Self {
-                messages: FieldMessage::decode_list::<Container>(reader)?,
+                messages: FieldMessage::decode_list(reader, remaining_bytes)?,
             });
         }
         Ok(Self::default())
     }
 
-    // Zig DecoderWrap takes a raw `context` and wraps it as `NewReader{.wrapped=context}`.
-    pub fn decode<Container: super::new_reader::ReaderContext>(
-        context: Container,
-    ) -> Result<Self, bun_core::Error> {
-        Self::decode_internal(NewReader { wrapped: context })
+    fn has_code(&self, sqlstate: &[u8]) -> bool {
+        self.messages
+            .iter()
+            .any(|field| matches!(field, FieldMessage::Code(code) if code.eq_ascii(sqlstate)))
     }
-    // Zig `DecoderWrap(@This(), ...)` — see src/sql/postgres/protocol/DecoderWrap.rs
+
+    pub fn is_fatal(&self) -> bool {
+        self.messages.iter().any(|field| {
+            matches!(field, FieldMessage::Severity(severity)
+                if severity.eq_ascii(b"FATAL") || severity.eq_ascii(b"PANIC"))
+        })
+    }
+
+    pub fn kind(&self) -> ErrorKind {
+        if self.has_code(b"57014") {
+            ErrorKind::Canceled
+        } else if self.invalidates_prepared_statement() {
+            ErrorKind::StaleStatement
+        } else {
+            ErrorKind::Other
+        }
+    }
+
+    /// 26000: the server lost the statement. 0A000 from this routine: its result columns changed.
+    fn invalidates_prepared_statement(&self) -> bool {
+        self.has_code(b"26000")
+            || (self.has_code(b"0A000")
+                && self.messages.iter().any(|field| {
+                    matches!(field, FieldMessage::Routine(routine)
+                        if routine.eq_ascii(b"RevalidateCachedQuery"))
+                }))
+    }
 }
 
-// Zig `pub const toJS = @import("../../../sql_jsc/...").toJS;` alias deleted —
 // `to_js` lives on an extension trait in the `bun_sql_jsc` crate.
-
-// ported from: src/sql/postgres/protocol/ErrorResponse.zig

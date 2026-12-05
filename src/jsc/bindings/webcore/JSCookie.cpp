@@ -1,8 +1,6 @@
 #include "config.h"
 #include "JSCookie.h"
 
-#include "DOMClientIsoSubspaces.h"
-#include "DOMIsoSubspaces.h"
 #include "ErrorCode.h"
 #include "IDLTypes.h"
 #include "JSDOMBinding.h"
@@ -17,28 +15,14 @@
 #include "JSDOMGlobalObject.h"
 #include "JSDOMGlobalObjectInlines.h"
 #include "JSDOMOperation.h"
-#include "JSDOMWrapperCache.h"
-#include <JavaScriptCore/HeapAnalyzer.h>
+#include "JSDOMPrototype.h"
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/SlotVisitorMacros.h>
-#include <JavaScriptCore/SubspaceInlines.h>
-#include <wtf/GetPtr.h>
-#include <wtf/PointerPreparations.h>
 #include <JavaScriptCore/DateInstance.h>
 #include "HTTPParsers.h"
 namespace WebCore {
 
 using namespace JSC;
-
-// Helper for getting wrapped Cookie from JS value
-static Cookie* toCookieWrapped(JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& throwScope, JSValue value)
-{
-    auto& vm = getVM(lexicalGlobalObject);
-    auto* impl = JSCookie::toWrapped(vm, value);
-    if (!impl) [[unlikely]]
-        throwVMTypeError(lexicalGlobalObject, throwScope);
-    return impl;
-}
 
 static int64_t getExpiresValue(JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& throwScope, JSValue expiresValue)
 {
@@ -69,7 +53,7 @@ static int64_t getExpiresValue(JSGlobalObject* lexicalGlobalObject, JSC::ThrowSc
     if (expiresValue.isString()) {
         auto expiresStr = convert<IDLUSVString>(*lexicalGlobalObject, expiresValue);
         RETURN_IF_EXCEPTION(throwScope, Cookie::emptyExpiresAtValue);
-        auto nullTerminatedSpan = expiresStr.utf8();
+        auto nullTerminatedSpan = makeUTF8CString(expiresStr);
         if (auto parsed = WTF::parseDate(std::span<const Latin1Character>(reinterpret_cast<const Latin1Character*>(nullTerminatedSpan.data()), nullTerminatedSpan.length()))) {
             if (std::isnan(parsed)) {
                 throwVMError(lexicalGlobalObject, throwScope, createTypeError(lexicalGlobalObject, "Invalid cookie expiration date"_s));
@@ -101,115 +85,114 @@ static std::optional<CookieInit> cookieInitFromJS(JSC::VM& vm, JSGlobalObject* l
     auto& names = builtinNames(vm);
 
     if (!options.isUndefinedOrNull()) {
-        if (!options.isObject()) {
+        auto* optionsObj = options.getObject();
+        if (!optionsObj) {
             throwVMTypeError(lexicalGlobalObject, throwScope, "Options must be an object"_s);
             return std::nullopt;
         }
 
-        if (auto* optionsObj = options.getObject()) {
-            if (checkName) {
-                auto nameValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, vm.propertyNames->name);
-                RETURN_IF_EXCEPTION(throwScope, std::nullopt);
-                if (nameValue) {
-                    name = convert<IDLUSVString>(*lexicalGlobalObject, nameValue);
-                    RETURN_IF_EXCEPTION(throwScope, std::nullopt);
-                }
-
-                if (name.isEmpty()) {
-                    throwVMTypeError(lexicalGlobalObject, throwScope, "name is required"_s);
-                    return std::nullopt;
-                }
-
-                auto valueValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, vm.propertyNames->value);
-                RETURN_IF_EXCEPTION(throwScope, std::nullopt);
-                if (valueValue) {
-                    value = convert<IDLUSVString>(*lexicalGlobalObject, valueValue);
-                    RETURN_IF_EXCEPTION(throwScope, std::nullopt);
-                }
-            }
-
-            // domain
-            auto domainValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, names.domainPublicName());
+        if (checkName) {
+            auto nameValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, vm.propertyNames->name);
             RETURN_IF_EXCEPTION(throwScope, std::nullopt);
-            if (domainValue) {
-                if (!domainValue.isUndefined() && !domainValue.isNull()) {
-                    domain = convert<IDLUSVString>(*lexicalGlobalObject, domainValue);
-                    RETURN_IF_EXCEPTION(throwScope, std::nullopt);
-                }
-            }
-
-            // path
-            auto pathValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, names.pathPublicName());
-            RETURN_IF_EXCEPTION(throwScope, std::nullopt);
-            if (pathValue) {
-                if (!pathValue.isUndefined() && !pathValue.isNull()) {
-                    path = convert<IDLUSVString>(*lexicalGlobalObject, pathValue);
-                    RETURN_IF_EXCEPTION(throwScope, std::nullopt);
-                }
-            }
-
-            // expires
-            auto expiresValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, names.expiresPublicName());
-            RETURN_IF_EXCEPTION(throwScope, std::nullopt);
-            if (expiresValue) {
-                expires = getExpiresValue(lexicalGlobalObject, throwScope, expiresValue);
+            if (nameValue) {
+                name = convert<IDLUSVString>(*lexicalGlobalObject, nameValue);
                 RETURN_IF_EXCEPTION(throwScope, std::nullopt);
             }
 
-            // maxAge
-            auto maxAgeValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, names.maxAgePublicName());
-            RETURN_IF_EXCEPTION(throwScope, std::nullopt);
-            if (maxAgeValue) {
-                if (!maxAgeValue.isUndefined() && !maxAgeValue.isNull() && maxAgeValue.isNumber()) {
-                    maxAge = maxAgeValue.asNumber();
-                }
+            if (name.isEmpty()) {
+                throwVMTypeError(lexicalGlobalObject, throwScope, "name is required"_s);
+                return std::nullopt;
             }
 
-            // secure
-            auto secureValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, names.securePublicName());
+            auto valueValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, vm.propertyNames->value);
             RETURN_IF_EXCEPTION(throwScope, std::nullopt);
-            if (secureValue) {
-                if (!secureValue.isUndefined()) {
-                    secure = secureValue.toBoolean(lexicalGlobalObject);
-                }
+            if (valueValue) {
+                value = convert<IDLUSVString>(*lexicalGlobalObject, valueValue);
+                RETURN_IF_EXCEPTION(throwScope, std::nullopt);
             }
+        }
 
-            // httpOnly
-            auto httpOnlyValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, names.httpOnlyPublicName());
-            RETURN_IF_EXCEPTION(throwScope, std::nullopt);
-            if (httpOnlyValue) {
-                if (!httpOnlyValue.isUndefined()) {
-                    httpOnly = httpOnlyValue.toBoolean(lexicalGlobalObject);
-                }
+        // domain
+        auto domainValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, names.domainPublicName());
+        RETURN_IF_EXCEPTION(throwScope, std::nullopt);
+        if (domainValue) {
+            if (!domainValue.isUndefined() && !domainValue.isNull()) {
+                domain = convert<IDLUSVString>(*lexicalGlobalObject, domainValue);
+                RETURN_IF_EXCEPTION(throwScope, std::nullopt);
             }
+        }
 
-            // partitioned
-            auto partitionedValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, names.partitionedPublicName());
-            RETURN_IF_EXCEPTION(throwScope, std::nullopt);
-            if (partitionedValue) {
-                if (!partitionedValue.isUndefined()) {
-                    partitioned = partitionedValue.toBoolean(lexicalGlobalObject);
-                }
+        // path
+        auto pathValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, names.pathPublicName());
+        RETURN_IF_EXCEPTION(throwScope, std::nullopt);
+        if (pathValue) {
+            if (!pathValue.isUndefined() && !pathValue.isNull()) {
+                path = convert<IDLUSVString>(*lexicalGlobalObject, pathValue);
+                RETURN_IF_EXCEPTION(throwScope, std::nullopt);
             }
+        }
 
-            // sameSite
-            auto sameSiteValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, names.sameSitePublicName());
+        // expires
+        auto expiresValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, names.expiresPublicName());
+        RETURN_IF_EXCEPTION(throwScope, std::nullopt);
+        if (expiresValue) {
+            expires = getExpiresValue(lexicalGlobalObject, throwScope, expiresValue);
             RETURN_IF_EXCEPTION(throwScope, std::nullopt);
-            if (sameSiteValue) {
-                if (!sameSiteValue.isUndefined() && !sameSiteValue.isNull()) {
-                    String sameSiteStr = convert<IDLUSVString>(*lexicalGlobalObject, sameSiteValue);
-                    RETURN_IF_EXCEPTION(throwScope, std::nullopt);
+        }
 
-                    if (sameSiteStr == "strict"_s)
-                        sameSite = CookieSameSite::Strict;
-                    else if (sameSiteStr == "lax"_s)
-                        sameSite = CookieSameSite::Lax;
-                    else if (sameSiteStr == "none"_s)
-                        sameSite = CookieSameSite::None;
-                    else
-                        throwVMTypeError(lexicalGlobalObject, throwScope, "Invalid sameSite value. Must be 'strict', 'lax', or 'none'"_s);
-                    RETURN_IF_EXCEPTION(throwScope, std::nullopt);
-                }
+        // maxAge
+        auto maxAgeValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, names.maxAgePublicName());
+        RETURN_IF_EXCEPTION(throwScope, std::nullopt);
+        if (maxAgeValue) {
+            if (!maxAgeValue.isUndefined() && !maxAgeValue.isNull() && maxAgeValue.isNumber()) {
+                maxAge = maxAgeValue.asNumber();
+            }
+        }
+
+        // secure
+        auto secureValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, names.securePublicName());
+        RETURN_IF_EXCEPTION(throwScope, std::nullopt);
+        if (secureValue) {
+            if (!secureValue.isUndefined()) {
+                secure = secureValue.toBoolean(lexicalGlobalObject);
+            }
+        }
+
+        // httpOnly
+        auto httpOnlyValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, names.httpOnlyPublicName());
+        RETURN_IF_EXCEPTION(throwScope, std::nullopt);
+        if (httpOnlyValue) {
+            if (!httpOnlyValue.isUndefined()) {
+                httpOnly = httpOnlyValue.toBoolean(lexicalGlobalObject);
+            }
+        }
+
+        // partitioned
+        auto partitionedValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, names.partitionedPublicName());
+        RETURN_IF_EXCEPTION(throwScope, std::nullopt);
+        if (partitionedValue) {
+            if (!partitionedValue.isUndefined()) {
+                partitioned = partitionedValue.toBoolean(lexicalGlobalObject);
+            }
+        }
+
+        // sameSite
+        auto sameSiteValue = optionsObj->getIfPropertyExists(lexicalGlobalObject, names.sameSitePublicName());
+        RETURN_IF_EXCEPTION(throwScope, std::nullopt);
+        if (sameSiteValue) {
+            if (!sameSiteValue.isUndefined() && !sameSiteValue.isNull()) {
+                String sameSiteStr = convert<IDLUSVString>(*lexicalGlobalObject, sameSiteValue);
+                RETURN_IF_EXCEPTION(throwScope, std::nullopt);
+
+                if (sameSiteStr == "strict"_s)
+                    sameSite = CookieSameSite::Strict;
+                else if (sameSiteStr == "lax"_s)
+                    sameSite = CookieSameSite::Lax;
+                else if (sameSiteStr == "none"_s)
+                    sameSite = CookieSameSite::None;
+                else
+                    throwVMTypeError(lexicalGlobalObject, throwScope, "Invalid sameSite value. Must be 'strict', 'lax', or 'none'"_s);
+                RETURN_IF_EXCEPTION(throwScope, std::nullopt);
             }
         }
     }
@@ -234,7 +217,6 @@ static JSC_DECLARE_HOST_FUNCTION(jsCookiePrototypeFunction_serialize);
 static JSC_DECLARE_HOST_FUNCTION(jsCookiePrototypeFunction_toJSON);
 static JSC_DECLARE_HOST_FUNCTION(jsCookieStaticFunctionParse);
 static JSC_DECLARE_HOST_FUNCTION(jsCookieStaticFunctionFrom);
-static JSC_DECLARE_HOST_FUNCTION(jsCookieStaticFunctionSerialize);
 static JSC_DECLARE_CUSTOM_GETTER(jsCookiePrototypeGetter_name);
 static JSC_DECLARE_CUSTOM_GETTER(jsCookiePrototypeGetter_value);
 static JSC_DECLARE_CUSTOM_SETTER(jsCookiePrototypeSetter_value);
@@ -255,40 +237,8 @@ static JSC_DECLARE_CUSTOM_SETTER(jsCookiePrototypeSetter_maxAge);
 static JSC_DECLARE_CUSTOM_GETTER(jsCookiePrototypeGetter_partitioned);
 static JSC_DECLARE_CUSTOM_SETTER(jsCookiePrototypeSetter_partitioned);
 static JSC_DECLARE_HOST_FUNCTION(jsCookiePrototypeFunction_isExpired);
-static JSC_DECLARE_CUSTOM_GETTER(jsCookieConstructor);
 
-class JSCookiePrototype final : public JSC::JSNonFinalObject {
-public:
-    using Base = JSC::JSNonFinalObject;
-    static JSCookiePrototype* create(JSC::VM& vm, JSDOMGlobalObject* globalObject, JSC::Structure* structure)
-    {
-        JSCookiePrototype* ptr = new (NotNull, JSC::allocateCell<JSCookiePrototype>(vm)) JSCookiePrototype(vm, globalObject, structure);
-        ptr->finishCreation(vm);
-        return ptr;
-    }
-
-    DECLARE_INFO;
-    template<typename CellType, JSC::SubspaceAccess>
-    static JSC::GCClient::IsoSubspace* subspaceFor(JSC::VM& vm)
-    {
-        STATIC_ASSERT_ISO_SUBSPACE_SHARABLE(JSCookiePrototype, Base);
-        return &vm.plainObjectSpace();
-    }
-    static JSC::Structure* createStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSValue prototype)
-    {
-        return JSC::Structure::create(vm, globalObject, prototype, JSC::TypeInfo(JSC::ObjectType, StructureFlags), info());
-    }
-
-private:
-    JSCookiePrototype(JSC::VM& vm, JSC::JSGlobalObject*, JSC::Structure* structure)
-        : JSC::JSNonFinalObject(vm, structure)
-    {
-    }
-
-    void finishCreation(JSC::VM&);
-};
-
-STATIC_ASSERT_ISO_SUBSPACE_SHARABLE(JSCookiePrototype, JSCookiePrototype::Base);
+using JSCookiePrototype = JSDOMPrototype<JSCookie>;
 
 JSValue getInternalProperties(JSC::VM& vm, JSC::JSGlobalObject* lexicalGlobalObject, JSCookie* castedThis)
 {
@@ -299,6 +249,7 @@ using JSCookieDOMConstructor = JSDOMConstructor<JSCookie>;
 
 template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSCookieDOMConstructor::construct(JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame)
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Cookie, JSCookieDOMConstructor::construct);
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     auto* castedThis = uncheckedDowncast<JSCookieDOMConstructor>(callFrame->jsCallee());
@@ -306,6 +257,11 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSCookieDOMConstructor::
     // Check if this was called with 'new'
     if (!callFrame->thisValue().isObject()) [[unlikely]]
         return throwVMError(lexicalGlobalObject, throwScope, createNotAConstructorError(lexicalGlobalObject, callFrame->jsCallee()));
+
+    auto* structure = structureForNewTarget<Cookie>(lexicalGlobalObject, callFrame);
+    RETURN_IF_EXCEPTION(throwScope, {});
+
+    RefPtr<Cookie> cookie;
 
     // Static method: parse(cookieString)
     if (callFrame->argumentCount() == 1 && callFrame->argument(0).isString()) {
@@ -323,10 +279,7 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSCookieDOMConstructor::
             WebCore::propagateException(lexicalGlobalObject, throwScope, cookie_exception.releaseException());
             RELEASE_AND_RETURN(throwScope, {});
         }
-        auto cookie = cookie_exception.releaseReturnValue();
-
-        auto* globalObject = castedThis->globalObject();
-        RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS(lexicalGlobalObject, globalObject, WTF::move(cookie))));
+        cookie = cookie_exception.releaseReturnValue();
     } else if (callFrame->argumentCount() == 1 && callFrame->argument(0).isObject()) {
         // new Bun.Cooke({
         //     name: "name",
@@ -345,9 +298,7 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSCookieDOMConstructor::
             WebCore::propagateException(lexicalGlobalObject, throwScope, cookie_exception.releaseException());
             RELEASE_AND_RETURN(throwScope, {});
         }
-        auto cookie = cookie_exception.releaseReturnValue();
-        auto* globalObject = castedThis->globalObject();
-        RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS(lexicalGlobalObject, globalObject, WTF::move(cookie))));
+        cookie = cookie_exception.releaseReturnValue();
     } else if (callFrame->argumentCount() >= 2) {
         // new Bun.Cookie("name", "value", {
         //     domain: "domain",
@@ -380,13 +331,12 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSCookieDOMConstructor::
             WebCore::propagateException(lexicalGlobalObject, throwScope, cookie_exception.releaseException());
             RELEASE_AND_RETURN(throwScope, {});
         }
-        auto cookie = cookie_exception.releaseReturnValue();
-
-        auto* globalObject = castedThis->globalObject();
-        RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS(lexicalGlobalObject, globalObject, WTF::move(cookie))));
+        cookie = cookie_exception.releaseReturnValue();
+    } else {
+        return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
     }
 
-    return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
+    return JSValue::encode(createWrapper<Cookie>(castedThis->globalObject(), structure, cookie.releaseNonNull()));
 }
 
 JSC_ANNOTATE_HOST_FUNCTION(JSCookieDOMConstructorConstruct, JSCookieDOMConstructor::construct);
@@ -401,11 +351,7 @@ template<> JSValue JSCookieDOMConstructor::prototypeForStructure(JSC::VM& vm, co
 
 template<> void JSCookieDOMConstructor::initializeProperties(VM& vm, JSDOMGlobalObject& globalObject)
 {
-    putDirect(vm, vm.propertyNames->length, jsNumber(2), JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontEnum);
-    JSString* nameString = jsNontrivialString(vm, "Cookie"_s);
-    m_originalName.set(vm, this, nameString);
-    putDirect(vm, vm.propertyNames->name, nameString, JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontEnum);
-    putDirect(vm, vm.propertyNames->prototype, JSCookie::prototype(vm, globalObject), JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete);
+    initializeBaseProperties(vm, 2, "Cookie"_s, JSCookie::prototype(vm, globalObject));
 
     // Add static methods
     JSC::JSFunction* parseFunction = JSC::JSFunction::create(vm, &globalObject, 1, "parse"_s, jsCookieStaticFunctionParse, JSC::ImplementationVisibility::Public, JSC::NoIntrinsic);
@@ -416,7 +362,7 @@ template<> void JSCookieDOMConstructor::initializeProperties(VM& vm, JSDOMGlobal
 }
 
 static const HashTableValue JSCookiePrototypeTableValues[] = {
-    { "constructor"_s, static_cast<unsigned>(JSC::PropertyAttribute::DontEnum), NoIntrinsic, { HashTableValue::GetterSetterType, jsCookieConstructor, 0 } },
+    { "constructor"_s, static_cast<unsigned>(JSC::PropertyAttribute::DontEnum), NoIntrinsic, { HashTableValue::GetterSetterType, JSCookiePrototype::constructorGetter, 0 } },
     { "name"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsCookiePrototypeGetter_name, 0 } },
     { "value"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsCookiePrototypeGetter_value, jsCookiePrototypeSetter_value } },
     { "domain"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsCookiePrototypeGetter_domain, jsCookiePrototypeSetter_domain } },
@@ -433,61 +379,25 @@ static const HashTableValue JSCookiePrototypeTableValues[] = {
     { "serialize"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, jsCookiePrototypeFunction_serialize, 0 } },
 };
 
-const ClassInfo JSCookiePrototype::s_info = { "Cookie"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSCookiePrototype) };
+template<> const ClassInfo JSCookiePrototype::s_info = { "Cookie"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSCookiePrototype) };
 
-void JSCookiePrototype::finishCreation(VM& vm)
+template<> void JSCookiePrototype::finishCreation(VM& vm)
 {
     Base::finishCreation(vm);
-    reifyStaticProperties(vm, JSCookie::info(), JSCookiePrototypeTableValues, *this);
-    JSC_TO_STRING_TAG_WITHOUT_TRANSITION();
+    Bun::reifyStaticPropertyTable(vm, JSCookie::info(), JSCookiePrototypeTableValues, *this);
+    Bun::putToStringTagWithoutTransition(vm, this, info());
 }
 
 const ClassInfo JSCookie::s_info = { "Cookie"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSCookie) };
 
-JSCookie::JSCookie(Structure* structure, JSDOMGlobalObject& globalObject, Ref<Cookie>&& impl)
-    : JSDOMWrapper<Cookie>(structure, globalObject, WTF::move(impl))
-{
-}
-
-void JSCookie::finishCreation(VM& vm)
-{
-    Base::finishCreation(vm);
-    ASSERT(inherits(info()));
-
-    m_expires.setMayBeNull(vm, this, nullptr);
-}
-
 JSObject* JSCookie::createPrototype(VM& vm, JSDOMGlobalObject& globalObject)
 {
-    auto* structure = JSCookiePrototype::createStructure(vm, &globalObject, globalObject.objectPrototype());
-    structure->setMayBePrototype(true);
-    return JSCookiePrototype::create(vm, &globalObject, structure);
-}
-
-JSObject* JSCookie::prototype(VM& vm, JSDOMGlobalObject& globalObject)
-{
-    return getDOMPrototype<JSCookie>(vm, globalObject);
+    return JSCookiePrototype::create(vm, globalObject, globalObject.objectPrototype());
 }
 
 JSValue JSCookie::getConstructor(VM& vm, const JSGlobalObject* globalObject)
 {
     return getDOMConstructor<JSCookieDOMConstructor, DOMConstructorID::Cookie>(vm, *uncheckedDowncast<const JSDOMGlobalObject>(globalObject));
-}
-
-void JSCookie::destroy(JSC::JSCell* cell)
-{
-    JSCookie* thisObject = static_cast<JSCookie*>(cell);
-    thisObject->JSCookie::~JSCookie();
-}
-
-JSC_DEFINE_CUSTOM_GETTER(jsCookieConstructor, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName))
-{
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
-    auto* prototype = dynamicDowncast<JSCookiePrototype>(JSValue::decode(thisValue));
-    if (!prototype) [[unlikely]]
-        return throwVMTypeError(lexicalGlobalObject, throwScope);
-    return JSValue::encode(JSCookie::getConstructor(vm, prototype->globalObject()));
 }
 
 // Instance methods
@@ -603,31 +513,6 @@ JSC_DEFINE_HOST_FUNCTION(jsCookieStaticFunctionFrom, (JSGlobalObject * lexicalGl
     auto cookie = cookie_exception.releaseReturnValue();
     auto* globalObject = uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject);
     return JSValue::encode(toJSNewlyCreated(lexicalGlobalObject, globalObject, WTF::move(cookie)));
-}
-
-JSC_DEFINE_HOST_FUNCTION(jsCookieStaticFunctionSerialize, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
-{
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
-
-    if (callFrame->argumentCount() < 1)
-        return JSValue::encode(jsEmptyString(vm));
-
-    Vector<Ref<Cookie>> cookies;
-
-    // Process each cookie argument
-    for (unsigned i = 0; i < callFrame->argumentCount(); i++) {
-        auto* cookieImpl = toCookieWrapped(lexicalGlobalObject, throwScope, callFrame->uncheckedArgument(i));
-        RETURN_IF_EXCEPTION(throwScope, {});
-
-        if (cookieImpl)
-            cookies.append(*cookieImpl);
-    }
-
-    // Let the C++ Cookie::serialize handle the work
-    String result = Cookie::serialize(vm, cookies);
-
-    return JSValue::encode(jsString(vm, result));
 }
 
 // Property getters/setters
@@ -922,31 +807,6 @@ JSC_DEFINE_HOST_FUNCTION(jsCookiePrototypeFunction_isExpired, (JSGlobalObject * 
     return IDLOperation<JSCookie>::call<jsCookiePrototypeFunction_isExpiredBody>(*lexicalGlobalObject, *callFrame, "isExpired");
 }
 
-GCClient::IsoSubspace* JSCookie::subspaceForImpl(VM& vm)
-{
-    return WebCore::subspaceForImpl<JSCookie, UseCustomHeapCellType::No>(
-        vm,
-        [](auto& spaces) { return spaces.m_clientSubspaceForCookie.get(); },
-        [](auto& spaces, auto&& space) { spaces.m_clientSubspaceForCookie = std::forward<decltype(space)>(space); },
-        [](auto& spaces) { return spaces.m_subspaceForCookie.get(); },
-        [](auto& spaces, auto&& space) { spaces.m_subspaceForCookie = std::forward<decltype(space)>(space); });
-}
-
-void JSCookie::analyzeHeap(JSCell* cell, HeapAnalyzer& analyzer)
-{
-    auto* thisObject = uncheckedDowncast<JSCookie>(cell);
-    analyzer.setWrappedObjectForCell(cell, &thisObject->wrapped());
-    Base::analyzeHeap(cell, analyzer);
-}
-
-bool JSCookieOwner::isReachableFromOpaqueRoots(JSC::Handle<JSC::Unknown> handle, void*, AbstractSlotVisitor& visitor, ASCIILiteral* reason)
-{
-    UNUSED_PARAM(handle);
-    UNUSED_PARAM(visitor);
-    UNUSED_PARAM(reason);
-    return false;
-}
-
 DEFINE_VISIT_CHILDREN(JSCookie);
 
 template<typename Visitor>
@@ -959,30 +819,6 @@ void JSCookie::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     visitor.append(thisObject->m_expires);
 }
 
-void JSCookieOwner::finalize(JSC::Handle<JSC::Unknown> handle, void* context)
-{
-    auto* jsCookie = static_cast<JSCookie*>(handle.slot()->asCell());
-    auto& world = *static_cast<DOMWrapperWorld*>(context);
-    uncacheWrapper(world, &jsCookie->wrapped(), jsCookie);
-}
-
-JSC::JSValue toJSNewlyCreated(JSC::JSGlobalObject*, JSDOMGlobalObject* globalObject, Ref<Cookie>&& impl)
-{
-    return createWrapper<Cookie>(globalObject, WTF::move(impl));
-}
-
-JSC::JSValue toJS(JSC::JSGlobalObject* lexicalGlobalObject, JSDOMGlobalObject* globalObject, Cookie& impl)
-{
-    return wrap(lexicalGlobalObject, globalObject, impl);
-}
-
-Cookie* JSCookie::toWrapped(JSC::VM& vm, JSC::JSValue value)
-{
-    if (auto* wrapper = dynamicDowncast<JSCookie>(value))
-        return &wrapper->wrapped();
-    return nullptr;
-}
-
 size_t JSCookie::estimatedSize(JSC::JSCell* cell, JSC::VM& vm)
 {
     auto* thisObject = uncheckedDowncast<JSCookie>(cell);
@@ -992,14 +828,14 @@ size_t JSCookie::estimatedSize(JSC::JSCell* cell, JSC::VM& vm)
 
 JSC::JSValue toJS(JSC::JSGlobalObject* globalObject, CookieSameSite sameSite)
 {
-    auto& commonStrings = defaultGlobalObject(globalObject)->commonStrings();
+    auto& commonStrings = Bun::commonStrings(globalObject->vm());
     switch (sameSite) {
     case CookieSameSite::Strict:
-        return commonStrings.strictString(globalObject);
+        return commonStrings.strictString();
     case CookieSameSite::Lax:
-        return commonStrings.laxString(globalObject);
+        return commonStrings.laxString();
     case CookieSameSite::None:
-        return commonStrings.noneString(globalObject);
+        return commonStrings.noneString();
     default: {
         break;
     }

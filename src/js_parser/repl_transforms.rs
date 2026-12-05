@@ -14,9 +14,6 @@ use bun_ast::flags;
 use bun_ast::stmt::Data as StmtData;
 use bun_ast::{B, Binding, E, Expr, ExprNodeList, G, S, Stmt};
 
-// Zig: `pub fn ReplTransforms(comptime P: type) type { return struct { ... } }`
-// — file-split mixin pattern. Round-D lowered to direct `impl P` block.
-
 use crate::p::P;
 
 impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
@@ -24,29 +21,33 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
     /// This transforms code for interactive evaluation:
     /// - Wraps the last expression in { value: expr } for result capture
     /// - Wraps code with await in async IIFE with variable hoisting
-    pub fn apply_repl_transforms<'bump>(
+    ///
+    /// `directives` is the prologue of the line. The transform puts it back in front of the
+    /// statements. Returns `false` when it left `parts` as they were and did not place it.
+    pub(crate) fn apply_repl_transforms<'bump>(
         &mut self,
         parts: &mut BumpVec<'bump, js_ast::Part>,
         bump: &'bump Bump,
-    ) -> Result<(), bun_alloc::AllocError> {
+        directives: &[Stmt],
+    ) -> Result<bool, bun_alloc::AllocError> {
         // Skip transform if there's a top-level return (indicates module pattern)
         if self.has_top_level_return {
-            return Ok(());
+            return Ok(false);
         }
 
         // Collect all statements
-        let mut total_stmts_count: usize = 0;
+        let mut total_stmts_count: usize = directives.len();
         for part in parts.iter() {
             total_stmts_count += part.stmts.len();
         }
 
         if total_stmts_count == 0 {
-            return Ok(());
+            return Ok(true);
         }
 
         // Collect all statements into a single array
-        // PERF(port): was bun.handleOom(arena.alloc(Stmt, n)) — bump alloc + index fill
         let mut all_stmts = BumpVec::with_capacity_in(total_stmts_count, bump);
+        all_stmts.extend_from_slice(directives);
         for part in parts.iter() {
             for stmt in part.stmts.iter() {
                 all_stmts.push(*stmt);
@@ -66,7 +67,8 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
         }
 
         // Apply transform with is_async based on presence of top-level await
-        self.repl_transform_with_hoisting(parts, all_stmts, bump, has_top_level_await)
+        self.repl_transform_with_hoisting(parts, all_stmts, bump, has_top_level_await)?;
+        Ok(true)
     }
 
     /// Transform code with hoisting and IIFE wrapper
@@ -137,7 +139,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
                     // Hoist as: var funcName;
                     // Inner: this.funcName = funcName; function funcName() {}
                     if let Some(name_loc) = func.func.name {
-                        let name_ref = name_loc.ref_.expect("infallible: ref bound");
+                        let name_ref = name_loc.ref_;
                         hoisted_stmts.push(self.s(
                             S::Local {
                                 kind: S::Kind::KVar,
@@ -197,12 +199,12 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
                     // Add the function declaration itself
                     inner_stmts.push(*stmt);
                 }
-                StmtData::SClass(mut class) => {
+                StmtData::SClass(class) => {
                     // For class declarations:
                     // Hoist as: var ClassName; (use var so it persists to vm context)
                     // Inner: ClassName = class ClassName {}
                     if let Some(name_loc) = class.class.class_name {
-                        let name_ref = name_loc.ref_.expect("infallible: ref bound");
+                        let name_ref = name_loc.ref_;
                         hoisted_stmts.push(self.s(
                             S::Local {
                                 kind: S::Kind::KVar,
@@ -220,10 +222,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
                         ));
 
                         // Convert class declaration to assignment: ClassName = class ClassName {}
-                        // PORT NOTE: G::Class is non-Copy (owns a Vec); the original
-                        // S::Class store entry is dead after this rewrite, so move it out.
-                        let class_value = core::mem::take(&mut class.class);
-                        let class_expr = self.new_expr(class_value, stmt.loc);
+                        let class_expr = self.new_expr(class.class, stmt.loc);
                         let class_id = self.new_expr(
                             E::Identifier {
                                 ref_: name_ref,
@@ -256,7 +255,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
                     //   import { a, b } from 'mod' -> var {a, b} = await import('mod')
                     //   import * as X from 'mod'   -> var X = await import('mod')
                     //   import 'mod'              -> await import('mod')
-                    let path_str: &'static [u8] = self.import_records.items()
+                    let path_str: &'a [u8] = self.import_records.items()
                         [import_data.import_record_index as usize]
                         .path
                         .text;
@@ -272,6 +271,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
                             expr: str_expr,
                             options: Expr::EMPTY,
                             import_record_index: u32::MAX,
+                            namespace_ref: bun_ast::Ref::NONE,
                         },
                         stmt.loc,
                     );
@@ -280,7 +280,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
                     // `items` is an arena-owned `StoreSlice<ClauseItem>` valid for 'a.
                     let import_items: &[bun_ast::ClauseItem] = import_data.items.slice();
 
-                    if import_data.star_name_loc.is_some() {
+                    if !import_data.star_name_loc.is_empty() {
                         // import * as X from 'mod' -> var X = await import('mod')
                         hoisted_stmts.push(self.s(
                             S::Local {
@@ -324,7 +324,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
                     } else if let Some(default_name) = import_data.default_name {
                         // import X from 'mod' -> var X = (await import('mod')).default
                         // import X, { a } from 'mod' -> var __ns = await import('mod'); var X = __ns.default; var a = __ns.a;
-                        let default_ref = default_name.ref_.expect("infallible: ref bound");
+                        let default_ref = default_name.ref_;
                         hoisted_stmts.push(self.s(
                             S::Local {
                                 kind: S::Kind::KVar,
@@ -446,24 +446,6 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
                         ));
                     }
                 }
-                StmtData::SDirective(directive) => {
-                    // In REPL mode, treat directives (string literals) as expressions.
-                    let value_str: &'static [u8] = directive.value.slice();
-                    let str_expr = self.new_expr(
-                        E::String {
-                            data: value_str.into(),
-                            ..Default::default()
-                        },
-                        stmt.loc,
-                    );
-                    inner_stmts.push(self.s(
-                        S::SExpr {
-                            value: str_expr,
-                            ..Default::default()
-                        },
-                        stmt.loc,
-                    ));
-                }
                 _ => {
                     inner_stmts.push(*stmt);
                 }
@@ -498,7 +480,6 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
 
         // Final output: hoisted declarations + IIFE call
         let final_stmts_count = hoisted_stmts.len() + 1;
-        // PERF(port): was bun.handleOom(arena.alloc(Stmt, n)) — bump Vec + into_bump_slice
         let mut final_stmts = BumpVec::with_capacity_in(final_stmts_count, bump);
         for stmt in hoisted_stmts.iter() {
             final_stmts.push(*stmt);
@@ -512,8 +493,15 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
         ));
         let final_slice: &mut [Stmt] = final_stmts.into_bump_slice_mut();
 
-        // Update parts
-        if !parts.is_empty() {
+        // Update parts. A line that is only a directive prologue arrives with
+        // no parts at all, because `_parse` took the prologue off its
+        // statements. Create one so that the IIFE is kept.
+        if parts.is_empty() {
+            parts.push(js_ast::Part {
+                stmts: bun_ast::StoreSlice::new_mut(final_slice),
+                ..Default::default()
+            });
+        } else {
             parts[0].stmts = bun_ast::StoreSlice::new_mut(final_slice);
             parts.truncate(1);
         }
@@ -579,7 +567,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
 
         // For each named import: var name; name = __ns.originalName;
         for item in import_items.iter() {
-            let item_ref = item.name.ref_.expect("infallible: ref bound");
+            let item_ref = item.name.ref_;
             hoisted_stmts.push(self.s(
                 S::Local {
                     kind: S::Kind::KVar,
@@ -660,6 +648,25 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
                         );
                         break;
                     }
+                    // A directive is a string expression, and node's repl prints its value.
+                    StmtData::SDirective(directive) => {
+                        let value_str: &'static [u8] = directive.value.slice();
+                        let str_expr = self.new_expr(
+                            E::String {
+                                data: value_str.into(),
+                                ..Default::default()
+                            },
+                            last_stmt.loc,
+                        );
+                        let wrapped = self.repl_wrap_expr_in_value_object(str_expr, bump);
+                        inner_stmts[last_idx] = self.s(
+                            S::Return {
+                                value: Some(wrapped),
+                            },
+                            last_stmt.loc,
+                        );
+                        break;
+                    }
                     _ => break,
                 }
             }
@@ -697,8 +704,6 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
     /// Create { __proto__: null, value: expr } wrapper object
     /// Uses null prototype to create a clean data object
     fn repl_wrap_expr_in_value_object<'bump>(&mut self, expr: Expr, bump: &'bump Bump) -> Expr {
-        // PERF(port): was bun.handleOom(arena.alloc(G.Property, 2)).
-        // G::Property is non-Copy (owns Vec) → use bump Vec instead of alloc_slice_copy.
         let mut properties = BumpVec::<G::Property>::with_capacity_in(2, bump);
         // __proto__: null - creates null-prototype object
         properties.push(G::Property {
@@ -804,7 +809,6 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
             B::B::BArray(arr) => {
                 let arr = arr.get();
                 let arr_items = arr.items();
-                // PERF(port): was bun.handleOom(arena.alloc(Expr, n))
                 let mut items = BumpVec::with_capacity_in(arr_items.len(), bump);
                 for (i, item) in arr_items.iter().enumerate() {
                     let expr = self.repl_convert_binding_to_expr(item.binding, bump);
@@ -837,7 +841,6 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
             B::B::BObject(obj) => {
                 let obj = obj.get();
                 let obj_props = obj.properties();
-                // PERF(port): was bun.handleOom(arena.alloc(G.Property, n))
                 let mut properties = BumpVec::with_capacity_in(obj_props.len(), bump);
                 for prop in obj_props.iter() {
                     properties.push(G::Property {
@@ -869,7 +872,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
     }
 }
 
-/// Bump-allocate a single-element `G::DeclList` (Zig: `Decl.List.fromOwnedSlice(arena.dupe(...))`).
+/// Bump-allocate a single-element `G::DeclList`.
 #[inline]
 fn repl_one_decl(bump: &Bump, binding: Binding) -> G::DeclList {
     let slice: &mut [G::Decl] = bump.alloc_slice_fill_with(1, |_| G::Decl {
@@ -878,5 +881,3 @@ fn repl_one_decl(bump: &Bump, binding: Binding) -> G::DeclList {
     });
     G::DeclList::from_arena_slice(slice)
 }
-
-// ported from: src/js_parser/ast/repl_transforms.zig

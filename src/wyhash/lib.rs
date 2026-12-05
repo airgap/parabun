@@ -1,9 +1,8 @@
 //
-// `Wyhash11` is a copy of Wyhash from the zig standard library, version v0.11.0-dev.2609+5e19250a1
-// (the older 32-byte-round, 5-prime variant kept in src/wyhash/wyhash.zig).
+// `Wyhash11` is an older wyhash variant (32-byte rounds, 5 primes).
 //
-// `Wyhash` is the current `std.hash.Wyhash` (final4 variant, 48-byte rounds, 4 secrets) ported
-// from vendor/zig/lib/std/hash/wyhash.zig — used by RuntimeTranspilerCache, `bun.hash()`, router.
+// `Wyhash` is the current wyhash (final4 variant, 48-byte rounds, 4 secrets) —
+// used by RuntimeTranspilerCache, `bun.hash()`, router.
 //
 // THESE ARE DIFFERENT ALGORITHMS. They produce different outputs for the same input.
 //
@@ -21,34 +20,11 @@ const PRIMES: [u64; 5] = [
     0x1d8e4e27c47d124f,
 ];
 
-// Zig: `inline fn read(comptime T, data) { mem.readInt(T, data[0..@sizeOf(T)], .little) }`
-// — a single unaligned load. Mirrors the `Wyhash::read4`/`read8` treatment
-// below (~lib.rs:600): the per-byte `[data[0], data[1], ...]` spelling left a
-// cmp/je-to-panic ladder per byte in `WyhashStateless::final_`/`round`, and
-// `final_` is the `StringHashMap` short-key hash — hit on every parser /
-// resolver / module-registry HashMap probe during startup (identifier/path
-// keys are <32B so `aligned_len == 0` and the whole key goes through `final_`).
-// Every caller proves the length first (the `1..=31` arms of `final_` slice
-// `rem_key = &b[0..rem_len]` with `rem_len` == the match scrutinee; `round`
-// takes a `&[u8]` it `debug_assert!`s == 32), so match Zig's codegen exactly.
 #[inline(always)]
-fn read_bytes<const BYTES: u8>(data: &[u8]) -> u64 {
-    debug_assert!(data.len() >= usize::from(BYTES));
-    // Zig: const T = std.meta.Int(.unsigned, 8 * bytes); mem.readInt(T, data[0..bytes], .little)
-    // Rust cannot mint an integer type from a const generic; dispatch on the only values used.
-    match BYTES {
-        1 => u64::from(data[0]),
-        2 => u64::from(u16::from_le_bytes([data[0], data[1]])),
-        // SAFETY: `data.len() >= BYTES == 4` (asserted above; every caller
-        // proves it). `read_unaligned` imposes no alignment requirement.
-        4 => u64::from(u32::from_le(unsafe {
-            core::ptr::read_unaligned(data.as_ptr().cast::<u32>())
-        })),
-        // SAFETY: `data.len() >= BYTES == 8` (asserted above; every caller
-        // proves it). `read_unaligned` imposes no alignment requirement.
-        8 => u64::from_le(unsafe { core::ptr::read_unaligned(data.as_ptr().cast::<u64>()) }),
-        _ => unreachable!(),
-    }
+fn read_bytes<const BYTES: usize>(data: &[u8]) -> u64 {
+    let mut bytes = [0; 8];
+    *bytes.first_chunk_mut::<BYTES>().unwrap() = *data.first_chunk().unwrap();
+    u64::from_le_bytes(bytes)
 }
 
 #[inline(always)]
@@ -64,8 +40,7 @@ fn read_8bytes_swapped(data: &[u8]) -> u64 {
 // bun_collections / bun_js_parser crate boundary, leaving an out-of-line `mum`
 // (and a `call` per mix step) inside the hashbrown probe loop. Force the 4 mix
 // steps to fold in with no call/ret — same reasoning the surrounding `final_*`
-// helpers are `#[inline(always)]` / `#[cold]`-split for. Zig force-inlines the
-// equivalent `mum`/`mix0`/`mix1` via `@call(bun.callmod_inline, ...)`.
+// helpers are `#[inline(always)]` / `#[cold]`-split for.
 #[inline(always)]
 fn mum(a: u64, b: u64) -> u64 {
     let mut r = (a as u128) * (b as u128);
@@ -92,13 +67,6 @@ fn mix1(a: u64, b: u64, seed: u64) -> u64 {
 #[cold]
 #[inline(never)]
 fn final_long(seed: u64, key: &[u8]) -> u64 {
-    debug_assert!((17..32).contains(&key.len()));
-
-    let head = mix0(
-        read_8bytes_swapped(key),
-        read_8bytes_swapped(&key[8..]),
-        seed,
-    );
     let tail = match key.len() {
         17 => mix1(read_bytes::<1>(&key[16..]), PRIMES[4], seed),
         18 => mix1(read_bytes::<2>(&key[16..]), PRIMES[4], seed),
@@ -165,6 +133,12 @@ fn final_long(seed: u64, key: &[u8]) -> u64 {
         ),
         _ => unreachable!(),
     };
+    // After the `match`, which proves the length.
+    let head = mix0(
+        read_8bytes_swapped(key),
+        read_8bytes_swapped(&key[8..]),
+        seed,
+    );
     head ^ tail
 }
 
@@ -179,14 +153,12 @@ struct WyhashStateless {
 
 impl WyhashStateless {
     #[inline(always)]
-    pub(crate) fn init(seed: u64) -> WyhashStateless {
+    fn init(seed: u64) -> WyhashStateless {
         WyhashStateless { seed, msg_len: 0 }
     }
 
-    #[inline(always)] // Zig: `@call(bun.callmod_inline, self.round, ...)`
-    fn round(&mut self, b: &[u8]) {
-        debug_assert!(b.len() == 32);
-
+    #[inline(always)]
+    fn round(&mut self, b: &[u8; 32]) {
         self.seed = mix0(
             read_bytes::<8>(&b[0..]),
             read_bytes::<8>(&b[8..]),
@@ -198,18 +170,13 @@ impl WyhashStateless {
         );
     }
 
-    #[inline(always)] // Zig: `@call(bun.callmod_inline, c.update, ...)`
-    pub(crate) fn update(&mut self, b: &[u8]) {
-        debug_assert!(b.len().is_multiple_of(32));
-
-        let mut off: usize = 0;
-        while off < b.len() {
-            self.round(&b[off..off + 32]);
-            // @call(bun.callmod_inline, self.round, .{b[off .. off + 32]});
-            off += 32;
+    #[inline(always)]
+    fn update(&mut self, blocks: &[[u8; 32]]) {
+        for block in blocks {
+            self.round(block);
         }
 
-        self.msg_len += b.len();
+        self.msg_len += size_of_val(blocks);
     }
 
     // `final_` is the `StringHashMap` short-key hash (every parser / resolver /
@@ -219,13 +186,11 @@ impl WyhashStateless {
     // almost always <17B, so split the cold `17..=31` tail into a separate
     // `#[cold] #[inline(never)] final_long`, leaving `final_` with just the
     // `0..=16` arms — small enough to inline cleanly into every hashbrown probe.
-    // Zig spells the call as `@call(bun.callmod_inline, c.final, ...)`.
     #[inline(always)]
-    pub(crate) fn final_(&mut self, b: &[u8]) -> u64 {
+    fn final_(&mut self, b: &[u8]) -> u64 {
         debug_assert!(b.len() < 32);
 
         let seed = self.seed;
-        // Zig: @as(u5, @intCast(b.len)) — Rust has no u5; b.len() < 32 is asserted above.
         let rem_len = b.len();
         let rem_key = &b[0..rem_len];
 
@@ -312,17 +277,14 @@ impl WyhashStateless {
     // standalone symbol (91 self-samples) and `call`ed from
     // `find_symbol_with_record_usage` and every `StringHashMap`/hashbrown probe
     // — `#[inline]` (hint) was being declined across the bun_wyhash →
-    // bun_js_parser/bun_collections crate boundary. Zig force-inlines the whole
-    // hash into the caller via `@call(bun.callmod_inline, ...)`; match that.
+    // bun_js_parser/bun_collections crate boundary; force it.
     #[inline(always)]
-    pub(crate) fn hash(seed: u64, input: &[u8]) -> u64 {
-        let aligned_len = input.len() - (input.len() % 32);
+    fn hash(seed: u64, input: &[u8]) -> u64 {
+        let (blocks, tail) = input.as_chunks();
 
         let mut c = WyhashStateless::init(seed);
-        c.update(&input[0..aligned_len]);
-        // @call(bun.callmod_inline, c.update, .{input[0..aligned_len]});
-        c.final_(&input[aligned_len..])
-        // return @call(bun.callmod_inline, c.final, .{input[aligned_len..]});
+        c.update(blocks);
+        c.final_(tail)
     }
 }
 
@@ -340,7 +302,7 @@ impl Wyhash11 {
     pub fn init(seed: u64) -> Wyhash11 {
         Wyhash11 {
             state: WyhashStateless::init(seed),
-            buf: [0; 32], // Zig: undefined
+            buf: [0; 32],
             buf_len: 0,
         }
     }
@@ -352,15 +314,13 @@ impl Wyhash11 {
         if self.buf_len != 0 && self.buf_len + b.len() >= 32 {
             off += 32 - self.buf_len;
             self.buf[self.buf_len..self.buf_len + off].copy_from_slice(&b[0..off]);
-            self.state.update(&self.buf[0..]);
+            self.state.update(core::slice::from_ref(&self.buf));
             self.buf_len = 0;
         }
 
-        let remain_len = b.len() - off;
-        let aligned_len = remain_len - (remain_len % 32);
-        self.state.update(&b[off..off + aligned_len]);
+        let (blocks, tail) = b[off..].as_chunks();
+        self.state.update(blocks);
 
-        let tail = &b[off + aligned_len..];
         self.buf[self.buf_len..self.buf_len + tail.len()].copy_from_slice(tail);
         self.buf_len += usize::from(u8::try_from(tail.len()).expect("int cast"));
     }
@@ -381,8 +341,7 @@ impl Wyhash11 {
 }
 
 // Allow `Wyhash11` to be used with `core::hash::Hash::hash` (e.g., as the
-// state for std/HashMap-style hashing). Mirrors how Zig's `std.hash_map`
-// AutoContext drives a Wyhash state.
+// state for std/HashMap-style hashing).
 impl core::hash::Hasher for Wyhash11 {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
@@ -398,12 +357,11 @@ impl core::hash::Hasher for Wyhash11 {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// Wyhash (std.hash.Wyhash — final4 variant, 48-byte rounds, 4 secrets)
-// Ported from vendor/zig/lib/std/hash/wyhash.zig
+// Wyhash (final4 variant, 48-byte rounds, 4 secrets)
 // ════════════════════════════════════════════════════════════════════════════
 
-/// `std.hash.Wyhash` — the wyhash final4 variant. Used by `bun.hash()`,
-/// `RuntimeTranspilerCache`, the router, and Zig's std `HashMap` autocontext.
+/// The wyhash final4 variant. Used by `bun.hash()`,
+/// `RuntimeTranspilerCache`, and the router.
 ///
 /// NOT interchangeable with [`Wyhash11`].
 #[derive(Clone, Copy)]
@@ -429,11 +387,11 @@ impl Wyhash {
     pub fn init(seed: u64) -> Wyhash {
         let s0 = seed ^ Self::mix(seed ^ Self::SECRET[0], Self::SECRET[1]);
         Wyhash {
-            a: 0, // Zig: undefined
-            b: 0, // Zig: undefined
+            a: 0,
+            b: 0,
             state: [s0, s0, s0],
             total_len: 0,
-            buf: [0; 48], // Zig: undefined
+            buf: [0; 48],
             buf_len: 0,
         }
     }
@@ -499,7 +457,7 @@ impl Wyhash {
             };
 
             new_self.final0();
-            new_self.final1(input, offset);
+            new_self.final1(input, &input[offset..]);
         }
 
         new_self.final2()
@@ -513,20 +471,21 @@ impl Wyhash {
             b: self.b,
             state: self.state,
             total_len: self.total_len,
-            buf: [0; 48], // Zig: undefined
-            buf_len: 0,   // Zig: undefined
+            buf: [0; 48],
+            buf_len: 0,
         }
     }
 
-    #[inline(always)] // Zig: `inline fn smallKey`
+    #[inline(always)]
     fn small_key(&mut self, input: &[u8]) {
         debug_assert!(input.len() <= 16);
 
         if input.len() >= 4 {
-            let end = input.len() - 4;
             let quarter = (input.len() >> 3) << 2;
-            self.a = (Self::read4(&input[0..]) << 32) | Self::read4(&input[quarter..]);
-            self.b = (Self::read4(&input[end..]) << 32) | Self::read4(&input[end - quarter..]);
+            let head = &input[..quarter + 4];
+            let tail = &input[input.len() - head.len()..];
+            self.a = (read_bytes::<4>(head) << 32) | read_bytes::<4>(&head[quarter..]);
+            self.b = (read_bytes::<4>(&tail[quarter..]) << 32) | read_bytes::<4>(tail);
         } else if !input.is_empty() {
             self.a = (u64::from(input[0]) << 16)
                 | (u64::from(input[input.len() >> 1]) << 8)
@@ -540,43 +499,18 @@ impl Wyhash {
 
     #[inline]
     fn round(&mut self, input: &[u8; 48]) {
-        // Zig: inline for (0..3) |i| — manually unrolled.
-        let a0 = Self::read8(&input[0..]);
-        let b0 = Self::read8(&input[8..]);
+        // Manually unrolled.
+        let a0 = read_bytes::<8>(&input[0..]);
+        let b0 = read_bytes::<8>(&input[8..]);
         self.state[0] = Self::mix(a0 ^ Self::SECRET[1], b0 ^ self.state[0]);
 
-        let a1 = Self::read8(&input[16..]);
-        let b1 = Self::read8(&input[24..]);
+        let a1 = read_bytes::<8>(&input[16..]);
+        let b1 = read_bytes::<8>(&input[24..]);
         self.state[1] = Self::mix(a1 ^ Self::SECRET[2], b1 ^ self.state[1]);
 
-        let a2 = Self::read8(&input[32..]);
-        let b2 = Self::read8(&input[40..]);
+        let a2 = read_bytes::<8>(&input[32..]);
+        let b2 = read_bytes::<8>(&input[40..]);
         self.state[2] = Self::mix(a2 ^ Self::SECRET[3], b2 ^ self.state[2]);
-    }
-
-    // Zig: `inline fn read(comptime T, data) { mem.readInt(T, data[0..@sizeOf(T)], .little) }`
-    // — a single unaligned load. The previous per-byte `[data[0], data[1], ...]`
-    // spelling left a cmp/je-to-panic ladder per byte in the `small_key` disasm
-    // (8 bounds checks for the 4× `read4` at len∈[4,16]). All call sites slice
-    // from a buffer whose length is already proven ≥4/≥8 by the enclosing
-    // branch (`small_key`: `len >= 4`; `round`: `&[u8; 48]`; `final1`:
-    // `i + 16 < len` / `len - 16` / `len - 8`), so match Zig's codegen exactly.
-    #[inline(always)]
-    fn read4(data: &[u8]) -> u64 {
-        debug_assert!(data.len() >= 4);
-        // SAFETY: every caller passes a slice with ≥4 bytes (see comment above);
-        // `read_unaligned` imposes no alignment requirement.
-        u64::from(u32::from_le(unsafe {
-            core::ptr::read_unaligned(data.as_ptr().cast::<u32>())
-        }))
-    }
-
-    #[inline(always)]
-    fn read8(data: &[u8]) -> u64 {
-        debug_assert!(data.len() >= 8);
-        // SAFETY: every caller passes a slice with ≥8 bytes (see comment above);
-        // `read_unaligned` imposes no alignment requirement.
-        u64::from_le(unsafe { core::ptr::read_unaligned(data.as_ptr().cast::<u64>()) })
     }
 
     #[inline]
@@ -600,28 +534,26 @@ impl Wyhash {
     }
 
     // input_lb must be at least 16-bytes long (in shorter key cases the small_key function will be
-    // used instead). We use an index into a slice for comptime processing as opposed to if we
-    // used pointers.
+    // used instead). Indexes into a slice rather than offsetting raw pointers.
+    // `input` is the unhashed tail of `input_lb`.
     #[inline]
-    fn final1(&mut self, input_lb: &[u8], start_pos: usize) {
+    fn final1(&mut self, input_lb: &[u8], mut input: &[u8]) {
         debug_assert!(input_lb.len() >= 16);
-        debug_assert!(input_lb.len() - start_pos <= 48);
-        let input = &input_lb[start_pos..];
+        debug_assert!(input.len() <= 48);
 
-        let mut i: usize = 0;
-        while i + 16 < input.len() {
+        while input.len() > 16 {
             self.state[0] = Self::mix(
-                Self::read8(&input[i..]) ^ Self::SECRET[1],
-                Self::read8(&input[i + 8..]) ^ self.state[0],
+                read_bytes::<8>(input) ^ Self::SECRET[1],
+                read_bytes::<8>(&input[8..]) ^ self.state[0],
             );
-            i += 16;
+            input = &input[16..];
         }
 
-        self.a = Self::read8(&input_lb[input_lb.len() - 16..]);
-        self.b = Self::read8(&input_lb[input_lb.len() - 8..]);
+        self.a = read_bytes::<8>(&input_lb[input_lb.len() - 16..]);
+        self.b = read_bytes::<8>(&input_lb[input_lb.len() - 8..]);
     }
 
-    #[inline(always)] // Zig: `inline fn final2`
+    #[inline(always)]
     fn final2(&mut self) -> u64 {
         self.a ^= Self::SECRET[1];
         self.b ^= self.state[0];
@@ -633,9 +565,8 @@ impl Wyhash {
     }
 
     // perf on build/create-next showed `Wyhash::hash` out-lined and `call`ed
-    // from every wyhash-backed hashbrown probe; Zig's `std.hash.Wyhash.hash`
-    // inlines fully into its caller. `#[inline]` (hint) is declined across the
-    // crate boundary for this body size — force it.
+    // from every wyhash-backed hashbrown probe. `#[inline]` (hint) is declined
+    // across the crate boundary for this body size — force it.
     #[inline(always)]
     pub fn hash(seed: u64, input: &[u8]) -> u64 {
         let mut this = Wyhash::init(seed);
@@ -643,59 +574,36 @@ impl Wyhash {
         if input.len() <= 16 {
             this.small_key(input);
         } else {
-            let mut i: usize = 0;
+            let mut rest = input;
             if input.len() >= 48 {
-                // Hot path for `Bun.hash` over large buffers. Zig spells the
-                // body as `inline fn round` calling `inline fn read`/`mix`/
-                // `mum`, all of which are *force*-inlined; Rust's `#[inline]`
-                // is a hint that opt-level 0 ignores, so the helper-function
-                // shape costs ~12 callee frames per 48-byte block. Instead,
-                // hoist state into locals and open-code one round per
-                // iteration (3× 128-bit multiply, 6× le-u64 read).
+                // Hot path for `Bun.hash` over large buffers. Rust's
+                // `#[inline]` is a hint that opt-level 0 ignores, so a
+                // helper-function shape costs ~12 callee frames per 48-byte
+                // block. Instead, hoist state into locals and open-code one
+                // round per iteration (3× 128-bit multiply, 6× le-u64 read).
                 let [mut s0, mut s1, mut s2] = this.state;
                 let (k1, k2, k3) = (Self::SECRET[1], Self::SECRET[2], Self::SECRET[3]);
-                // Six little-endian u64 reads per round. Zig's
-                // `std.mem.readInt(u64, p, .little)` is a single unaligned
-                // load (`@bitCast` of `*const [8]u8`). The previous safe-Rust
-                // spellings here — `input[i..i+48].try_into()` plus per-byte
-                // shift-or — left a slice bounds-check + panic edge per
-                // iteration and 48 scalar byte loads per round, which made
-                // `Wyhash::hash` the #1 self-time symbol when
-                // `RuntimeTranspilerCache` hashes multi-MB sources. Match the
-                // Zig codegen exactly: take the base pointer once and issue
-                // six `read_unaligned::<u64>` per round.
-                //
-                // `i + 48 < len` ⇔ `i < len - 48`; len ≥ 48 is guaranteed
-                // by the enclosing branch, so the subtraction is safe and we
-                // skip a per-iteration overflow check on the addition.
-                let bound = input.len() - 48;
-                let p = input.as_ptr();
-                while i < bound {
+                while rest.len() > 48 {
+                    let words = rest[..48].as_chunks().0;
                     macro_rules! r8 {
-                        ($o:literal) => {
-                            // SAFETY: loop invariant `i < len - 48` ⇒ `i + 48 ≤ len`,
-                            // so every `p.add(i + off)` for off ∈ {0,8,16,24,32,40}
-                            // addresses an 8-byte window wholly inside `input`.
-                            // `read_unaligned` imposes no alignment requirement.
-                            u64::from_le(unsafe {
-                                core::ptr::read_unaligned(p.add(i + $o).cast::<u64>())
-                            })
+                        ($i:literal) => {
+                            u64::from_le_bytes(words[$i])
                         };
                     }
                     // u64×u64 → u128 cannot overflow; `wrapping_mul` skips
                     // the debug-mode overflow check that plain `*` emits.
-                    let m0 = ((r8!(0) ^ k1) as u128).wrapping_mul((r8!(8) ^ s0) as u128);
+                    let m0 = ((r8!(0) ^ k1) as u128).wrapping_mul((r8!(1) ^ s0) as u128);
                     s0 = (m0 as u64) ^ ((m0 >> 64) as u64);
-                    let m1 = ((r8!(16) ^ k2) as u128).wrapping_mul((r8!(24) ^ s1) as u128);
+                    let m1 = ((r8!(2) ^ k2) as u128).wrapping_mul((r8!(3) ^ s1) as u128);
                     s1 = (m1 as u64) ^ ((m1 >> 64) as u64);
-                    let m2 = ((r8!(32) ^ k3) as u128).wrapping_mul((r8!(40) ^ s2) as u128);
+                    let m2 = ((r8!(4) ^ k3) as u128).wrapping_mul((r8!(5) ^ s2) as u128);
                     s2 = (m2 as u64) ^ ((m2 >> 64) as u64);
-                    i += 48;
+                    rest = &rest[48..];
                 }
                 this.state = [s0, s1, s2];
                 this.final0();
             }
-            this.final1(input, i);
+            this.final1(input, rest);
         }
 
         this.total_len = input.len();
@@ -704,7 +612,7 @@ impl Wyhash {
 }
 
 // Allow `Wyhash` to be used with `core::hash::Hash::hash` (e.g., as the state
-// for std/HashMap-style hashing). Mirrors Zig's `std.hash_map` AutoContext.
+// for std/HashMap-style hashing).
 impl core::hash::Hasher for Wyhash {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
@@ -726,13 +634,11 @@ impl Default for Wyhash {
 
 /// One-shot `Hasher` for `std::collections::HashMap`. Unlike [`Wyhash`]'s
 /// streaming `Hasher` impl (which buffers into a 48-byte scratch and re-zeroes
-/// it on every `init`/`shallow_copy` — a measurable zero-fill cost the Zig
-/// `= undefined` avoids), this folds each `write` through the stateless
-/// one-shot path seeded by the running hash. Matches Zig's
-/// `std.hash_map.getAutoHashFn` shape: no buffering, no per-key allocation.
+/// it on every `init`/`shallow_copy` — a measurable zero-fill cost), this folds
+/// each `write` through the stateless one-shot path seeded by the running
+/// hash: no buffering, no per-key allocation.
 ///
-/// Hash values are deterministic across runs (seed 0) but are NOT
-/// bit-identical to Zig's `Wyhash.hash(0, key)` because Rust's `Hash for [T]`
+/// Hash values are deterministic across runs (seed 0). Rust's `Hash for [T]`
 /// prepends a length prefix; that's fine — these are in-memory tables only
 /// (lockfile/on-disk hashes go through [`Wyhash11`] / [`hash`] directly).
 #[derive(Default, Clone, Copy)]
@@ -744,8 +650,7 @@ impl core::hash::Hasher for OneShotHasher {
     // perf on build/create-next: `OneShotHasher::write` showed up as a
     // standalone 58-self-sample symbol `call`ed from hashbrown's probe loop —
     // `#[inline]` was being declined across the bun_wyhash → bun_collections
-    // crate boundary. Force-inline so the whole hash collapses into the caller
-    // (matches Zig's `getAutoHashFn`, which is fully comptime-inlined).
+    // crate boundary. Force-inline so the whole hash collapses into the caller.
     #[inline(always)]
     fn write(&mut self, bytes: &[u8]) {
         // Each chunk re-seeds from the previous output, so multi-`write` keys
@@ -775,8 +680,7 @@ impl core::hash::Hasher for OneShotHasher {
     /// No-op: keys hashed through this hasher are never cross-type, so the
     /// prefix-freedom guarantee `<[T] as Hash>` buys is unused. Skipping it
     /// makes `<[u8] as Hash>` collapse to a single `write(bytes)` →
-    /// `Wyhash11::hash(0, bytes)` — the exact shape of Zig's
-    /// `bun.StringHashMapContext.hash`. perf showed `hashbrown::make_hash`
+    /// `Wyhash11::hash(0, bytes)`. perf showed `hashbrown::make_hash`
     /// outlined with the extra `mum` from the length prefix as dead weight.
     #[inline(always)]
     fn write_length_prefix(&mut self, _len: usize) {}
@@ -792,7 +696,7 @@ impl core::hash::Hasher for OneShotHasher {
 
 /// Hash any `K: Hash` through [`OneShotHasher`] — the `Hash` → wyhash thunk
 /// shared by both auto-context map types. See the [`OneShotHasher`] doc-comment
-/// for the length-prefix divergence from Zig's `Wyhash.hash(0, asBytes(&k))`.
+/// for the length-prefix note.
 #[inline]
 pub fn auto_hash<K: core::hash::Hash + ?Sized>(key: &K) -> u64 {
     let mut h = OneShotHasher::default();
@@ -805,7 +709,7 @@ pub fn auto_hash<K: core::hash::Hash + ?Sized>(key: &K) -> u64 {
 /// the short identifier keys the parser/printer/renamer churn.
 pub type BuildHasher = core::hash::BuildHasherDefault<OneShotHasher>;
 
-/// `bun.hash(bytes)` — `std.hash.Wyhash` with seed 0.
+/// `bun.hash(bytes)` — wyhash with seed 0.
 #[inline]
 pub fn hash(bytes: &[u8]) -> u64 {
     Wyhash::hash(0, bytes)
@@ -813,27 +717,23 @@ pub fn hash(bytes: &[u8]) -> u64 {
 
 #[inline]
 pub fn hash32(bytes: &[u8]) -> u32 {
-    hash(bytes) as u32 // @truncate
+    hash(bytes) as u32 // truncating cast
 }
 
-/// `bun.hashWithSeed(seed, bytes)` — `std.hash.Wyhash` with explicit seed.
+/// `bun.hashWithSeed(seed, bytes)` — wyhash with explicit seed.
 #[inline]
 pub fn hash_with_seed(seed: u64, bytes: &[u8]) -> u64 {
     Wyhash::hash(seed, bytes)
 }
 
-/// `std.hash.Wyhash` over the ASCII-lowercased view of `bytes`, streamed
+/// Wyhash over the ASCII-lowercased view of `bytes`, streamed
 /// through a 48-byte stack scratch so no heap allocation occurs regardless of
 /// input length. ASCII-only (`b'A'..=b'Z' → b'a'..=b'z'`); non-ASCII bytes
 /// pass through unchanged.
 ///
 /// Chunk size and "copy unconditionally" vs "borrow if already lowercase" are
 /// output-irrelevant — streaming Wyhash is chunk-invariant and the bytes fed
-/// to the hasher are identical either way — so this collapses the three
-/// open-coded copies in `http::hash_header_name`,
-/// `s3_signing::S3Credentials::hash_const`, and
-/// `collections::CaseInsensitiveAsciiStringContext::hash_bytes` (Zig has the
-/// same triplication: http.zig:828, credentials.zig:23, bun.zig:1011).
+/// to the hasher are identical either way.
 #[inline]
 pub fn hash_ascii_lowercase(seed: u64, bytes: &[u8]) -> u64 {
     let mut buf = [0u8; 48];
@@ -860,17 +760,17 @@ pub fn hash_ascii_lowercase(seed: u64, bytes: &[u8]) -> u64 {
     h.final_()
 }
 
-/// `std.hash.Wyhash.hash(seed, input)` as a `const fn`.
+/// [`Wyhash::hash`]`(seed, input)` as a `const fn`.
 ///
-/// This is a parallel one-shot port of [`Wyhash::hash`] for compile-time
-/// evaluation (e.g. `generated_symbol_name!` in `js_parser`, which must match
-/// Zig's `comptime std.hash.Wyhash.hash(0, name)` byte-for-byte). The runtime
+/// This is a parallel one-shot version of [`Wyhash::hash`] for compile-time
+/// evaluation (e.g. `generated_symbol_name!` in `js_parser`, which needs the
+/// hash at compile time). The runtime
 /// [`Wyhash::hash`] is intentionally NOT `const fn` — its perf-tuned hot loop
-/// uses `slice.try_into()` (trait call) and the streaming API uses
+/// indexes by range (trait call) and the streaming API uses
 /// `copy_from_slice`, neither of which is const-compatible. Keep the two in
 /// lock-step; `tests::hash_const_matches_runtime` guards drift.
 pub const fn hash_const(seed: u64, input: &[u8]) -> u64 {
-    // ── std.hash.Wyhash (final4 variant) — const-fn re-port. ──
+    // ── wyhash final4 variant — const-fn re-implementation. ──
     const SECRET: [u64; 4] = Wyhash::SECRET;
 
     #[inline]
@@ -955,9 +855,7 @@ pub const fn hash_const(seed: u64, input: &[u8]) -> u64 {
     )
 }
 
-/// `std.hash.int` — integer-to-integer hashing (same width in, same width out).
-/// Zig's version is `anytype`-generic; we cover the dedicated widths (16/32/64)
-/// via a sealed trait. All current callers pass `u32`.
+/// Integer-to-integer hashing (same width in, same width out).
 #[inline]
 pub fn hash_int<T: HashInt>(input: T) -> T {
     T::hash_int(input)
@@ -965,18 +863,6 @@ pub fn hash_int<T: HashInt>(input: T) -> T {
 
 pub trait HashInt: Copy {
     fn hash_int(self) -> Self;
-}
-
-// Source: https://github.com/skeeto/hash-prospector
-impl HashInt for u16 {
-    #[inline]
-    fn hash_int(self) -> u16 {
-        let mut x = self;
-        x = (x ^ (x >> 7)).wrapping_mul(0x2993);
-        x = (x ^ (x >> 5)).wrapping_mul(0xe877);
-        x = (x ^ (x >> 9)).wrapping_mul(0x0235);
-        x ^ (x >> 10)
-    }
 }
 
 // Source: https://github.com/skeeto/hash-prospector
@@ -988,19 +874,6 @@ impl HashInt for u32 {
         x = (x ^ (x >> 11)).wrapping_mul(0xac4c_1b51);
         x = (x ^ (x >> 15)).wrapping_mul(0x3184_8bab);
         x ^ (x >> 14)
-    }
-}
-
-// Source: https://github.com/jonmaiga/mx3
-impl HashInt for u64 {
-    #[inline]
-    fn hash_int(self) -> u64 {
-        const C: u64 = 0xbea2_25f9_eb34_556d;
-        let mut x = self;
-        x = (x ^ (x >> 32)).wrapping_mul(C);
-        x = (x ^ (x >> 29)).wrapping_mul(C);
-        x = (x ^ (x >> 32)).wrapping_mul(C);
-        x ^ (x >> 29)
     }
 }
 
@@ -1095,9 +968,9 @@ mod tests {
 
     #[test]
     fn hash_const_matches_runtime() {
-        // `hash_const` is a parallel const-fn re-port of `Wyhash::hash`; it
-        // produces compile-time symbol suffixes that must match Zig's
-        // `comptime std.hash.Wyhash.hash(0, name)` byte-for-byte. Guard drift.
+        // `hash_const` is a parallel const-fn re-implementation of
+        // `Wyhash::hash`; it produces compile-time symbol suffixes that must
+        // match the runtime hash byte-for-byte. Guard drift.
         for s in [
             &b""[..],
             b"a",
@@ -1201,5 +1074,3 @@ mod tests {
         assert_ne!(Wyhash::hash(0, b"abc"), Wyhash11::hash(0, b"abc"));
     }
 }
-
-// ported from: src/wyhash/wyhash.zig

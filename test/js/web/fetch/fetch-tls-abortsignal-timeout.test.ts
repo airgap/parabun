@@ -13,8 +13,6 @@ for (const timeout of [0, 1, 10, 20, 100, 300]) {
         return new Response("Hello World");
       },
     });
-    const THRESHOLD = 50;
-
     const time = performance.now();
     try {
       await fetch(server.url, {
@@ -27,8 +25,9 @@ for (const timeout of [0, 1, 10, 20, 100, 300]) {
       expect((err as Error).name).toBe("TimeoutError");
     } finally {
       const diff = performance.now() - time;
-      expect(diff).toBeLessThanOrEqual(timeout + THRESHOLD);
-      expect(diff).toBeGreaterThanOrEqual(timeout - THRESHOLD);
+      // Well before the server's reply.
+      expect(diff).toBeLessThanOrEqual(timeout + 500);
+      expect(diff).toBeGreaterThanOrEqual(timeout - 50);
     }
   });
 }

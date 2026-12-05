@@ -1,20 +1,18 @@
-//! bun_collections — crate root.
-//! Thin re-export hub mirroring `src/collections/collections.zig`.
+//! bun_collections — crate root. Thin re-export hub.
 
 #![feature(
     type_info,
     adt_const_params,
     unsized_const_params,
     const_cmp,
-    const_trait_impl,
-    core_intrinsics,
-    allocator_api
+    const_trait_impl
 )]
-#![allow(incomplete_features, internal_features)]
+#![allow(incomplete_features)]
 #![warn(unused_must_use)]
 
 pub mod hive_array;
-pub mod multi_array_list;
+pub mod index_sort;
+mod multi_array_list;
 pub mod vec_ext;
 // `bounded_array` moved down to `bun_core` (cycle-break for the
 // `bun_string → bun_core` merge — `bun_core::string::immutable` needs it).
@@ -24,62 +22,37 @@ pub use bun_core::bounded_array;
 pub mod identity_context;
 pub mod linear_fifo;
 
-// TODO(b2-large): heavy nightly-feature usage (adt_const_params for enum-typed
-// const generics, generic_const_exprs, inherent assoc types). Rewrite to
-// stable: enum const params → const usize/bool, inherent assoc → free aliases.
 pub mod bit_set;
 pub mod pool;
-pub use pool::{ObjectPool, ObjectPoolTrait, ObjectPoolType, PoolGuard};
-pub mod comptime_string_map;
-pub use comptime_string_map::{ComptimeStringMap, ComptimeStringMapWithKeyType};
+pub use pool::{ObjectPool, ObjectPoolType, PoolGuard};
 #[path = "StaticHashMap.rs"]
 pub mod static_hash_map;
 pub use static_hash_map::StaticHashMap;
 
 pub use bounded_array::BoundedArray;
-pub use hive_array::{
-    Fallback as HiveArrayFallback, HiveArray, HiveBox, HiveRef, HiveRefHandle, HiveSlot,
-};
-pub use linear_fifo::{LinearFifo, LinearFifoBufferType};
+pub use hive_array::{Fallback as HiveArrayFallback, HiveArray, HiveRef, HiveRefHandle, HiveSlot};
+pub use linear_fifo::LinearFifo;
 pub use multi_array_list::MultiArrayList;
 #[doc(hidden)]
 pub use paste::paste as __mal_paste;
-pub use vec_ext::{ByteVecExt, OffsetByteList, VecExt, prepend_from};
+pub use vec_ext::{ByteVecExt, OffsetByteList, VecExt, recycle_vec};
 
-pub use bit_set::{
-    AutoBitSet, DynamicBitSet, DynamicBitSetList, DynamicBitSetUnmanaged, IntegerBitSet,
-    StaticBitSet,
-};
+pub use bit_set::{AutoBitSet, ByteSet, DynamicBitSet, DynamicBitSetList, IntegerBitSet};
 
-// Re-export for back-compat (`bun_jsc::host_fn`, `multi_array_list` import
-// from here); canonical impl lives in `bun_core::strings`.
-pub use bun_core::strings::{const_bytes_eq, const_str_eq};
-
-/// `bun.bit_set` namespace alias (Zig: `bun.bit_set.List`).
-pub mod dynamic_bit_set {
-    pub use super::bit_set::DynamicBitSet;
-    pub use super::bit_set::DynamicBitSetList as List;
-}
+// `multi_array_list` imports from here; canonical impl lives in
+// `bun_core::strings`.
+pub use bun_core::strings::const_str_eq;
 
 // ──────────────────────────────────────────────────────────────────────────
-// `PriorityQueue` — port of `std.PriorityQueue(T, Context, lessThan)`.
-// Min-heap backed by a `Vec<T>`; the comparator context is held by value so
-// callers can rebind it (Zig stores `context: Context` directly on the queue).
+// `PriorityQueue` — min-heap backed by a `Vec<T>`; the comparator context is
+// held by value so callers can rebind it.
 // ──────────────────────────────────────────────────────────────────────────
 pub trait PriorityCompare<T> {
     fn compare(&self, a: &T, b: &T) -> core::cmp::Ordering;
 }
 pub struct PriorityQueue<T, C> {
     pub items: Vec<T>,
-    pub context: C,
-}
-impl<T, C: Default> Default for PriorityQueue<T, C> {
-    fn default() -> Self {
-        Self {
-            items: Vec::new(),
-            context: C::default(),
-        }
-    }
+    pub(crate) context: C,
 }
 impl<T, C> PriorityQueue<T, C> {
     pub fn init(context: C) -> Self {
@@ -92,16 +65,9 @@ impl<T, C> PriorityQueue<T, C> {
     pub fn count(&self) -> usize {
         self.items.len()
     }
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-    pub fn deinit(&mut self) {
-        self.items.clear();
-    }
 }
 impl<T: Copy, C: PriorityCompare<T>> PriorityQueue<T, C> {
-    /// Zig: `add(elem) !void` — push and sift-up.
+    /// Push and sift-up.
     pub fn add(&mut self, elem: T) -> Result<(), bun_alloc::AllocError> {
         self.items.push(elem);
         let mut child = self.items.len() - 1;
@@ -120,7 +86,7 @@ impl<T: Copy, C: PriorityCompare<T>> PriorityQueue<T, C> {
         }
         Ok(())
     }
-    /// Zig: `removeOrNull()` — pop min, sift-down; `None` when empty.
+    /// Pop min, sift-down; `None` when empty.
     pub fn remove_or_null(&mut self) -> Option<T> {
         if self.items.is_empty() {
             return None;
@@ -162,11 +128,10 @@ pub use identity_context::{
 
 pub mod array_hash_map;
 pub use array_hash_map::{
-    ArrayHashMap, ArrayHashMapExt, AutoContext, CaseInsensitiveAsciiPrehashed,
-    CaseInsensitiveAsciiStringArrayHashMap, CaseInsensitiveAsciiStringContext, Entry,
-    GetOrPutResult, MapEntry, OccupiedEntry, StringArrayHashMap, StringHashMap,
-    StringHashMapContext, StringHashMapInner, StringHashMapKey, StringHashMapUnownedKey, StringSet,
-    VacantEntry, string_hash_map,
+    ArrayHashMap, ArrayHashMapExt, AutoContext, CaseInsensitiveAsciiStringArrayHashMap,
+    CaseInsensitiveAsciiStringContext, Entry, GetOrPutResult, MapEntry, OccupiedEntry,
+    StringArrayHashMap, StringHashMap, StringHashMapContext, StringHashMapKey,
+    StringHashMapUnownedKey, StringSet, VacantEntry, string_hash_map,
 };
 /// Downstream crates name hashbrown's iterator/entry types in struct fields
 /// (e.g. `bun_resolver::DirEntryDirIter`). `StringHashMap` `Deref`s to a
@@ -182,18 +147,18 @@ pub use string_map::StringMap;
 
 // Re-export from bun_ptr so callers can name it as `bun_collections::TaggedPtrUnion`
 // (PORTING.md groups it under Collections; the impl lives in src/ptr/).
-pub use bun_ptr::tagged_pointer::{TaggedPtr as TaggedPointer, TaggedPtrUnion};
+pub use bun_ptr::tagged_pointer::{TaggedPtr, TaggedPtrUnion};
 // Lifetime-erasure helpers (RUST_PATTERNS.md §6/§18) — re-exported here so
-// crates that already depend on `bun_collections` (logger, css, js_parser,
-// crash_handler, watcher, http_types) can route the borrowck-dodge through
+// crates that already depend on `bun_collections` (logger, js_parser,
+// watcher, http_types) can route the borrowck-dodge through
 // one centralised `unsafe fn` instead of open-coding the lifetime cast.
 pub use bun_ptr::{RawSlice, detach_lifetime, detach_ref};
 
 // ──────────────────────────────────────────────────────────────────────────
-// SmallList — `bun.SmallList(T, N)` (Zig: src/css/small_list.zig).
+// SmallList
 //
 // Thin `#[repr(transparent)]` newtype over `smallvec::SmallVec<[T; N]>` that
-// preserves the Zig-named API surface (`append`, `slice`, `at`, `len()->u32`,
+// preserves the existing API surface (`append`, `slice`, `at`, `len()->u32`,
 // `init_capacity`, …) so the ~300 CSS-parser call sites stay untouched.
 // Replaces the bespoke ~800-line `Data`/`HeapData` union + raw-ptr container
 // that previously lived in `bun_css::small_list` (which was itself a port of
@@ -287,7 +252,6 @@ impl<T, const N: usize> Extend<T> for SmallList<T, N> {
     }
 }
 
-#[allow(clippy::len_without_is_empty)]
 impl<T, const N: usize> SmallList<T, N> {
     // ── constructors ───────────────────────────────────────────────────────
     #[inline]
@@ -309,35 +273,7 @@ impl<T, const N: usize> SmallList<T, N> {
         debug_assert!(values.len() <= N);
         Self(smallvec::SmallVec::from_slice(values))
     }
-    /// Build a `SmallList` whose heap spill (if any) is allocated from `arena`
-    /// instead of the global allocator.
-    ///
-    /// Use this when the list is stored in an arena-owned, never-`Drop`'d
-    /// structure (forgotten/`set_len(0)`-cleared on teardown). The returned
-    /// list **must not** be dropped or grown past its initial length: when it
-    /// spills, the backing storage is arena memory that the global allocator
-    /// does not own. The arena reclaims the slab on reset; running
-    /// `SmallVec::drop` would call `dealloc` on a pointer it never handed out.
-    #[cfg_attr(bun_asan, inline(never))]
-    #[cfg_attr(not(bun_asan), inline)]
-    pub fn from_arena_iter<I>(arena: &bun_alloc::Arena, iter: I) -> Self
-    where
-        I: IntoIterator<Item = T>,
-        I::IntoIter: ExactSizeIterator,
-    {
-        let iter = iter.into_iter();
-        let len = iter.len();
-        if len <= N {
-            return Self(smallvec::SmallVec::from_iter(iter));
-        }
-        let slab = arena.alloc_slice_fill_iter(iter);
-        // SAFETY: `slab` was just initialized to exactly `len` elements;
-        // `len > N` so the resulting `SmallVec` is heap-mode, and the caller
-        // never drops or grows it (see fn doc), so the global-allocator
-        // invariant of `from_raw_parts` is never exercised.
-        Self(unsafe { smallvec::SmallVec::from_raw_parts(slab.as_mut_ptr(), len, len) })
-    }
-    /// Zig `fromList` / `fromBabyList` — adopt a `Vec<T>` as the heap buffer
+    /// Adopt a `Vec<T>` as the heap buffer
     /// (O(1) header transfer; no element copy).
     #[inline]
     pub fn from_list(list: Vec<T>) -> Self {
@@ -345,7 +281,7 @@ impl<T, const N: usize> SmallList<T, N> {
     }
 
     // ── access ─────────────────────────────────────────────────────────────
-    /// Zig `len()` returns `u32` (not `usize`); preserved so the ~300 call-site
+    /// Returns `u32` (not `usize`); preserved so the ~300 call-site
     /// integer arithmetic in `bun_css` stays unchanged. Inherent shadows the
     /// `[T]::len()->usize` reachable via `Deref`.
     #[inline]
@@ -376,10 +312,6 @@ impl<T, const N: usize> SmallList<T, N> {
     pub fn last(&self) -> Option<&T> {
         self.0.last()
     }
-    #[inline]
-    pub fn last_mut(&mut self) -> Option<&mut T> {
-        self.0.last_mut()
-    }
 
     // ── mutation ───────────────────────────────────────────────────────────
     #[cfg_attr(bun_asan, inline(never))]
@@ -405,14 +337,6 @@ impl<T, const N: usize> SmallList<T, N> {
         // remain admissible.
         self.0.extend(items.iter().cloned())
     }
-    #[cfg_attr(bun_asan, inline(never))]
-    #[cfg_attr(not(bun_asan), inline)]
-    pub fn append_slice_assume_capacity(&mut self, items: &[T])
-    where
-        T: Clone,
-    {
-        self.0.extend(items.iter().cloned())
-    }
     #[inline]
     pub fn insert(&mut self, index: u32, item: T) {
         self.0.insert(index as usize, item)
@@ -427,19 +351,8 @@ impl<T, const N: usize> SmallList<T, N> {
         self.0.insert_many(index as usize, items.iter().cloned())
     }
     #[inline]
-    pub fn insert_slice_assume_capacity(&mut self, index: u32, items: &[T])
-    where
-        T: Clone,
-    {
-        self.0.insert_many(index as usize, items.iter().cloned())
-    }
-    #[inline]
     pub fn pop(&mut self) -> Option<T> {
         self.0.pop()
-    }
-    #[inline]
-    pub fn ordered_remove(&mut self, idx: u32) -> T {
-        self.0.remove(idx as usize)
     }
     #[inline]
     pub fn swap_remove(&mut self, idx: u32) -> T {
@@ -460,14 +373,9 @@ impl<T, const N: usize> SmallList<T, N> {
             self.0.reserve_exact(new_capacity as usize - cur);
         }
     }
-    /// Zig `setLen` — exposed as safe for API parity with the previous port
-    /// (whose only external caller shrinks to 0). Growing past the initialised
-    /// region is the caller's responsibility, same as before.
     #[inline]
-    pub fn set_len(&mut self, new_len: u32) {
-        // SAFETY: matches the previous bun_css::SmallList::set_len contract
-        // (Zig callers treat this as a raw length store).
-        unsafe { self.0.set_len(new_len as usize) }
+    pub fn truncate(&mut self, new_len: u32) {
+        self.0.truncate(new_len as usize);
     }
 
     // ── conversion / clone ─────────────────────────────────────────────────
@@ -475,38 +383,21 @@ impl<T, const N: usize> SmallList<T, N> {
     pub fn to_owned_slice(self) -> Box<[T]> {
         self.0.into_vec().into_boxed_slice()
     }
-    #[inline]
-    pub fn into_vec(self) -> Vec<T> {
-        self.0.into_vec()
-    }
-    #[inline]
-    pub fn shallow_clone(&self) -> Self
-    where
-        T: Copy,
-    {
-        Self(self.0.clone())
-    }
 
-    // ── iteration helpers (Zig-named) ──────────────────────────────────────
+    // ── iteration helpers ───────────────────────────────────────────────────
     #[inline]
     pub fn any(&self, predicate: impl Fn(&T) -> bool) -> bool {
         self.0.iter().any(predicate)
     }
-    #[inline]
-    pub fn map(&mut self, func: impl Fn(&mut T)) {
-        for item in self.0.iter_mut() {
-            func(item);
-        }
-    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// HashMap — `std.AutoHashMap(K, V)` / `std.HashMap(K, V, Ctx, max_load)`.
+// HashMap
 //
-// Ported linear-probe layout (open-addressing, tombstones, power-of-two cap,
-// 80% load) so iteration order matches Zig exactly — required by callers that
+// Linear-probe layout (open-addressing, tombstones, power-of-two cap,
+// 80% load) with deterministic iteration order — required by callers that
 // snapshot the iteration sequence (lockfile debug stringify, etc.). The `Ctx`
-// type parameter is now load-bearing: `AutoHashContext` wyhashes the key,
+// type parameter is load-bearing: `AutoHashContext` wyhashes the key,
 // `IdentityContext<K>` uses `k as u64` so pre-hashed keys aren't re-hashed.
 // ──────────────────────────────────────────────────────────────────────────
 
@@ -526,21 +417,7 @@ pub mod hash_map {
         pub value_ptr: &'a mut V,
     }
 
-    /// Zig `std.HashMap.KV` — owned `{key, value}` pair returned from
-    /// `fetchRemove` / `fetchPut`. Identical to `std.ArrayHashMap.KV`; re-exported
-    /// from `array_hash_map` rather than duplicated.
+    /// Owned `{key, value}` pair returned from `fetchRemove` / `fetchPut`;
+    /// re-exported from `array_hash_map` rather than duplicated.
     pub use crate::array_hash_map::KV;
 }
-
-pub mod array_list;
-// TODO(port): per PORTING.md the managed/unmanaged ArrayList split collapses to
-// `Vec<T>` (global mimalloc) outside AST crates; Phase B may drop most of these
-// aliases once callers are migrated.
-pub use array_list::ArrayList; // any `std.mem.Allocator`
-pub use array_list::ArrayListAligned;
-pub use array_list::ArrayListAlignedDefault;
-pub use array_list::ArrayListAlignedIn;
-pub use array_list::ArrayListDefault; // always default allocator (no overhead)
-pub use array_list::ArrayListIn; // specific type of generic allocator
-
-// ported from: src/collections/collections.zig

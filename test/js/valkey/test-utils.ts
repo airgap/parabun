@@ -7,24 +7,29 @@ import * as dockerCompose from "../../docker/index.ts";
 import { UnixDomainSocketProxy } from "../../unix-domain-socket-proxy.ts";
 
 const dockerCLI = dockerExe() as string;
+// A running coordinator or an explicit service mapping already proves a working
+// docker daemon (test/harness.ts describeWithContainer treats them the same
+// way), so only pay the ~2s-per-file `docker info` probe when neither is set.
 export const isEnabled =
   !!dockerCLI &&
-  (() => {
-    try {
-      const info = Bun.spawnSync({
-        cmd: [dockerCLI, "info"],
-        stdout: "pipe",
-        stderr: "inherit",
-        env: bunEnv,
-        timeout: 5_000,
-      });
-      if (info.exitCode !== 0) return false;
-      if (info.signalCode) return false;
-      return info.stdout.toString().indexOf("Server Version:") !== -1;
-    } catch (error) {
-      return false;
-    }
-  })();
+  (!!process.env.BUN_DOCKER_COORDINATOR ||
+    !!process.env.BUN_TEST_SERVICE_redis_unified ||
+    (() => {
+      try {
+        const info = Bun.spawnSync({
+          cmd: [dockerCLI, "info"],
+          stdout: "pipe",
+          stderr: "inherit",
+          env: bunEnv,
+          timeout: 5_000,
+        });
+        if (info.exitCode !== 0) return false;
+        if (info.signalCode) return false;
+        return info.stdout.toString().indexOf("Server Version:") !== -1;
+      } catch (error) {
+        return false;
+      }
+    })());
 
 /**
  * Test utilities for Valkey/Redis tests
@@ -337,7 +342,7 @@ let dockerInitPromise: Promise<boolean> | null = null;
 let id = Math.trunc(Math.random() * 1000000);
 // Initialize test context with TCP client by d efault
 export const context: TestContext = {
-  redis: undefined,
+  redis: undefined!,
   initialized: false,
   keyPrefix: TEST_KEY_PREFIX,
   generateKey: testKey,
@@ -436,7 +441,10 @@ if (isEnabled) {
     // if (!context.initialized) {
     //   console.warn("Test initialization failed - tests may be skipped");
     // }
-  });
+    // Cold container start is bounded by `compose up --wait-timeout 180` plus
+    // a `compose build` step; the default 5s hook timeout fires long before
+    // that on a cold cache.
+  }, 240_000);
 }
 
 if (isEnabled) {
@@ -711,4 +719,50 @@ export function awaitableCounter(timeoutMs: number = 1000) {
         activeResolvers.push([value, alarm, resolve]);
       }),
   };
+}
+
+// Takes the complete RESP commands off the front of `state.buffer` and leaves
+// any partial command in it for the next chunk.
+export function readCommands(state: { buffer: Buffer }): string[][] {
+  const commands: string[][] = [];
+  while (true) {
+    const text = state.buffer.toString("latin1");
+    if (text[0] !== "*") break;
+    const headerEnd = text.indexOf("\r\n");
+    if (headerEnd === -1) break;
+    const argCount = parseInt(text.slice(1, headerEnd), 10);
+    if (!Number.isInteger(argCount) || argCount < 0) break;
+    let pos = headerEnd + 2;
+    const args: string[] = [];
+    let complete = true;
+    for (let i = 0; i < argCount; i++) {
+      if (text[pos] !== "$") {
+        complete = false;
+        break;
+      }
+      const lenEnd = text.indexOf("\r\n", pos);
+      if (lenEnd === -1) {
+        complete = false;
+        break;
+      }
+      const len = parseInt(text.slice(pos + 1, lenEnd), 10);
+      if (!Number.isInteger(len) || len < 0) {
+        complete = false;
+        break;
+      }
+      const dataStart = lenEnd + 2;
+      const dataEnd = dataStart + len;
+      if (text.length < dataEnd + 2) {
+        complete = false;
+        break;
+      }
+      if (!text.startsWith("\r\n", dataEnd)) throw new Error(`no CRLF after argument ${i} of ${JSON.stringify(text)}`);
+      args.push(text.slice(dataStart, dataEnd));
+      pos = dataEnd + 2;
+    }
+    if (!complete) break;
+    commands.push(args);
+    state.buffer = state.buffer.subarray(pos);
+  }
+  return commands;
 }

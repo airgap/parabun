@@ -1,5 +1,4 @@
 #include "root.h"
-#include "BunHeapProfiler.h"
 #include "headers-handwritten.h"
 #include <JavaScriptCore/HeapProfiler.h>
 #include <JavaScriptCore/HeapSnapshotBuilder.h>
@@ -21,8 +20,6 @@ namespace Bun {
 template<typename V>
 using NodeIdHashMap = WTF::HashMap<uint64_t, V, WTF::DefaultHash<uint64_t>, WTF::UnsignedWithZeroKeyHashTraits<uint64_t>>;
 using NodeIdHashSet = WTF::HashSet<uint64_t, WTF::DefaultHash<uint64_t>, WTF::UnsignedWithZeroKeyHashTraits<uint64_t>>;
-
-BunString toStringRef(const WTF::String& wtfString);
 
 // Node data parsed from snapshot
 struct NodeData {
@@ -111,7 +108,7 @@ static WTF::String formatBytes(size_t bytes)
     return sb.toString();
 }
 
-WTF::String generateHeapProfile(JSC::VM& vm)
+static WTF::String generateHeapProfile(JSC::VM& vm)
 {
     vm.ensureHeapProfiler();
     auto& heapProfiler = *vm.heapProfiler();
@@ -936,14 +933,16 @@ WTF::String generateHeapProfile(JSC::VM& vm)
     return output.toString();
 }
 
-WTF::String generateHeapSnapshotV8(JSC::VM& vm)
+static WTF::String generateHeapSnapshotV8(JSC::VM& vm)
 {
     vm.ensureHeapProfiler();
     auto& heapProfiler = *vm.heapProfiler();
     heapProfiler.clearSnapshots();
 
     JSC::BunV8HeapSnapshotBuilder builder(heapProfiler);
-    return builder.json();
+    WTF::String json = builder.json();
+    heapProfiler.clearSnapshots();
+    return json;
 }
 
 } // namespace Bun
@@ -951,11 +950,11 @@ WTF::String generateHeapSnapshotV8(JSC::VM& vm)
 extern "C" BunString Bun__generateHeapProfile(JSC::VM* vm)
 {
     WTF::String result = Bun::generateHeapProfile(*vm);
-    return Bun::toStringRef(result);
+    return Bun::toStringRef(result).leak();
 }
 
 extern "C" BunString Bun__generateHeapSnapshotV8(JSC::VM* vm)
 {
     WTF::String result = Bun::generateHeapSnapshotV8(*vm);
-    return Bun::toStringRef(result);
+    return Bun::toStringRef(result).leak();
 }

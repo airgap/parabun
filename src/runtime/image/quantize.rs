@@ -11,22 +11,18 @@
 
 use bun_alloc::AllocError;
 
-// PORT NOTE: Zig named this `Result`; renamed to avoid shadowing `core::result::Result`.
 pub(crate) struct QuantizeResult {
-    /// `[colors][4]u8` RGBA palette.
+    /// `[colors][4]u8` RGBA palette, of at most the requested `colors`.
     pub palette: Box<[u8]>,
     /// One palette index per input pixel.
     pub indices: Box<[u8]>,
-    /// Actual palette length (≤ requested `colors`).
-    pub colors: u16,
     /// True if any palette entry has alpha < 255 — caller writes a tRNS chunk.
     pub has_alpha: bool,
 }
 
-// Zig `deinit` only freed `palette`/`indices`; both are now `Box<[u8]>`, so
+// `palette`/`indices` are `Box<[u8]>`, so
 // `Drop` is automatic — no explicit impl needed.
 
-// PORT NOTE: Zig named this `Box`; renamed to avoid shadowing `std::boxed::Box`.
 #[derive(Clone, Copy)]
 struct ColorBox {
     /// Slice into the shared `order` index buffer.
@@ -38,7 +34,6 @@ struct ColorBox {
 
 impl ColorBox {
     fn widest_channel(self) -> u8 {
-        // PORT NOTE: Zig `u2` → `u8` (Rust has no sub-byte integer types).
         let mut best: u8 = 0;
         let mut span: i32 = -1;
         for c in 0..4usize {
@@ -52,21 +47,30 @@ impl ColorBox {
     }
 }
 
-// TODO(port): move to runtime_sys
 unsafe extern "C" {
     fn bun_image_nearest_palette(palette: *const u8, k: u32, r: i32, g: i32, b: i32, a: i32)
     -> u32;
 }
 
+/// The index of the RGBA entry of `palette` that is closest to the colour.
+fn nearest_palette(palette: &[u8], [r, g, b, a]: [u8; 4]) -> u8 {
+    let k = (palette.len() / 4) as u32;
+    // SAFETY: the kernel reads `k` entries of four bytes, and channels of 8 bits do not overflow its distance.
+    let index = unsafe {
+        bun_image_nearest_palette(palette.as_ptr(), k, r.into(), g.into(), b.into(), a.into())
+    };
+    u8::try_from(index).unwrap()
+}
+
 #[derive(Clone, Copy)]
-pub struct Options {
-    pub max_colors: u16,
+pub(crate) struct Options {
+    pub(crate) max_colors: u16,
     /// Floyd–Steinberg error diffusion. Hides banding on gradients at the
     /// cost of grain on flat areas; off by default to match Sharp's
     /// `palette:true` default.
-    // PORT NOTE: Zig field default `= false`; Rust has no per-field defaults,
-    // callers must pass explicitly.
-    pub dither: bool,
+    // No `Default` impl — callers must
+    // pass this explicitly.
+    pub(crate) dither: bool,
 }
 
 pub(crate) fn quantize(
@@ -81,13 +85,9 @@ pub(crate) fn quantize(
 
     // `order` is a permutation of pixel indices that we partition in-place;
     // each Box owns a contiguous [lo,hi) slice of it.
-    let mut order: Vec<u32> = vec![0u32; n as usize];
-    for (i, o) in order.iter_mut().enumerate() {
-        *o = u32::try_from(i).expect("int cast");
-    }
+    let mut order: Vec<u32> = (0..n).collect();
 
     let mut boxes: Vec<ColorBox> = Vec::with_capacity(want as usize);
-    // PERF(port): was appendAssumeCapacity
     boxes.push(shrink(rgba, &order, 0, n));
 
     while boxes.len() < want as usize {
@@ -114,14 +114,11 @@ pub(crate) fn quantize(
         let ch = b.widest_channel();
         // Partial sort by the chosen channel, then cut at the midpoint.
         let slice = &mut order[b.lo as usize..b.hi as usize];
-        // PORT NOTE: std.sort.pdq + SortCtx.less → slice::sort_unstable_by_key
-        // (also pdqsort). Zig's SortCtx struct is captured by the closure.
         // u32 ×4 overflows past ~1.07B pixels (allowed when the user raises
         // `maxPixels`); the other order-index sites already widen first.
         slice.sort_unstable_by_key(|&p| rgba[p as usize * 4 + ch as usize]);
         let mid = b.lo + (b.hi - b.lo) / 2;
         boxes[pick] = shrink(rgba, &order, b.lo, mid);
-        // PERF(port): was appendAssumeCapacity
         boxes.push(shrink(rgba, &order, mid, b.hi));
     }
 
@@ -146,31 +143,19 @@ pub(crate) fn quantize(
 
     let mut indices = vec![0u8; n as usize];
     if opts.dither {
-        map_floyd_steinberg(rgba, w, h, &palette, k, &mut indices)?;
+        map_floyd_steinberg(rgba, w, h, &palette, &mut indices)?;
     } else {
         // Direct nearest-entry mapping. k ≤ 256; the inner search is the
         // highway-dispatched kernel so it runs under the best -march.
         for px in 0..n as usize {
             let p = &rgba[px * 4..][..4];
-            // SAFETY: palette is a valid `[k*4]u8` buffer; FFI fn is pure.
-            indices[px] = u8::try_from(unsafe {
-                bun_image_nearest_palette(
-                    palette.as_ptr(),
-                    u32::from(k),
-                    i32::from(p[0]),
-                    i32::from(p[1]),
-                    i32::from(p[2]),
-                    i32::from(p[3]),
-                )
-            })
-            .unwrap();
+            indices[px] = nearest_palette(&palette, [p[0], p[1], p[2], p[3]]);
         }
     }
 
     Ok(QuantizeResult {
         palette: palette.into_boxed_slice(),
         indices: indices.into_boxed_slice(),
-        colors: k,
         has_alpha,
     })
 }
@@ -179,8 +164,10 @@ pub(crate) fn quantize(
 /// quantisation error is pushed to its yet-unvisited neighbours with the
 /// classic 7/3/5/1 ÷16 kernel:
 ///
-///         ·   X   7
-///         3   5   1
+/// ```text
+/// ·   X   7
+/// 3   5   1
+/// ```
 ///
 /// Serpentine scan (alternate L→R / R→L per row) so the diffusion direction
 /// flips each row, avoiding the directional artefacts a fixed scan produces.
@@ -191,7 +178,6 @@ fn map_floyd_steinberg(
     w: u32,
     h: u32,
     palette: &[u8],
-    k: u16,
     indices: &mut [u8],
 ) -> Result<(), AllocError> {
     // Two rows of accumulated error, ×4 channels. i32 not i16: when the
@@ -204,7 +190,6 @@ fn map_floyd_steinberg(
     let stride: usize = w as usize * 4;
     let mut cur: Vec<i32> = vec![0i32; stride];
     let mut nxt: Vec<i32> = vec![0i32; stride];
-    // (Zig @memset to 0 is folded into vec! init above.)
 
     let mut y: u32 = 0;
     while y < h {
@@ -223,18 +208,7 @@ fn map_floyd_steinberg(
                 cand[c] = i32::from(rgba[px * 4 + c]) + cur[off + c];
             }
 
-            // SAFETY: palette is a valid `[k*4]u8` buffer; FFI fn is pure.
-            let idx: u8 = u8::try_from(unsafe {
-                bun_image_nearest_palette(
-                    palette.as_ptr(),
-                    u32::from(k),
-                    clamp255(cand[0]),
-                    clamp255(cand[1]),
-                    clamp255(cand[2]),
-                    clamp255(cand[3]),
-                )
-            })
-            .unwrap();
+            let idx = nearest_palette(palette, cand.map(clamp255));
             indices[px] = idx;
 
             for c in 0..4usize {
@@ -268,8 +242,8 @@ fn map_floyd_steinberg(
 }
 
 #[inline]
-fn clamp255(v: i32) -> i32 {
-    v.clamp(0, 255)
+fn clamp255(v: i32) -> u8 {
+    v.clamp(0, 255) as u8
 }
 
 /// Recompute a box's tight min/max over its pixel slice.
@@ -289,5 +263,3 @@ fn shrink(rgba: &[u8], order: &[u32], lo: u32, hi: u32) -> ColorBox {
     }
     ColorBox { lo, hi, min, max }
 }
-
-// ported from: src/runtime/image/quantize.zig

@@ -1,21 +1,13 @@
-use core::fmt;
-
-use bstr::BStr;
-
-#[derive(strum::IntoStaticStr, strum::EnumString, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(strum::IntoStaticStr, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedisError {
     AuthenticationFailed,
     ConnectionClosed,
-    InvalidArgument,
-    InvalidArray,
     InvalidAttribute,
-    InvalidBigNumber,
     InvalidBlobError,
     InvalidBoolean,
     InvalidBulkString,
     InvalidCommand,
     InvalidDouble,
-    InvalidErrorString,
     InvalidInteger,
     InvalidMap,
     InvalidNull,
@@ -23,35 +15,15 @@ pub enum RedisError {
     InvalidResponse,
     InvalidResponseType,
     InvalidSet,
-    InvalidSimpleString,
     InvalidVerbatimString,
-    JSError,
-    OutOfMemory,
-    JSTerminated,
     UnsupportedProtocol,
     ConnectionTimeout,
     IdleTimeout,
     NestingDepthExceeded,
     LineTooLong,
+    /// The server answered with a `-` or `!` error reply.
+    ServerError,
 }
-
-bun_core::impl_tag_error!(RedisError);
-
-bun_core::named_error_set!(RedisError);
-
-impl From<bun_core::Error> for RedisError {
-    /// Reverse of the `RedisError → bun_core::Error` interning above so the
-    /// `JSValkeyClient::send` → `valkey_error_to_js` path round-trips through
-    /// `bun_core::Error` (Zig's open `!` set) without losing the variant.
-    /// Unknown names collapse to `ConnectionClosed` — the only non-`RedisError`
-    /// producer on the `send` path is the offline-queue OOM, which `OutOfMemory`
-    /// already covers.
-    fn from(e: bun_core::Error) -> Self {
-        e.name().parse().unwrap_or(RedisError::ConnectionClosed)
-    }
-}
-
-// `valkeyErrorToJS` alias deleted — lives in bun_runtime::valkey_jsc::protocol_jsc (extension trait).
 
 /// RESP protocol types
 #[repr(u8)]
@@ -78,7 +50,7 @@ pub(crate) enum RESPType {
 }
 
 impl RESPType {
-    pub(crate) fn from_byte(byte: u8) -> Option<RESPType> {
+    fn from_byte(byte: u8) -> Option<RESPType> {
         match byte {
             x if x == RESPType::SimpleString as u8 => Some(RESPType::SimpleString),
             x if x == RESPType::Error as u8 => Some(RESPType::Error),
@@ -103,6 +75,7 @@ impl RESPType {
 pub enum RESPValue {
     // RESP2 types
     SimpleString(Box<[u8]>),
+    /// A `-` simple error or a `!` blob error reply, holding the server's message.
     Error(Box<[u8]>),
     Integer(i64),
     BulkString(Option<Box<[u8]>>),
@@ -112,108 +85,14 @@ pub enum RESPValue {
     Null,
     Double(f64),
     Boolean(bool),
-    BlobError(Box<[u8]>),
-    VerbatimString(VerbatimString),
+    VerbatimString(Box<[u8]>),
     Map(Vec<MapEntry>),
     Set(Vec<RESPValue>),
-    Attribute(Attribute),
     Push(Push),
     BigNumber(Box<[u8]>),
 }
 
-// `deinit` deleted — all payloads are Box/Vec; Drop is automatic.
-
-impl fmt::Display for RESPValue {
-    fn fmt(&self, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            RESPValue::SimpleString(str) => write!(writer, "{}", BStr::new(str)),
-            RESPValue::Error(str) => write!(writer, "{}", BStr::new(str)),
-            RESPValue::Integer(int) => write!(writer, "{}", int),
-            RESPValue::BulkString(maybe_str) => {
-                if let Some(str) = maybe_str {
-                    write!(writer, "{}", BStr::new(str))
-                } else {
-                    writer.write_str("(nil)")
-                }
-            }
-            RESPValue::Array(array) => {
-                writer.write_str("[")?;
-                for (i, value) in array.iter().enumerate() {
-                    if i > 0 {
-                        writer.write_str(", ")?;
-                    }
-                    fmt::Display::fmt(value, writer)?;
-                }
-                writer.write_str("]")
-            }
-            RESPValue::Null => writer.write_str("(nil)"),
-            RESPValue::Double(d) => write!(writer, "{}", d),
-            RESPValue::Boolean(b) => write!(writer, "{}", b),
-            RESPValue::BlobError(str) => write!(writer, "Error: {}", BStr::new(str)),
-            RESPValue::VerbatimString(verbatim) => {
-                write!(
-                    writer,
-                    "{}:{}",
-                    BStr::new(&verbatim.format),
-                    BStr::new(&verbatim.content)
-                )
-            }
-            RESPValue::Map(entries) => {
-                writer.write_str("{")?;
-                for (i, entry) in entries.iter().enumerate() {
-                    if i > 0 {
-                        writer.write_str(", ")?;
-                    }
-                    fmt::Display::fmt(&entry.key, writer)?;
-                    writer.write_str(": ")?;
-                    fmt::Display::fmt(&entry.value, writer)?;
-                }
-                writer.write_str("}")
-            }
-            RESPValue::Set(set) => {
-                writer.write_str("Set{")?;
-                for (i, value) in set.iter().enumerate() {
-                    if i > 0 {
-                        writer.write_str(", ")?;
-                    }
-                    fmt::Display::fmt(value, writer)?;
-                }
-                writer.write_str("}")
-            }
-            RESPValue::Attribute(attribute) => {
-                writer.write_str("(Attr: ")?;
-                writer.write_str("{")?;
-                for (i, entry) in attribute.attributes.iter().enumerate() {
-                    if i > 0 {
-                        writer.write_str(", ")?;
-                    }
-                    fmt::Display::fmt(&entry.key, writer)?;
-                    writer.write_str(": ")?;
-                    fmt::Display::fmt(&entry.value, writer)?;
-                }
-                writer.write_str("} => ")?;
-                fmt::Display::fmt(&*attribute.value, writer)?;
-                writer.write_str(")")
-            }
-            RESPValue::Push(push) => {
-                write!(writer, "Push({}: [", BStr::new(&push.kind))?;
-                for (i, value) in push.data.iter().enumerate() {
-                    if i > 0 {
-                        writer.write_str(", ")?;
-                    }
-                    fmt::Display::fmt(value, writer)?;
-                }
-                writer.write_str("])")
-            }
-            RESPValue::BigNumber(str) => write!(writer, "BigNumber({})", BStr::new(str)),
-        }
-    }
-}
-
-// `toJS` / `ToJSOptions` / `toJSWithOptions` aliases deleted — live in
-// bun_runtime::valkey_jsc::protocol_jsc as extension-trait methods.
-
-pub struct ValkeyReader<'a> {
+pub(crate) struct ValkeyReader<'a> {
     buffer: &'a [u8],
     pos: usize,
     /// Bytes of aggregate `Vec` preallocation still allowed for the current
@@ -223,7 +102,7 @@ pub struct ValkeyReader<'a> {
 }
 
 impl<'a> ValkeyReader<'a> {
-    pub fn init(buffer: &'a [u8]) -> ValkeyReader<'a> {
+    pub(crate) fn init(buffer: &'a [u8]) -> ValkeyReader<'a> {
         ValkeyReader {
             buffer,
             pos: 0,
@@ -234,14 +113,13 @@ impl<'a> ValkeyReader<'a> {
 
     /// Current read offset into the underlying buffer.
     ///
-    /// Mirrors the public `pos` field on the Zig `ValkeyReader` struct; callers
-    /// use this to compute how many bytes a `read_value` call consumed.
+    /// Callers use this to compute how many bytes a `read_value` call consumed.
     #[inline]
-    pub fn pos(&self) -> usize {
+    pub(crate) fn pos(&self) -> usize {
         self.pos
     }
 
-    pub fn read_byte(&mut self) -> Result<u8, RedisError> {
+    pub(crate) fn read_byte(&mut self) -> Result<u8, RedisError> {
         if self.pos >= self.buffer.len() {
             return Err(RedisError::InvalidResponse);
         }
@@ -250,7 +128,7 @@ impl<'a> ValkeyReader<'a> {
         Ok(byte)
     }
 
-    pub fn read_until_crlf(&mut self) -> Result<&'a [u8], RedisError> {
+    pub(crate) fn read_until_crlf(&mut self) -> Result<&'a [u8], RedisError> {
         let buffer = &self.buffer[self.pos..];
         let limit = buffer.len().min(Self::MAX_LINE_LEN + 1);
         let start = self.crlf_skip.min(limit);
@@ -265,16 +143,15 @@ impl<'a> ValkeyReader<'a> {
         if buffer.len() > Self::MAX_LINE_LEN + 1 {
             return Err(RedisError::LineTooLong);
         }
-
         Err(RedisError::InvalidResponse)
     }
 
-    pub fn read_integer(&mut self) -> Result<i64, RedisError> {
+    pub(crate) fn read_integer(&mut self) -> Result<i64, RedisError> {
         let str = self.read_until_crlf()?;
         bun_core::fmt::parse_int::<i64>(str, 10).map_err(|_| RedisError::InvalidInteger)
     }
 
-    pub fn read_double(&mut self) -> Result<f64, RedisError> {
+    pub(crate) fn read_double(&mut self) -> Result<f64, RedisError> {
         let str = self.read_until_crlf()?;
 
         // Handle special values
@@ -292,7 +169,7 @@ impl<'a> ValkeyReader<'a> {
         bun_core::fmt::parse_f64(str).ok_or(RedisError::InvalidDouble)
     }
 
-    pub fn read_boolean(&mut self) -> Result<bool, RedisError> {
+    pub(crate) fn read_boolean(&mut self) -> Result<bool, RedisError> {
         let str = self.read_until_crlf()?;
         if str.len() != 1 {
             return Err(RedisError::InvalidBoolean);
@@ -305,14 +182,14 @@ impl<'a> ValkeyReader<'a> {
         }
     }
 
-    pub fn read_verbatim_string(&mut self) -> Result<VerbatimString, RedisError> {
+    pub(crate) fn read_verbatim_string(&mut self) -> Result<Box<[u8]>, RedisError> {
         let len = self.read_integer()?;
         if !(0..=Self::MAX_BULK_LEN).contains(&len) {
             return Err(RedisError::InvalidVerbatimString);
         }
         let len = usize::try_from(len).expect("int cast");
         if self.pos + len > self.buffer.len() {
-            return Err(RedisError::InvalidVerbatimString);
+            return Err(RedisError::InvalidResponse);
         }
 
         let content_with_format = &self.buffer[self.pos..self.pos + len];
@@ -329,10 +206,7 @@ impl<'a> ValkeyReader<'a> {
             return Err(RedisError::InvalidVerbatimString);
         }
 
-        let format = Box::<[u8]>::from(&content_with_format[0..3]);
-        let content = Box::<[u8]>::from(&content_with_format[4..]);
-
-        Ok(VerbatimString { format, content })
+        Ok(Box::<[u8]>::from(&content_with_format[4..]))
     }
 
     /// Maximum allowed nesting depth for RESP aggregate types.
@@ -347,7 +221,10 @@ impl<'a> ValkeyReader<'a> {
     /// attacker-chosen size.
     const MAX_BULK_LEN: i64 = 512 * 1024 * 1024;
 
-    const MAX_LINE_LEN: usize = 512 * 1024;
+    /// Maximum accepted length for a CRLF-terminated RESP line (`+ - : _ , # (`).
+    /// Mirrors `MAX_BULK_LEN` so line-terminated replies get the same
+    /// buffer-growth bound as length-prefixed blobs; the spec places no limit.
+    const MAX_LINE_LEN: usize = Self::MAX_BULK_LEN as usize;
 
     /// Caps an aggregate's `Vec::with_capacity` so the total bytes reserved
     /// across the whole parse — every nesting level combined — never exceed
@@ -361,7 +238,7 @@ impl<'a> ValkeyReader<'a> {
         cap
     }
 
-    pub fn read_value(&mut self) -> Result<RESPValue, RedisError> {
+    pub(crate) fn read_value(&mut self) -> Result<RESPValue, RedisError> {
         self.prealloc_budget = self.buffer.len() - self.pos;
         self.read_value_with_depth(0)
     }
@@ -412,7 +289,8 @@ impl<'a> ValkeyReader<'a> {
                 }
                 let len = self.read_integer()?;
                 if len < 0 {
-                    return Ok(RESPValue::Array(Vec::new()));
+                    // RESP2 null array.
+                    return Ok(RESPValue::Null);
                 }
                 let len = usize::try_from(len).expect("int cast");
                 let mut array =
@@ -428,7 +306,9 @@ impl<'a> ValkeyReader<'a> {
 
             // RESP3 types
             RESPType::Null => {
-                let _ = self.read_until_crlf()?; // Read and discard CRLF
+                if !self.read_until_crlf()?.is_empty() {
+                    return Err(RedisError::InvalidNull);
+                }
                 Ok(RESPValue::Null)
             }
             RESPType::Double => {
@@ -446,7 +326,7 @@ impl<'a> ValkeyReader<'a> {
                 }
                 let len = usize::try_from(len).expect("int cast");
                 if self.pos + len > self.buffer.len() {
-                    return Err(RedisError::InvalidBlobError);
+                    return Err(RedisError::InvalidResponse);
                 }
                 let str = &self.buffer[self.pos..self.pos + len];
                 self.pos += len;
@@ -455,7 +335,7 @@ impl<'a> ValkeyReader<'a> {
                     return Err(RedisError::InvalidBlobError);
                 }
                 let owned = Box::<[u8]>::from(str);
-                Ok(RESPValue::BlobError(owned))
+                Ok(RESPValue::Error(owned))
             }
             RESPType::VerbatimString => Ok(RESPValue::VerbatimString(self.read_verbatim_string()?)),
             RESPType::Map => {
@@ -509,27 +389,12 @@ impl<'a> ValkeyReader<'a> {
                 if len < 0 {
                     return Err(RedisError::InvalidAttribute);
                 }
-                let len = usize::try_from(len).expect("int cast");
-
-                let mut attrs =
-                    Vec::with_capacity(self.take_prealloc_budget(len, size_of::<MapEntry>()));
-                // errdefer cleanup handled by Vec Drop on `?`
-                let mut i: usize = 0;
-                while i < len {
-                    let key = self.read_value_with_depth(depth + 1)?;
-                    // errdefer key.deinit() — `key` drops automatically on `?` below
-                    let value = self.read_value_with_depth(depth + 1)?;
-                    attrs.push(MapEntry { key, value });
-                    i += 1;
+                // Nothing reads the pairs: the reply is the value behind them.
+                for _ in 0..len {
+                    self.read_value_with_depth(depth + 1)?;
+                    self.read_value_with_depth(depth + 1)?;
                 }
-
-                // Read the actual value that follows the attributes
-                let value = Box::new(self.read_value_with_depth(depth + 1)?);
-
-                Ok(RESPValue::Attribute(Attribute {
-                    attributes: attrs,
-                    value,
-                }))
+                self.read_value_with_depth(depth + 1)
             }
             RESPType::Push => {
                 if depth >= Self::MAX_NESTING_DEPTH {
@@ -542,7 +407,6 @@ impl<'a> ValkeyReader<'a> {
 
                 // First element is the push type
                 let push_type = self.read_value_with_depth(depth + 1)?;
-                // defer push_type.deinit() — drops at scope end
                 let push_type_str: &[u8] = match &push_type {
                     RESPValue::SimpleString(str) => str,
                     RESPValue::BulkString(maybe_str) => {
@@ -585,7 +449,7 @@ impl<'a> ValkeyReader<'a> {
 }
 
 /// Outcome of an incremental [`ReplyScanner::scan`] pass.
-pub enum ScanResult {
+pub(crate) enum ScanResult {
     /// A complete top-level reply is buffered and safe to hand to
     /// [`ValkeyReader::read_value`].
     Complete,
@@ -596,7 +460,7 @@ pub enum ScanResult {
 /// Incrementally locates the end of the next complete RESP reply without
 /// materializing any values.
 ///
-/// `on_data` re-runs the tree parser over the accumulated read buffer on every
+/// The tree parser starts over on the accumulated read buffer on every
 /// socket callback. Without this scanner, an aggregate reply (`*N`, `%N`, `~N`,
 /// `>N`, `|N`) whose elements arrive in separate TCP segments is re-parsed from
 /// its header each time — O(N^2) element parses for an N-element reply, which a
@@ -605,7 +469,7 @@ pub enum ScanResult {
 /// byte is examined a bounded number of times; the allocating parser only runs
 /// once a full reply is known to be present.
 #[derive(Default)]
-pub struct ReplyScanner {
+pub(crate) struct ReplyScanner {
     /// Byte offset of the next unscanned element, relative to the start of the
     /// buffer passed to [`ReplyScanner::scan`].
     pos: usize,
@@ -618,7 +482,7 @@ pub struct ReplyScanner {
 impl ReplyScanner {
     /// Discard all progress. Must be called whenever the underlying buffer is
     /// consumed or replaced.
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.pos = 0;
         self.stack.clear();
         self.crlf_skip = 0;
@@ -627,7 +491,7 @@ impl ReplyScanner {
     /// Resume scanning `buffer` (the connection's accumulated, unconsumed read
     /// buffer) for the end of the next complete reply. `buffer` must be the
     /// same byte stream as the previous call with zero or more bytes appended.
-    pub fn scan(&mut self, buffer: &[u8]) -> Result<ScanResult, RedisError> {
+    pub(crate) fn scan(&mut self, buffer: &[u8]) -> Result<ScanResult, RedisError> {
         loop {
             let mut reader = ValkeyReader {
                 buffer,
@@ -682,11 +546,16 @@ impl ReplyScanner {
             RESPType::SimpleString
             | RESPType::Error
             | RESPType::Integer
-            | RESPType::Null
             | RESPType::Double
             | RESPType::Boolean
             | RESPType::BigNumber => {
                 let _ = reader.read_until_crlf()?;
+                Ok(None)
+            }
+            RESPType::Null => {
+                if !reader.read_until_crlf()?.is_empty() {
+                    return Err(RedisError::InvalidNull);
+                }
                 Ok(None)
             }
             RESPType::BulkString | RESPType::BlobError | RESPType::VerbatimString => {
@@ -771,53 +640,7 @@ pub struct MapEntry {
     pub value: RESPValue,
 }
 
-// `MapEntry::deinit` deleted — fields drop automatically.
-
-pub struct VerbatimString {
-    pub format: Box<[u8]>, // e.g. "txt" or "mkd"
-    pub content: Box<[u8]>,
-}
-
-// `VerbatimString::deinit` deleted — Box<[u8]> fields drop automatically.
-
 pub struct Push {
     pub kind: Box<[u8]>,
     pub data: Vec<RESPValue>,
 }
-
-// `Push::deinit` deleted — Box/Vec fields drop automatically.
-
-pub struct Attribute {
-    pub attributes: Vec<MapEntry>,
-    pub value: Box<RESPValue>,
-}
-
-// `Attribute::deinit` deleted — Vec/Box fields drop automatically.
-
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SubscriptionPushMessage {
-    Message,
-    Subscribe,
-    Unsubscribe,
-}
-
-impl SubscriptionPushMessage {
-    // PERF(port): Zig's `bun.ComptimeStringMap` lowers this 3-entry table to a
-    // length-then-bytes switch at compile time. An earlier port used
-    // `phf::Map`, which pays a SipHash + indirect probe per lookup — overkill
-    // for three keys whose lengths are all distinct (7/9/11). A length-gated
-    // match rejects the miss case on a single `usize` compare and confirms the
-    // hit with one fixed-size byte compare, matching the Zig codegen.
-    #[inline]
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        match bytes.len() {
-            7 if bytes == b"message" => Some(Self::Message),
-            9 if bytes == b"subscribe" => Some(Self::Subscribe),
-            11 if bytes == b"unsubscribe" => Some(Self::Unsubscribe),
-            _ => None,
-        }
-    }
-}
-
-// ported from: src/valkey/valkey_protocol.zig

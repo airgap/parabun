@@ -1,92 +1,81 @@
-//! This task is run once all parse and resolve tasks have been complete
-//! and we have deferred onLoad plugins that we need to resume.
-//!
-//! It enqueues a task to be run on the JS thread which resolves the promise
-//! for every onLoad callback which called `.defer()`.
+//! Once every other parse/resolve of a pass is done while some onLoad plugins have called `.defer()`, this
+//! hops to the plugins' (JS) thread and resolves those `.defer()` promises so the plugins resume; then it
+//! comes back. It points at its `BundleV2` and counts as one of the pass's pending items while it is
+//! out, so the pass cannot finish and be freed under it (a plugin may answer a deferred load without
+//! awaiting `.defer()`, so nothing else orders the pass's completion after this hop).
+
+use core::cell::Cell;
 
 use crate::BundleV2;
-// Task is `(tag: u8, ptr: *mut ())` owned by bun_event_loop;
-// runtime owns the match-loop. See PORTING.md §Dispatch.
-use bun_event_loop::ConcurrentTask::ConcurrentTask;
-use bun_event_loop::{Task, task_tag};
-
-/// Re-export for callers that previously named
-/// `crate::DeferredBatchTask::CompletionDispatch` — the struct now lives in
-/// `bundle_v2::dispatch` alongside the other §Dispatch vtables.
-pub use crate::bundle_v2::dispatch::CompletionDispatch;
+use bun_event_loop::task_tag;
 
 #[derive(Default)]
-pub struct DeferredBatchTask {
-    // Zig: `running: if (Environment.isDebug) bool else u0` — zero-sized in release.
-    #[cfg(debug_assertions)]
-    running: bool,
+pub(crate) struct DeferredBatchTask {
+    /// Intrusive node for the trip back to the bundle thread's Mini loop.
+    returned: bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext,
+    /// Notified instead of the bundle's loop. `aot::plugins` sets it for each hop: its bundle ticks no loop.
+    pub(crate) waiter: Cell<Option<core::ptr::NonNull<crate::aot::plugins::PluginWaiter>>>,
 }
 
-impl DeferredBatchTask {
-    pub fn init(&mut self) {
-        // PORT NOTE: kept as `&mut self` (not `-> Self`) — this struct is embedded
-        // by value in BundleV2 (recovered via container_of in `get_bundle_v2`), so
-        // it is reset in place, never separately constructed.
-        #[cfg(debug_assertions)]
-        debug_assert!(!self.running);
-        // No Drop / no owned fields — pure reset.
-        let _ = core::mem::take(self);
+/// The bundle that waits for the hop to come back.
+pub struct DeferredBatch(*mut BundleV2<'static>);
+
+impl bun_event_loop::Taskable for DeferredBatch {
+    const TAG: bun_event_loop::TaskTag = task_tag::BundleV2DeferredBatchTask;
+    type Payload = Self;
+    /// The plugins' VM released the hop unrun (it is shutting down; its stop phase has answered what the
+    /// plugins held): nothing to resolve, but the pass is waiting for the hop to come back.
+    fn release_unrun(batch: Self) {
+        batch.come_back();
+    }
+    /// A step of the bundle, which is waiting for it to come back: what the build reports is its
+    /// completion's to decide.
+    fn context(_: &Self) -> bun_event_loop::ContextId {
+        bun_event_loop::ContextId::NONE
+    }
+}
+
+impl DeferredBatch {
+    /// SAFETY: `bv2` is not moved or dropped, and no other hop is scheduled, until this one has come back.
+    pub(crate) unsafe fn schedule(bv2: &mut BundleV2<'_>) {
+        let batch = Self(core::ptr::from_mut(bv2).cast());
+        // Refused: the VM was torn down mid-bundle, the hop never runs.
+        bv2.js_loop_for_plugins().post_task::<Self>(batch);
     }
 
-    pub fn get_bundle_v2(&mut self) -> &mut BundleV2<'static> {
-        // SAFETY: `self` is always the `drain_defer_task` field of a live `BundleV2`;
-        // this struct is never instantiated standalone. Lifetime erased to 'static
-        // (mirrors Zig raw `*BundleV2`); callers must not outlive the owning bundle.
+    /// Plugins' (JS) thread.
+    pub fn run_on_js_thread(self) {
+        // SAFETY: `schedule`'s contract. Shared, because the bundle thread is at work meanwhile.
+        let bv2 = unsafe { &*self.0 };
+        // A cancelled pass rejects the promises. Not `graph.cancelled`: that flag is the bundle thread's.
+        let rejected = bv2.completion.as_ref().is_some_and(|c| c.is_cancelled());
+        bv2.plugins_ref().expect("plugins").drain_deferred(rejected);
+        self.come_back();
+    }
+
+    /// Plugins' (JS) thread → bundle thread: the hop's pending item is consumed there.
+    fn come_back(self) {
+        // SAFETY: as in `run_on_js_thread`.
+        let bv2 = unsafe { &*self.0 };
+        if let Some(waiter) = bv2.drain_defer_task.waiter.take() {
+            // SAFETY: `aot::plugins` frees the waiter only after it has waited for this answer.
+            unsafe { waiter.as_ref() }.answer_drained();
+            return;
+        }
+        // SAFETY: a JS loop is the bundle's thread, which uses no borrow of it across a tick. `returned`
+        // is in no queue, and the bundle is alive until its thread has run it.
         unsafe {
-            &mut *bun_core::from_field_ptr!(
-                BundleV2<'static>,
-                drain_defer_task,
-                std::ptr::from_mut::<Self>(self)
-            )
-        }
-    }
-
-    pub fn schedule(&mut self) {
-        #[cfg(debug_assertions)]
-        {
-            debug_assert!(!self.running);
-            self.running = false;
-        }
-        // PORTING.md §Dispatch: tag+ptr, not TaggedPointer. Tag constant lives in
-        // `bun_event_loop::task_tag::BundleV2DeferredBatchTask`.
-        let task = ConcurrentTask::create(Task::new(
-            task_tag::BundleV2DeferredBatchTask,
-            std::ptr::from_mut::<Self>(self).cast::<()>(),
-        ));
-
-        // Zig: `getBundleV2().jsLoopForPlugins().enqueueTaskConcurrent(task)`.
-        self.get_bundle_v2().enqueue_on_js_loop_for_plugins(task);
-    }
-
-    pub fn run_on_js_thread(&mut self) {
-        // PORT NOTE: reshaped for borrowck — Zig's `defer this.deinit()` only resets
-        // the debug `running` flag; since nothing follows `drainDeferred`, ignoring
-        // its error and resetting the flag afterwards is equivalent on both paths.
-        {
-            let bv2 = self.get_bundle_v2();
-            // Zig: `if (bv2.completion) |c| c.result == .err else false`
-            let rejected = bv2.completion.map(|c| c.result_is_err()).unwrap_or(false);
-            // Zig: `bv2.plugins.?.drainDeferred(rejected) catch return;`
-            // `catch return` collapses to discarding the void result — see
-            // `Plugin::drain_deferred` for the exception-scope note.
-            bv2.plugins_mut().expect("plugins").drain_deferred(rejected);
-        }
-        self.deinit();
-    }
-
-    // PORT NOTE: not `impl Drop` — this struct is an intrusive field of `BundleV2`
-    // and `deinit` is a debug-flag reset, not resource teardown.
-    fn deinit(&mut self) {
-        #[cfg(debug_assertions)]
-        {
-            self.running = false;
+            match bv2.any_loop() {
+                // bake: the plugins run on the loop that runs the bundle; already there.
+                bun_event_loop::AnyEventLoop::Js { .. } => (*self.0).decrement_scan_counter(),
+                bun_event_loop::AnyEventLoop::Mini(mini) => {
+                    mini.enqueue_task_concurrent_with_extra_ctx::<_, BundleV2<'static>>(
+                        &raw mut (*self.0).drain_defer_task,
+                        |_, bv2| (*bv2).decrement_scan_counter(),
+                        core::mem::offset_of!(DeferredBatchTask, returned),
+                    );
+                }
+            }
         }
     }
 }
-
-// ported from: src/bundler/DeferredBatchTask.zig

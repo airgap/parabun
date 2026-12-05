@@ -17,10 +17,7 @@ use crate::css_properties::flex::{
 // ──────────────────────────────────────────────────────────────────────────────
 
 /// A value for the [align-content](https://www.w3.org/TR/css-align-3/#propdef-align-content) property.
-#[derive(Clone, PartialEq, Eq)]
-// Zig: `css.DeriveParse(@This()).parse` / `css.DeriveToCss(@This()).toCss` —
-// comptime-reflection generators ported as proc-macro derives.
-#[derive(css::Parse, css::ToCss)]
+#[derive(Clone, PartialEq, Eq, css::Parse, css::ToCss)]
 pub enum AlignContent {
     /// Default alignment.
     Normal,
@@ -32,27 +29,26 @@ pub enum AlignContent {
     ContentPosition(AlignContentContentPosition),
 }
 
-// Zig: anonymous payload struct carrying `pub fn __generateToCss() void {}` —
-// the marker telling `DeriveToCss` to auto-generate the field-sequence printer.
-// In Rust the equivalent is `#[derive(css::ToCss)]` on the lifted named-field
-// struct (see `css_derive::expand_derive_to_css` struct branch); the enum arm's
+// `#[derive(css::ToCss)]` + `#[css(generate_to_css)]` on the lifted
+// named-field struct auto-generates the field-sequence printer (see
+// `css_derive::expand_derive_to_css` struct branch); the enum arm's
 // `__inner.to_css(dest)` then resolves to this generated inherent.
 #[derive(Clone, PartialEq, Eq, css::ToCss)]
 #[css(generate_to_css)]
 pub struct AlignContentContentPosition {
     /// An overflow alignment mode.
-    pub overflow: Option<OverflowPosition>,
+    pub(crate) overflow: Option<OverflowPosition>,
     /// A content position keyword.
-    pub value: ContentPosition,
+    pub(crate) value: ContentPosition,
 }
 
 impl AlignContentContentPosition {
-    pub(crate) fn parse(input: &mut Parser) -> CssResult<Self> {
+    fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         let overflow = input.try_parse(OverflowPosition::parse).ok();
         let value = ContentPosition::parse(input)?;
         Ok(Self { overflow, value })
     }
-    pub(crate) fn to_inner(&self) -> ContentPositionInner {
+    fn to_inner(&self) -> ContentPositionInner {
         ContentPositionInner {
             overflow: self.overflow,
             value: self.value,
@@ -75,9 +71,9 @@ pub enum BaselinePosition {
 }
 
 impl BaselinePosition {
-    pub(crate) fn parse(input: &mut Parser) -> CssResult<Self> {
+    fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         let location = input.current_source_location();
-        let ident = input.expect_ident_cloned()?;
+        let ident = input.expect_ident()?;
 
         crate::match_ignore_ascii_case! { ident, {
             b"baseline" => Ok(BaselinePosition::First),
@@ -93,7 +89,7 @@ impl BaselinePosition {
         }}
     }
 
-    pub(crate) fn to_css(self, dest: &mut Printer) -> Result<(), PrintErr> {
+    fn to_css(self, dest: &mut Printer) -> Result<(), PrintErr> {
         match self {
             BaselinePosition::First => dest.write_str("baseline"),
             BaselinePosition::Last => dest.write_str("last baseline"),
@@ -129,13 +125,13 @@ pub enum JustifyContent {
 #[derive(Clone, PartialEq, Eq)]
 pub struct JustifyContentContentPosition {
     /// A content position keyword.
-    pub value: ContentPosition,
+    pub(crate) value: ContentPosition,
     /// An overflow alignment mode.
-    pub overflow: Option<OverflowPosition>,
+    pub(crate) overflow: Option<OverflowPosition>,
 }
 
 impl JustifyContentContentPosition {
-    pub(crate) fn to_inner(&self) -> ContentPositionInner {
+    fn to_inner(&self) -> ContentPositionInner {
         ContentPositionInner {
             overflow: self.overflow,
             value: self.value,
@@ -144,7 +140,7 @@ impl JustifyContentContentPosition {
 }
 
 impl JustifyContent {
-    pub(crate) fn parse(input: &mut Parser) -> CssResult<Self> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         if input
             .try_parse(|i| i.expect_ident_matching(b"normal"))
             .is_ok()
@@ -167,7 +163,7 @@ impl JustifyContent {
         }
 
         let location = input.current_source_location();
-        let ident = input.expect_ident_cloned()?;
+        let ident = input.expect_ident()?;
 
         crate::match_ignore_ascii_case! { ident, {
             b"left" => Ok(JustifyContent::Left { overflow }),
@@ -210,9 +206,7 @@ impl JustifyContent {
 // ──────────────────────────────────────────────────────────────────────────────
 
 /// A value for the [align-self](https://www.w3.org/TR/css-align-3/#align-self-property) property.
-#[derive(Clone, PartialEq, Eq)]
-// Zig: `css.DeriveParse` / `css.DeriveToCss`
-#[derive(css::Parse, css::ToCss)]
+#[derive(Clone, PartialEq, Eq, css::Parse, css::ToCss)]
 pub enum AlignSelf {
     /// Automatic alignment.
     Auto,
@@ -226,25 +220,25 @@ pub enum AlignSelf {
     SelfPosition(AlignSelfSelfPosition),
 }
 
-// Zig: `__generateToCss` marker — see `AlignContentContentPosition` note.
+// See `AlignContentContentPosition` note.
 #[derive(Clone, PartialEq, Eq, css::ToCss)]
 #[css(generate_to_css)]
 pub struct AlignSelfSelfPosition {
     /// An overflow alignment mode.
-    pub overflow: Option<OverflowPosition>,
+    pub(crate) overflow: Option<OverflowPosition>,
     /// A self position keyword.
-    pub value: SelfPosition,
+    pub(crate) value: SelfPosition,
 }
 
 impl AlignSelfSelfPosition {
-    pub(crate) fn to_inner(&self) -> SelfPositionInner {
+    fn to_inner(&self) -> SelfPositionInner {
         SelfPositionInner {
             overflow: self.overflow,
             value: self.value,
         }
     }
 
-    pub(crate) fn parse(input: &mut Parser) -> CssResult<Self> {
+    fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         let overflow = input.try_parse(OverflowPosition::parse).ok();
         let self_position = SelfPosition::parse(input)?;
         Ok(Self {
@@ -286,13 +280,13 @@ pub enum JustifySelf {
 #[derive(Clone, PartialEq, Eq)]
 pub struct JustifySelfSelfPosition {
     /// A self position keyword.
-    pub value: SelfPosition,
+    pub(crate) value: SelfPosition,
     /// An overflow alignment mode.
-    pub overflow: Option<OverflowPosition>,
+    pub(crate) overflow: Option<OverflowPosition>,
 }
 
 impl JustifySelfSelfPosition {
-    pub(crate) fn to_inner(&self) -> SelfPositionInner {
+    fn to_inner(&self) -> SelfPositionInner {
         SelfPositionInner {
             overflow: self.overflow,
             value: self.value,
@@ -301,7 +295,7 @@ impl JustifySelfSelfPosition {
 }
 
 impl JustifySelf {
-    pub(crate) fn parse(input: &mut Parser) -> CssResult<Self> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         if input
             .try_parse(|i| i.expect_ident_matching(b"auto"))
             .is_ok()
@@ -336,7 +330,7 @@ impl JustifySelf {
         }
 
         let location = input.current_source_location();
-        let ident = input.expect_ident_cloned()?;
+        let ident = input.expect_ident()?;
         crate::match_ignore_ascii_case! { ident, {
             b"left" => Ok(JustifySelf::Left { overflow }),
             b"right" => Ok(JustifySelf::Right { overflow }),
@@ -380,9 +374,7 @@ impl JustifySelf {
 // ──────────────────────────────────────────────────────────────────────────────
 
 /// A value for the [align-items](https://www.w3.org/TR/css-align-3/#align-items-property) property.
-#[derive(Clone, PartialEq, Eq)]
-// Zig: `css.DeriveParse` / `css.DeriveToCss`
-#[derive(css::Parse, css::ToCss)]
+#[derive(Clone, PartialEq, Eq, css::Parse, css::ToCss)]
 pub enum AlignItems {
     /// Default alignment.
     Normal,
@@ -394,25 +386,25 @@ pub enum AlignItems {
     SelfPosition(AlignItemsSelfPosition),
 }
 
-// Zig: `__generateToCss` marker — see `AlignContentContentPosition` note.
+// See `AlignContentContentPosition` note.
 #[derive(Clone, PartialEq, Eq, css::ToCss)]
 #[css(generate_to_css)]
 pub struct AlignItemsSelfPosition {
     /// An overflow alignment mode.
-    pub overflow: Option<OverflowPosition>,
+    pub(crate) overflow: Option<OverflowPosition>,
     /// A self position keyword.
-    pub value: SelfPosition,
+    pub(crate) value: SelfPosition,
 }
 
 impl AlignItemsSelfPosition {
-    pub(crate) fn to_inner(&self) -> SelfPositionInner {
+    fn to_inner(&self) -> SelfPositionInner {
         SelfPositionInner {
             overflow: self.overflow,
             value: self.value,
         }
     }
 
-    pub(crate) fn parse(input: &mut Parser) -> CssResult<Self> {
+    fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         let overflow = input.try_parse(OverflowPosition::parse).ok();
         let self_position = SelfPosition::parse(input)?;
         Ok(Self {
@@ -454,13 +446,13 @@ pub enum JustifyItems {
 #[derive(Clone, PartialEq, Eq)]
 pub struct JustifyItemsSelfPosition {
     /// A self position keyword.
-    pub value: SelfPosition,
+    pub(crate) value: SelfPosition,
     /// An overflow alignment mode.
-    pub overflow: Option<OverflowPosition>,
+    pub(crate) overflow: Option<OverflowPosition>,
 }
 
 impl JustifyItemsSelfPosition {
-    pub(crate) fn to_inner(&self) -> SelfPositionInner {
+    fn to_inner(&self) -> SelfPositionInner {
         SelfPositionInner {
             overflow: self.overflow,
             value: self.value,
@@ -469,7 +461,7 @@ impl JustifyItemsSelfPosition {
 }
 
 impl JustifyItems {
-    pub(crate) fn parse(input: &mut Parser) -> CssResult<Self> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         if input
             .try_parse(|i| i.expect_ident_matching(b"normal"))
             .is_ok()
@@ -501,7 +493,7 @@ impl JustifyItems {
         }
 
         let location = input.current_source_location();
-        let ident = input.expect_ident_cloned()?;
+        let ident = input.expect_ident()?;
 
         crate::match_ignore_ascii_case! { ident, {
             b"left" => Ok(JustifyItems::Left { overflow }),
@@ -557,14 +549,14 @@ pub enum LegacyJustify {
 }
 
 impl LegacyJustify {
-    pub(crate) fn parse(input: &mut Parser) -> CssResult<Self> {
+    fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         let location = input.current_source_location();
-        let ident = input.expect_ident_cloned()?;
+        let ident = input.expect_ident()?;
 
         crate::match_ignore_ascii_case! { ident, {
             b"legacy" => {
                 let inner_location = input.current_source_location();
-                let inner_ident = input.expect_ident_cloned()?;
+                let inner_ident = input.expect_ident()?;
                 crate::match_ignore_ascii_case! { inner_ident, {
                     b"left" => Ok(LegacyJustify::Left),
                     b"right" => Ok(LegacyJustify::Right),
@@ -588,7 +580,7 @@ impl LegacyJustify {
         }}
     }
 
-    pub(crate) fn to_css(self, dest: &mut Printer) -> Result<(), PrintErr> {
+    fn to_css(self, dest: &mut Printer) -> Result<(), PrintErr> {
         dest.write_str("legacy ")?;
         match self {
             LegacyJustify::Left => dest.write_str("left"),
@@ -604,9 +596,7 @@ impl LegacyJustify {
 
 /// A [gap](https://www.w3.org/TR/css-align-3/#column-row-gap) value, as used in the
 /// `column-gap` and `row-gap` properties.
-#[derive(Clone, PartialEq)]
-// Zig: `css.DeriveParse` / `css.DeriveToCss`
-#[derive(css::Parse, css::ToCss)]
+#[derive(Clone, PartialEq, css::Parse, css::ToCss)]
 pub enum GapValue {
     /// Equal to `1em` for multi-column containers, and zero otherwise.
     Normal,
@@ -618,16 +608,13 @@ pub enum GapValue {
 #[derive(Clone, PartialEq)]
 pub struct Gap {
     /// The row gap.
-    pub row: GapValue,
+    pub(crate) row: GapValue,
     /// The column gap.
-    pub column: GapValue,
+    pub(crate) column: GapValue,
 }
 
 impl Gap {
-    // TODO(port): PropertyFieldMap was a comptime struct mapping fields → CSS property names
-    // (.row = "row-gap", .column = "column-gap"); could encode as derive attrs.
-
-    pub(crate) fn parse(input: &mut Parser) -> CssResult<Self> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         let row = GapValue::parse(input)?;
         let column = input
             .try_parse(GapValue::parse)
@@ -653,16 +640,13 @@ impl Gap {
 #[derive(Clone, PartialEq, Eq)]
 pub struct PlaceItems {
     /// The item alignment.
-    pub align: AlignItems,
+    pub(crate) align: AlignItems,
     /// The item justification.
-    pub justify: JustifyItems,
+    pub(crate) justify: JustifyItems,
 }
 
 impl PlaceItems {
-    // TODO(port): PropertyFieldMap (.align = "align-items", .justify = "justify-items")
-    // TODO(port): VendorPrefixMap (.align = true)
-
-    pub(crate) fn parse(input: &mut Parser) -> CssResult<Self> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         let align = AlignItems::parse(input)?;
         let justify = match input.try_parse(JustifyItems::parse) {
             Ok(v) => v,
@@ -718,16 +702,13 @@ impl PlaceItems {
 #[derive(Clone, PartialEq, Eq)]
 pub struct PlaceSelf {
     /// The item alignment.
-    pub align: AlignSelf,
+    pub(crate) align: AlignSelf,
     /// The item justification.
-    pub justify: JustifySelf,
+    pub(crate) justify: JustifySelf,
 }
 
 impl PlaceSelf {
-    // TODO(port): PropertyFieldMap (.align = "align-self", .justify = "justify-self")
-    // TODO(port): VendorPrefixMap (.align = true)
-
-    pub(crate) fn parse(input: &mut Parser) -> CssResult<Self> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         let align = AlignSelf::parse(input)?;
         let justify = match input.try_parse(JustifySelf::parse) {
             Ok(v) => v,
@@ -811,16 +792,13 @@ pub enum SelfPosition {
 #[derive(Clone, PartialEq, Eq)]
 pub struct PlaceContent {
     /// The content alignment.
-    pub align: AlignContent,
+    pub(crate) align: AlignContent,
     /// The content justification.
-    pub justify: JustifyContent,
+    pub(crate) justify: JustifyContent,
 }
 
 impl PlaceContent {
-    // TODO(port): PropertyFieldMap (.align = PropertyIdTag::AlignContent, .justify = PropertyIdTag::JustifyContent)
-    // TODO(port): VendorPrefixMap (.align = true, .justify = true)
-
-    pub(crate) fn parse(input: &mut Parser) -> CssResult<Self> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         let align = AlignContent::parse(input)?;
         let justify = match JustifyContent::parse(input) {
             Ok(v) => v,
@@ -959,29 +937,27 @@ pub(crate) struct ContentPositionInner {
 
 #[derive(Default)]
 pub struct AlignHandler {
-    pub align_content: Option<(AlignContent, VendorPrefix)>,
-    pub flex_line_pack: Option<(FlexLinePack, VendorPrefix)>,
-    pub justify_content: Option<(JustifyContent, VendorPrefix)>,
-    pub box_pack: Option<(BoxPack, VendorPrefix)>,
-    pub flex_pack: Option<(FlexPack, VendorPrefix)>,
-    pub align_self: Option<(AlignSelf, VendorPrefix)>,
-    pub flex_item_align: Option<(FlexItemAlign, VendorPrefix)>,
-    pub justify_self: Option<JustifySelf>,
-    pub align_items: Option<(AlignItems, VendorPrefix)>,
-    pub box_align: Option<(BoxAlign, VendorPrefix)>,
-    pub flex_align: Option<(FlexAlign, VendorPrefix)>,
-    pub justify_items: Option<JustifyItems>,
-    pub row_gap: Option<GapValue>,
-    pub column_gap: Option<GapValue>,
-    pub has_any: bool,
+    pub(crate) align_content: Option<(AlignContent, VendorPrefix)>,
+    pub(crate) flex_line_pack: Option<(FlexLinePack, VendorPrefix)>,
+    pub(crate) justify_content: Option<(JustifyContent, VendorPrefix)>,
+    pub(crate) box_pack: Option<(BoxPack, VendorPrefix)>,
+    pub(crate) flex_pack: Option<(FlexPack, VendorPrefix)>,
+    pub(crate) align_self: Option<(AlignSelf, VendorPrefix)>,
+    pub(crate) flex_item_align: Option<(FlexItemAlign, VendorPrefix)>,
+    pub(crate) justify_self: Option<JustifySelf>,
+    pub(crate) align_items: Option<(AlignItems, VendorPrefix)>,
+    pub(crate) box_align: Option<(BoxAlign, VendorPrefix)>,
+    pub(crate) flex_align: Option<(FlexAlign, VendorPrefix)>,
+    pub(crate) justify_items: Option<JustifyItems>,
+    pub(crate) row_gap: Option<GapValue>,
+    pub(crate) column_gap: Option<GapValue>,
+    pub(crate) has_any: bool,
 }
 
-// ─── helper macros (Zig used `comptime prop: []const u8` + `@field` / `@unionInit`) ───
+// ─── helper macros ───
 //
-// TODO(port): the Zig source threads field names as comptime strings into helper fns
-// and uses @field/@unionInit for reflection. Rust cannot pass field names as values, so
-// these are macro_rules! that expand at each call site; a small proc-macro could dedupe
-// if maintenance burden is high.
+// Field names cannot be passed as values, so these are macro_rules! that
+// expand at each call site.
 
 macro_rules! handle_property_maybe_flush {
     ($this:expr, $dest:expr, $context:expr, $field:ident, $val:expr, $vp:expr) => {{
@@ -1057,9 +1033,6 @@ macro_rules! flush_legacy_property {
                         prefixes_2009.insert(VendorPrefix::MOZ);
                     }
                     if !prefixes_2009.is_empty() {
-                        // TODO(port): Zig branched on `T == BoxOrdinalGroup` to bypass
-                        // from_standard. Never true at any callsite in this file; preserved
-                        // as a note in case the macro is reused elsewhere.
                         let s = <$ty2009>::from_standard(val);
                         if let Some(a) = s {
                             $dest.push(Property::$variant2009((a, prefixes_2009)));
@@ -1079,7 +1052,6 @@ macro_rules! flush_legacy_property {
             // Remove Firefox and IE from standard prefixes.
             prefix.remove(VendorPrefix::MOZ);
             prefix.remove(VendorPrefix::MS);
-            let _ = prefix;
         }
     }};
     // variant with only 2012
@@ -1097,7 +1069,6 @@ macro_rules! flush_legacy_property {
 
             prefix.remove(VendorPrefix::MOZ);
             prefix.remove(VendorPrefix::MS);
-            let _ = prefix;
         }
     }};
 }
@@ -1140,9 +1111,6 @@ macro_rules! flush_shorthand_helper {
                         align.clone(),
                         justify_actual.clone(),
                     )));
-                    // TODO(port): Zig built `prop.ty{ .align = ..., .justify = ... }` directly.
-                    // Using a `from_align_justify` ctor here; could inline the struct init.
-
                     *$align_val = None;
                     *$justify_val = None;
                 }
@@ -1160,7 +1128,7 @@ macro_rules! flush_shorthand_helper {
     ) => {{
         if let Some((align, align_prefix)) = &mut *$align_val {
             if let Some(justify) = &mut *$justify_val {
-                // Zig: intersection = align_prefix & align_prefix (justify has no prefix)
+                // justify has no prefix, so the intersection is just align_prefix
                 let intersection = *align_prefix;
                 if intersection.contains(VendorPrefix::NONE) {
                     *align_prefix = $this.flush_prefixes_helper($context, $align_feature);
@@ -1174,8 +1142,6 @@ macro_rules! flush_shorthand_helper {
                         align.clone(),
                         justify.clone(),
                     )));
-                    // TODO(port): see note above re: from_align_justify ctor.
-
                     *$align_val = None;
                     *$justify_val = None;
                 }
@@ -1185,7 +1151,6 @@ macro_rules! flush_shorthand_helper {
 }
 
 // Tiny ctors used by flush_shorthand_helper! above.
-// TODO(port): inline as struct literals once Property variant shapes are settled.
 impl PlaceContent {
     fn from_align_justify(align: AlignContent, justify: JustifyContent) -> Self {
         Self { align, justify }
@@ -1203,23 +1168,28 @@ impl PlaceItems {
 }
 
 impl AlignHandler {
-    pub(crate) fn handle_property(
+    pub(crate) fn handle_property<'bump>(
         &mut self,
-        property: &Property,
-        dest: &mut DeclarationList<'_>,
-        context: &mut PropertyHandlerContext<'_>,
+        property: &Property<'bump>,
+        dest: &mut DeclarationList<'bump>,
+        context: &mut PropertyHandlerContext,
     ) -> bool {
         match property {
             Property::AlignContent((val, vp)) => {
-                self.flex_line_pack = None;
+                // Only targets can tell that a legacy property the author wrote is not needed.
+                if context.targets.browsers.is_some() {
+                    self.flex_line_pack = None;
+                }
                 handle_property_helper!(self, dest, context, align_content, val, *vp);
             }
             Property::FlexLinePack((val, vp)) => {
                 handle_property_helper!(self, dest, context, flex_line_pack, val, *vp);
             }
             Property::JustifyContent((val, vp)) => {
-                self.box_pack = None;
-                self.flex_pack = None;
+                if context.targets.browsers.is_some() {
+                    self.box_pack = None;
+                    self.flex_pack = None;
+                }
                 handle_property_helper!(self, dest, context, justify_content, val, *vp);
             }
             Property::BoxPack((val, vp)) => {
@@ -1229,9 +1199,11 @@ impl AlignHandler {
                 handle_property_helper!(self, dest, context, flex_pack, val, *vp);
             }
             Property::PlaceContent(val) => {
-                self.flex_line_pack = None;
-                self.box_pack = None;
-                self.flex_pack = None;
+                if context.targets.browsers.is_some() {
+                    self.flex_line_pack = None;
+                    self.box_pack = None;
+                    self.flex_pack = None;
+                }
                 handle_property_maybe_flush!(
                     self,
                     dest,
@@ -1266,7 +1238,9 @@ impl AlignHandler {
                 );
             }
             Property::AlignSelf((val, vp)) => {
-                self.flex_item_align = None;
+                if context.targets.browsers.is_some() {
+                    self.flex_item_align = None;
+                }
                 handle_property_helper!(self, dest, context, align_self, val, *vp);
             }
             Property::FlexItemAlign((val, vp)) => {
@@ -1277,7 +1251,9 @@ impl AlignHandler {
                 self.has_any = true;
             }
             Property::PlaceSelf(val) => {
-                self.flex_item_align = None;
+                if context.targets.browsers.is_some() {
+                    self.flex_item_align = None;
+                }
                 handle_property_helper!(
                     self,
                     dest,
@@ -1289,8 +1265,10 @@ impl AlignHandler {
                 self.justify_self = Some(val.justify.clone());
             }
             Property::AlignItems((val, vp)) => {
-                self.box_align = None;
-                self.flex_align = None;
+                if context.targets.browsers.is_some() {
+                    self.box_align = None;
+                    self.flex_align = None;
+                }
                 handle_property_helper!(self, dest, context, align_items, val, *vp);
             }
             Property::BoxAlign((val, vp)) => {
@@ -1304,8 +1282,10 @@ impl AlignHandler {
                 self.has_any = true;
             }
             Property::PlaceItems(val) => {
-                self.box_align = None;
-                self.flex_align = None;
+                if context.targets.browsers.is_some() {
+                    self.box_align = None;
+                    self.flex_align = None;
+                }
                 handle_property_helper!(
                     self,
                     dest,
@@ -1332,8 +1312,8 @@ impl AlignHandler {
             Property::Unparsed(val) => {
                 if is_align_property(&val.property_id) {
                     self.flush(dest, context);
-                    // PORT NOTE: Zig pushed `property.deepClone(context.arena)`. `Property`
-                    // has no blanket `Clone` yet; reconstruct from the matched payload (same as flex.rs).
+                    // `Property` has no blanket `Clone` yet; reconstruct from
+                    // the matched payload (same as flex.rs).
                     let bump = dest.bump();
                     dest.push(Property::Unparsed(val.deep_clone(bump)));
                 } else {
@@ -1348,13 +1328,13 @@ impl AlignHandler {
 
     pub(crate) fn finalize(
         &mut self,
-        dest: &mut DeclarationList<'_>,
-        context: &mut PropertyHandlerContext<'_>,
+        dest: &mut DeclarationList,
+        context: &mut PropertyHandlerContext,
     ) {
         self.flush(dest, context);
     }
 
-    fn flush(&mut self, dest: &mut DeclarationList<'_>, context: &mut PropertyHandlerContext<'_>) {
+    fn flush(&mut self, dest: &mut DeclarationList, context: &mut PropertyHandlerContext) {
         if !self.has_any {
             return;
         }
@@ -1471,10 +1451,9 @@ impl AlignHandler {
     }
 
     /// Gets prefixes for standard properties.
-    // PERF(port): was comptime monomorphization (`comptime feature: Feature`) — profile if hot.
     fn flush_prefixes_helper(
         &self,
-        context: &PropertyHandlerContext<'_>,
+        context: &PropertyHandlerContext,
         feature: Feature,
     ) -> VendorPrefix {
         let mut prefix = context.targets.prefixes(VendorPrefix::NONE, feature);
@@ -1509,5 +1488,3 @@ fn is_align_property(property_id: &PropertyId) -> bool {
             | PropertyId::Gap
     )
 }
-
-// ported from: src/css/properties/align.zig

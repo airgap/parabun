@@ -1,22 +1,12 @@
-//! Port of `src/string/immutable/unicode.zig`.
-
-use crate::string::WStr;
 use crate::string::immutable::{
-    U3Fast, UNICODE_REPLACEMENT as unicode_replacement, eql_comptime_ignore_len as eql_ignore_len,
-    first_non_ascii, first_non_ascii16,
+    U3Fast, UNICODE_REPLACEMENT as unicode_replacement, first_non_ascii, first_non_ascii16,
 };
+use crate::vec::BorrowedBuf;
 use bun_alloc::AllocError;
+use core::mem::MaybeUninit;
 
 use crate::string::immutable::CodePoint; // i32
-/// Borrow `wbuf[..len]` as `&WStr` (NUL at `wbuf[len]`). Local copy of the
-/// helper that moved to `bun_paths::string_paths` with the rest of the
-/// Windows path-shape transcoders.
-#[inline(always)]
-fn wstr_in_buf(wbuf: &[u16], len: usize) -> &WStr {
-    WStr::from_buf(wbuf, len)
-}
-use crate::strings::latin1_to_codepoint_bytes_assume_not_ascii;
-use bun_simdutf_sys::simdutf;
+use bun_simdutf_sys::simdutf::{self, WithUtf8Len, WithUtf16Len};
 
 crate::declare_scope!(strings, hidden);
 
@@ -44,20 +34,19 @@ fn append_u16_as_u8(dst: &mut Vec<u8>, src: &[u16]) {
     copy_u16_into_u8(unsafe { crate::vec::writable_slice(dst, src.len()) }, src);
 }
 
-// ───── canonical WTF-8 single-rune decode (Zig: unicode.zig decodeWTF8RuneT) ─────
+// ───── canonical WTF-8 single-rune decode ─────
 // Lives in `bun_core::string::immutable::unicode_draft` (this file), re-exported
 // through the inline `pub mod unicode` in immutable.rs and onward as
-// `bun_core::strings::{decode_wtf8_rune_t, decode_wtf8_rune_t_multibyte, codepoint_size}`.
+// `bun_core::strings::{decode_wtf8_rune_t, decode_wtf8_rune_t_multibyte}`.
 //
 // Visibility promoted pub(super) → pub so the inline shim mod can re-export
 // instead of carrying a second body, and so md/glob/parsers can call directly.
 
 /// Integer types usable as the codepoint result of [`decode_wtf8_rune_t`].
-/// Sealed to the two instantiations Zig uses (`i32` aka `CodePoint`, and `u32`);
-/// every caller in-tree is one of these. `ZERO_VALUE` is the per-type sentinel
-/// Zig threaded as a `comptime_int` (`-1` for i32, `0` for u32).
+/// Sealed to two instantiations (`i32` aka `CodePoint`, and `u32`);
+/// every caller in-tree is one of these.
 ///
-/// PORT NOTE: bounds widened from `From<u8>` to include the bit-ops needed by
+/// Bounds widened from `From<u8>` to include the bit-ops needed by
 /// `decode_wtf8_rune_t_multibyte` plus a `from_u32` constructor (folds in the
 /// previously separate `FromU32`/`FromU32Const` helper traits).
 pub trait CodePointZero:
@@ -69,8 +58,6 @@ pub trait CodePointZero:
     + core::ops::BitOr<Output = Self>
     + core::ops::BitAnd<Output = Self>
 {
-    const ZERO_VALUE: Self;
-    const MAX: Self;
     fn from_u32(v: u32) -> Self;
     /// Alias kept for `decode_wtf8_rune_t_multibyte` integer-literal compares.
     #[inline]
@@ -80,8 +67,6 @@ pub trait CodePointZero:
 }
 
 impl CodePointZero for CodePoint {
-    const ZERO_VALUE: Self = -1;
-    const MAX: Self = CodePoint::MAX;
     #[inline]
     fn from_u32(v: u32) -> Self {
         v as i32
@@ -89,8 +74,6 @@ impl CodePointZero for CodePoint {
 }
 
 impl CodePointZero for u32 {
-    const ZERO_VALUE: Self = 0;
-    const MAX: Self = u32::MAX;
     #[inline]
     fn from_u32(v: u32) -> Self {
         v
@@ -113,14 +96,12 @@ pub fn decode_wtf8_rune_t<T: CodePointZero>(p: [u8; 4], len: U3Fast, zero: T) ->
     decode_wtf8_rune_t_multibyte::<T>(p, len, zero)
 }
 
-pub use crate::strings::codepoint_size;
-
 // ───────────────────────────── UTF16 → UTF8 ─────────────────────────────
 //
-// The transcoding suite (`convert_utf16_to_utf8{,_append}`, `to_utf8_alloc{,_z}`,
+// The transcoding suite (`convert_utf16_to_utf8_append`, `to_utf8_alloc{,_z}`,
 // `to_utf8_alloc_with_type`, `to_utf8_list_with_type`, `to_utf8_append_to_list`,
 // `to_utf8_from_latin1{,_z}`, `allocate_latin1_into_utf8_with_list`) lives
-// canonically in `crate::strings` (T0) and is re-exported by
+// canonically in `crate::strings_impl` (T0) and is re-exported by
 // `crate::string::immutable`. The `pub(super)` copies that previously lived here were
 // shadowed dead code (the parent module re-exports the bun_core versions, not
 // these) and have been deleted in D056.
@@ -133,8 +114,7 @@ pub use crate::strings::codepoint_size;
 //     contract).
 
 /// Returns `Some(u16)` (the trailing lead surrogate) when `SKIP_TRAILING_REPLACEMENT` and a
-/// dangling lead surrogate is at the end; otherwise `None`. When `SKIP_TRAILING_REPLACEMENT` is
-/// false the Zig version returned the list by value — in Rust the caller already owns `list`.
+/// dangling lead surrogate is at the end; otherwise `None`.
 pub fn to_utf8_list_with_type_bun<const SKIP_TRAILING_REPLACEMENT: bool>(
     list: &mut Vec<u8>,
     utf16: &[u16],
@@ -152,16 +132,11 @@ pub fn to_utf8_list_with_type_bun<const SKIP_TRAILING_REPLACEMENT: bool>(
 
         let count: usize = replacement.utf8_width() as usize;
         #[cfg(not(target_family = "wasm"))]
-        {
-            let extra = ((utf16_remaining.len() as u64 & ((1u64 << 52) - 1)) as f64 * 1.2) as usize;
-            list.reserve_exact((i + count + list.len() + extra).saturating_sub(list.len()));
-        }
+        let extra = ((utf16_remaining.len() as u64 & ((1u64 << 52) - 1)) as f64 * 1.2) as usize;
         #[cfg(target_family = "wasm")]
-        {
-            list.reserve_exact(
-                (i + count + list.len() + utf16_remaining.len() + 4).saturating_sub(list.len()),
-            );
-        }
+        let extra = utf16_remaining.len() + 4;
+        list.try_reserve_exact(i + count + extra)
+            .map_err(|_| AllocError)?;
         append_u16_as_u8(list, to_copy);
 
         if SKIP_TRAILING_REPLACEMENT {
@@ -175,13 +150,13 @@ pub fn to_utf8_list_with_type_bun<const SKIP_TRAILING_REPLACEMENT: bool>(
         // bounds-check + memcpy with no realloc — same write traffic as the
         // previous in-place `*[4]u8` cast without the raw-pointer view.
         let mut four = [0u8; 4];
-        let _ = crate::strings::encode_wtf8_rune(&mut four, replacement.code_point);
+        let _ = crate::strings_impl::encode_wtf8_rune(&mut four, replacement.code_point);
         list.extend_from_slice(&four[..count]);
     }
 
     if !utf16_remaining.is_empty() {
-        let need = utf16_remaining.len() + list.len();
-        list.reserve_exact(need.saturating_sub(list.len()));
+        list.try_reserve_exact(utf16_remaining.len())
+            .map_err(|_| AllocError)?;
         append_u16_as_u8(list, utf16_remaining);
     }
 
@@ -193,14 +168,14 @@ pub fn to_utf8_list_with_type_bun<const SKIP_TRAILING_REPLACEMENT: bool>(
     Ok(None)
 }
 
-use crate::strings::EncodeIntoResult;
+use crate::strings_impl::EncodeIntoResult;
 
-/// Thin wrapper over the canonical T0 `crate::strings::allocate_latin1_into_utf8_with_list`.
+/// Thin wrapper over the canonical T0 `crate::strings_impl::allocate_latin1_into_utf8_with_list`.
 /// Kept `Result`-typed for source-compat with existing callers (TextEncoder /
 /// encoding.rs / ConsoleObject) — the bun_core impl is infallible per
 /// PORTING.md §Allocators (panic-on-OOM), so this is always `Ok`.
 pub fn allocate_latin1_into_utf8(latin1_: &[u8]) -> Result<Vec<u8>, AllocError> {
-    Ok(crate::strings::allocate_latin1_into_utf8_with_list(
+    Ok(crate::strings_impl::allocate_latin1_into_utf8_with_list(
         Vec::with_capacity(latin1_.len()),
         0,
         latin1_,
@@ -208,7 +183,7 @@ pub fn allocate_latin1_into_utf8(latin1_: &[u8]) -> Result<Vec<u8>, AllocError> 
 }
 
 // ─── CANONICAL: UTF-16 codepoint decode ─────────────────────────────────────
-// Faithful port of unicode.zig:569 / :1321 / :1325 / :1361. Re-exported from
+// Re-exported from
 // immutable.rs as `strings::{utf16_codepoint, utf16_codepoint_with_fffd,
 // UTF16Replacement}`; the parallel Utf16CodepointLen + duplicate struct/fns
 // that lived in immutable.rs are deleted in favour of this single source of
@@ -216,7 +191,7 @@ pub fn allocate_latin1_into_utf8(latin1_: &[u8]) -> Result<Vec<u8>, AllocError> 
 // TextEncoderStreamEncoder.rs ×1) resolve through the
 // `pub use unicode_draft::{…}` re-export with no source change.
 
-/// `strings.UTF16Replacement` (unicode.zig:569) — decoded UTF-16 codepoint
+/// `strings.UTF16Replacement` — decoded UTF-16 codepoint
 /// with surrogate metadata.
 #[derive(Clone, Copy)]
 pub struct UTF16Replacement {
@@ -228,8 +203,8 @@ pub struct UTF16Replacement {
     /// and a genuine error.
     pub fail: bool,
 
-    pub can_buffer: bool,
-    pub is_lead: bool,
+    pub(crate) can_buffer: bool,
+    pub(crate) is_lead: bool,
 }
 
 impl Default for UTF16Replacement {
@@ -256,7 +231,7 @@ impl UTF16Replacement {
     }
 }
 
-pub(super) fn convert_utf8_bytes_into_utf16_with_length(
+fn convert_utf8_bytes_into_utf16_with_length(
     sequence: [u8; 4],
     len: U3Fast,
     remaining_len: usize,
@@ -427,46 +402,54 @@ pub(super) fn convert_utf8_bytes_into_utf16(bytes: &[u8]) -> UTF16Replacement {
     convert_utf8_bytes_into_utf16_with_length(sequence, sequence_length, bytes.len())
 }
 
-// SWAR body moved down into `crate::strings` (T0) so the canonical
-// `copy_latin1_into_utf8` is the spec-faithful fast path. Re-export here so
-// `pub use unicode_draft::copy_latin1_into_utf8_stop_on_non_ascii` in
-// `immutable.rs` keeps resolving.
-pub use crate::strings::copy_latin1_into_utf8_stop_on_non_ascii;
-
-pub fn replace_latin1_with_utf8(buf_: &mut [u8]) {
-    let mut latin1: &mut [u8] = buf_;
-    while let Some(i) = first_non_ascii(latin1) {
-        let i = i as usize;
-        let two = latin1_to_codepoint_bytes_assume_not_ascii(latin1[i]);
-        latin1[i..i + 2].copy_from_slice(&two);
-
-        latin1 = &mut latin1[i + 2..];
+/// Codepoint at the front of non-empty `bytes`; ill-formed input is U+FFFD per maximal subpart.
+pub fn utf8_codepoint_with_fffd(bytes: &[u8]) -> UTF16Replacement {
+    let lead = bytes[0];
+    if lead < 0x80 {
+        return UTF16Replacement {
+            code_point: u32::from(lead),
+            len: 1,
+            ..Default::default()
+        };
+    }
+    let r = convert_utf8_bytes_into_utf16(bytes);
+    UTF16Replacement {
+        len: r.len.max(1),
+        ..r
     }
 }
 
-pub fn copy_cp1252_into_utf16(buf_: &mut [u16], latin1_: &[u8]) -> EncodeIntoResult {
+// SWAR body moved down into `crate::strings_impl` (T0) so the canonical
+// `copy_latin1_into_utf8` is the spec-faithful fast path. Re-export here so
+// `pub use unicode_draft::copy_latin1_into_utf8_stop_on_non_ascii` in
+// `immutable.rs` keeps resolving.
+pub use crate::strings_impl::copy_latin1_into_utf8_stop_on_non_ascii;
+
+pub fn copy_cp1252_into_utf16(buf_: &mut [MaybeUninit<u16>], latin1_: &[u8]) -> EncodeIntoResult {
     let buf_total = buf_.len();
     let latin1_total = latin1_.len();
-    let mut buf: &mut [u16] = buf_;
+    let mut buf = buf_;
     let mut latin1: &[u8] = latin1_;
     while !buf.is_empty() && !latin1.is_empty() {
         let to_write = first_non_ascii(latin1)
             .map(|v| v as usize)
             .unwrap_or_else(|| latin1.len().min(buf.len()));
-        copy_u8_into_u16(buf, &latin1[..to_write]);
+        write_u8_as_u16(buf, &latin1[..to_write]);
 
         latin1 = &latin1[to_write..];
         buf = &mut buf[to_write..];
         if !latin1.is_empty() && buf.len() >= 1 {
-            buf[0] = cp1252_to_codepoint_bytes_assume_not_ascii16(u32::from(latin1[0]));
+            buf[0].write(cp1252_to_codepoint_bytes_assume_not_ascii16(u32::from(
+                latin1[0],
+            )));
             latin1 = &latin1[1..];
             buf = &mut buf[1..];
         }
     }
 
     EncodeIntoResult {
-        read: (buf_total - buf.len()) as u32,
-        written: (latin1_total - latin1.len()) as u32,
+        read: buf_total - buf.len(),
+        written: latin1_total - latin1.len(),
     }
 }
 
@@ -476,7 +459,6 @@ pub fn copy_latin1_into_utf16(buf_: &mut [u16], latin1_: &[u8]) -> EncodeIntoRes
     for (out, &inp) in buf_[..len].iter_mut().zip(latin1_[..len].iter()) {
         *out = u16::from(inp);
     }
-    let len = len as u32;
     EncodeIntoResult {
         read: len,
         written: len,
@@ -494,11 +476,17 @@ pub fn copy_u8_into_u16(output_: &mut [u16], input_: &[u8]) {
     let input = input_;
     debug_assert!(input.len() <= output.len());
 
-    // https://zig.godbolt.org/z/9rTn1orcY
-
     let n = input.len().min(output.len());
     for i in 0..n {
         output[i] = u16::from(input[i]);
+    }
+}
+
+/// [`copy_u8_into_u16`] for memory that can be uninitialized.
+fn write_u8_as_u16(output: &mut [MaybeUninit<u16>], input: &[u8]) {
+    debug_assert!(input.len() <= output.len());
+    for i in 0..input.len().min(output.len()) {
+        output[i].write(u16::from(input[i]));
     }
 }
 
@@ -507,7 +495,7 @@ pub fn copy_u16_into_u8(output: &mut [u8], input: &[u16]) {
     debug_assert!(input.len() <= output.len());
     let count = input.len().min(output.len());
 
-    bun_highway::copy_u16_to_u8(&input[..count], &mut output[..count]);
+    bun_highway::copy_u16_to_u8(&input[..count], BorrowedBuf::from(output).unfilled());
 }
 
 pub fn copy_latin1_into_ascii(dest: &mut [u8], src: &[u8]) {
@@ -528,12 +516,11 @@ pub fn copy_latin1_into_ascii(dest: &mut [u8], src: &[u8]) {
         }
     }
 
-    if to.len() >= 16 && crate::Environment::ENABLE_SIMD {
+    if to.len() >= 16 {
         const VECTOR_SIZE: usize = 16;
-        // https://zig.godbolt.org/z/qezsY8T3W
         let remain_in_u64_len = remain.len() - (remain.len() % VECTOR_SIZE);
         let to_in_u64_len = to.len() - (to.len() % VECTOR_SIZE);
-        // PORT NOTE: reshaped for borrowck — operate on byte indices instead of bytesAsSlice(u64).
+        // Reshaped for borrowck — operate on byte indices instead of bytesAsSlice(u64).
         let end_vector_len = (remain_in_u64_len / 8).min(to_in_u64_len / 8);
         let mut idx = 0usize;
         // using the pointer instead of the length is super important for the codegen
@@ -567,32 +554,22 @@ pub fn copy_latin1_into_ascii(dest: &mut [u8], src: &[u8]) {
 pub enum BOM {
     Utf8,
     Utf16Le,
-    Utf16Be,
-    Utf32Le,
-    Utf32Be,
 }
 
 impl BOM {
     pub const UTF8_BYTES: [u8; 3] = [0xef, 0xbb, 0xbf];
-    pub const UTF16_LE_BYTES: [u8; 2] = [0xff, 0xfe];
-    pub const UTF16_BE_BYTES: [u8; 2] = [0xfe, 0xff];
-    pub const UTF32_LE_BYTES: [u8; 4] = [0xff, 0xfe, 0x00, 0x00];
-    pub const UTF32_BE_BYTES: [u8; 4] = [0x00, 0x00, 0xfe, 0xff];
+    pub(crate) const UTF16_LE_BYTES: [u8; 2] = [0xff, 0xfe];
 
     pub fn detect(bytes: &[u8]) -> Option<BOM> {
         if bytes.len() < 3 {
             return None;
         }
-        if eql_ignore_len(bytes, &Self::UTF8_BYTES) {
+        if bytes.starts_with(&Self::UTF8_BYTES) {
             return Some(BOM::Utf8);
         }
-        if eql_ignore_len(bytes, &Self::UTF16_LE_BYTES) {
-            // if (bytes.len > 4 and eqlComptimeIgnoreLen(bytes[2..], utf32_le_bytes[2..]))
-            //   return .utf32_le;
+        if bytes.starts_with(&Self::UTF16_LE_BYTES) {
             return Some(BOM::Utf16Le);
         }
-        // if (eqlComptimeIgnoreLen(bytes, utf16_be_bytes)) return .utf16_be;
-        // if (bytes.len > 4 and eqlComptimeIgnoreLen(bytes, utf32_le_bytes)) return .utf32_le;
         None
     }
 
@@ -604,17 +581,14 @@ impl BOM {
         }
     }
 
-    pub fn get_header(self) -> &'static [u8] {
+    pub(crate) fn get_header(self) -> &'static [u8] {
         match self {
             BOM::Utf8 => &Self::UTF8_BYTES,
             BOM::Utf16Le => &Self::UTF16_LE_BYTES,
-            BOM::Utf16Be => &Self::UTF16_BE_BYTES,
-            BOM::Utf32Le => &Self::UTF32_LE_BYTES,
-            BOM::Utf32Be => &Self::UTF32_BE_BYTES,
         }
     }
 
-    pub fn length(self) -> usize {
+    pub(crate) fn length(self) -> usize {
         self.get_header().len()
     }
 
@@ -622,9 +596,6 @@ impl BOM {
         match self {
             BOM::Utf8 => "utf8",
             BOM::Utf16Le => "utf16_le",
-            BOM::Utf16Be => "utf16_be",
-            BOM::Utf32Le => "utf32_le",
-            BOM::Utf32Be => "utf32_be",
         }
     }
 
@@ -638,60 +609,19 @@ impl BOM {
             }
             BOM::Utf16Le => {
                 // `trimmed_bytes` is `&[u8]` at offset 2 of a `Vec<u8>`; alignment is
-                // not guaranteed ≥ 2, so casting to `&[u16]` (the Zig `@alignCast`
-                // port) is UB. Route through the byte-level helper which copies into
-                // an aligned `Vec<u16>` first.
+                // not guaranteed ≥ 2, so casting to `&[u16]` is UB. Route through
+                // the byte-level helper which copies into an aligned `Vec<u16>` first.
                 let trimmed_bytes = &bytes[Self::UTF16_LE_BYTES.len()..];
-                let out = crate::strings::to_utf8_alloc_from_le_bytes(trimmed_bytes);
+                let out = crate::strings_impl::to_utf8_alloc_from_le_bytes(trimmed_bytes);
                 drop(bytes);
                 out
-            }
-            _ => {
-                // TODO: this needs to re-encode, for now we just remove the BOM
-                crate::vec::drain_front(&mut bytes, self.get_header().len());
-                bytes
-            }
-        }
-    }
-
-    /// This is required for fs.zig's `use_shared_buffer` flag. we cannot free that pointer.
-    /// The returned slice will always point to the base of the input.
-    ///
-    /// Requires an arraylist in case it must be grown.
-    pub fn remove_and_convert_to_utf8_without_dealloc<'a>(self, list: &'a mut Vec<u8>) -> &'a [u8] {
-        match self {
-            BOM::Utf8 => {
-                let n = Self::UTF8_BYTES.len();
-                let len = list.len();
-                list.copy_within(n.., 0);
-                // PORT NOTE: Zig returned a subslice without truncating; we mirror by returning a slice.
-                &list[..len - n]
-            }
-            BOM::Utf16Le => {
-                // See `remove_and_convert_to_utf8_and_free` — `&list[2..]` has no
-                // u16-alignment guarantee, so use the byte-level transcode helper.
-                let out = crate::strings::to_utf8_alloc_from_le_bytes(
-                    &list[Self::UTF16_LE_BYTES.len()..],
-                );
-                list.clear();
-                list.extend_from_slice(&out);
-                // TODO(port): Zig returned `out` (the new alloc); returning list slice instead to honor
-                // "always points to the base of the input" doc comment.
-                &list[..]
-            }
-            _ => {
-                // TODO: this needs to re-encode, for now we just remove the BOM
-                let n = self.get_header().len();
-                let len = list.len();
-                list.copy_within(n.., 0);
-                &list[..len - n]
             }
         }
     }
 }
 
 // https://github.com/WebKit/WebKit/blob/443e796d1538654c34f2690e39600c70c8052b63/Source/WebCore/PAL/pal/text/TextCodecUTF8.cpp#L69
-pub(super) fn non_ascii_sequence_length(first_byte: u8) -> U3Fast {
+fn non_ascii_sequence_length(first_byte: u8) -> U3Fast {
     match first_byte {
         0..=193 => 0,
         194..=223 => 2,
@@ -711,40 +641,124 @@ pub enum ToUTF16Error {
 
 crate::oom_from_alloc!(ToUTF16Error);
 
-// TODO(port): move to *_jsc — `TestingAPIs` re-exported from bun_string_jsc.
-// pub const TestingAPIs = @import("../../jsc/bun_string_jsc.zig").UnicodeTestingAPIs;
+/// UTF-8 text in the narrowest form a JS string can hold it in.
+pub enum DecodedUtf8 {
+    /// The input is its own Latin-1 form.
+    Ascii,
+    Latin1(Vec<u8>),
+    Utf16(Vec<u16>),
+}
 
-pub fn to_utf16_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH: bool>(
+/// `None` unless `bytes` is valid UTF-8 without a code point above U+00FF, and there is memory for the result.
+#[inline(always)]
+pub(super) fn utf8_to_latin1(bytes: &[u8], first_non_ascii_idx: usize) -> Option<Vec<u8>> {
+    debug_assert!(bytes[..first_non_ascii_idx].is_ascii());
+    match bytes.get(first_non_ascii_idx) {
+        // `None` if the caller has cut the lead byte off.
+        None | Some(0xC2 | 0xC3) => non_ascii_utf8_to_latin1(bytes, first_non_ascii_idx),
+        Some(_) => None,
+    }
+}
+
+#[inline(never)]
+fn non_ascii_utf8_to_latin1(bytes: &[u8], first_non_ascii_idx: usize) -> Option<Vec<u8>> {
+    const FIRST_LEAD_BYTE_ABOVE_LATIN1: u8 = 0xC4;
+    /// Up to here a loop is faster than the calls of simdutf.
+    const MAX_SHORT: usize = 64;
+    let fits =
+        |chunk: &[u8]| chunk.iter().fold(0u8, |a, &b| a.max(b)) < FIRST_LEAD_BYTE_ABOVE_LATIN1;
+    let (ascii, rest) = bytes.split_at(first_non_ascii_idx);
+    if !rest.chunks(256).all(fits) {
+        return None;
+    }
+    let mut out = Vec::new();
+    if rest.len() <= MAX_SHORT {
+        let mut decoded = [0u8; MAX_SHORT];
+        let mut len = 0;
+        let mut at = 0;
+        while at < rest.len() {
+            if let Some(word) = rest[at..].first_chunk::<8>()
+                && u64::from_ne_bytes(*word) & 0x8080_8080_8080_8080 == 0
+            {
+                decoded[len..len + 8].copy_from_slice(word);
+                at += 8;
+                len += 8;
+                continue;
+            }
+            let byte = rest[at];
+            at += 1;
+            decoded[len] = if byte < 0x80 {
+                byte
+            } else {
+                let next = rest.get(at).copied().unwrap_or(0);
+                if byte < 0xC2 || next & 0xC0 != 0x80 {
+                    return None;
+                }
+                at += 1;
+                (byte << 6) | (next & 0x3F)
+            };
+            len += 1;
+        }
+        out.try_reserve_exact(ascii.len() + len).ok()?;
+        out.extend_from_slice(ascii);
+        out.extend_from_slice(&decoded[..len]);
+        return Some(out);
+    }
+    let input = WithUtf16Len::utf8(rest);
+    out.try_reserve_exact(ascii.len() + input.utf16_len())
+        .ok()?;
+    out.extend_from_slice(ascii);
+    crate::vec::append_with(&mut out, usize::MAX, |out| {
+        simdutf::convert::utf8::to::latin1_with_errors(input, out)
+    })
+    .is_successful()
+    .then_some(out)
+}
+
+pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH: bool>(
     bytes: &[u8],
-) -> Result<Option<(Vec<u16>, [u8; 3], u8)>, ToUTF16Error> {
-    let Some(first_non_ascii_idx) = first_non_ascii(bytes) else {
-        return Ok(None);
+) -> Result<(DecodedUtf8, [u8; 3], u8), ToUTF16Error> {
+    let Some(first_non_ascii_idx) = super::first_non_ascii_usize(bytes) else {
+        return Ok((DecodedUtf8::Ascii, [0; 3], 0));
     };
-    let first_non_ascii_idx = first_non_ascii_idx as usize;
+    let (whole, buffered, buffered_len) = match bytes {
+        [whole @ .., lead @ (0xC2 | 0xC3)] if !FLUSH => (whole, [*lead, 0, 0], 1),
+        _ => (bytes, [0; 3], 0),
+    };
+    if let Some(latin1) = utf8_to_latin1(whole, first_non_ascii_idx) {
+        return Ok((DecodedUtf8::Latin1(latin1), buffered, buffered_len));
+    }
 
     let mut output: Vec<u16> = if crate::FeatureFlags::USE_SIMDUTF {
         'output: {
-            let out_length = simdutf::length::utf16::from::utf8(bytes);
+            let input = WithUtf16Len::utf8(bytes);
+            let out_length = input.utf16_len();
 
             if out_length == 0 {
                 break 'output Vec::new();
             }
 
-            let mut out = vec![0u16; out_length];
-
-            let res = simdutf::convert::utf8::to::utf16::with_errors::le(bytes, &mut out);
-            if res.status == simdutf::Status::SUCCESS {
+            let mut out: Vec<u16> = Vec::new();
+            out.try_reserve_exact(out_length)
+                .map_err(|_| ToUTF16Error::OutOfMemory)?;
+            let res = crate::vec::append_with(&mut out, usize::MAX, |out| {
+                simdutf::convert::utf8::to::utf16::with_errors::le(input, out)
+            });
+            if res.is_successful() {
                 crate::scoped_log!(
                     strings,
                     "toUTF16 {} UTF8 -> {} UTF16",
                     bytes.len(),
                     out_length
                 );
-                return Ok(Some((out, [0; 3], 0)));
+                return Ok((DecodedUtf8::Utf16(out), [0; 3], 0));
             }
 
-            // `out` was `vec![0u16; out_length]`; `first_non_ascii_idx <= out.len()`.
-            out.truncate(first_non_ascii_idx);
+            // SAFETY: simdutf converts sequentially and the first error is at or
+            // after the first non-ASCII byte, so the leading `first_non_ascii_idx`
+            // code units (one per ASCII prefix byte, `<= out_length`) are
+            // initialised; keep exactly those.
+            unsafe { out.set_len(first_non_ascii_idx) };
             break 'output out;
         }
     } else {
@@ -758,12 +772,17 @@ pub fn to_utf16_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH: b
         0
     };
     let mut remaining = &bytes[start..];
+    // The replacement decode emits at most one code unit per consumed byte, so
+    // `remaining.len()` bounds the tail's growth (the bound `to_utf16_alloc`'s
+    // slow path reserves too); the appends below stay inside this reservation.
+    output
+        .try_reserve(remaining.len())
+        .map_err(|_| ToUTF16Error::OutOfMemory)?;
 
     let mut non_ascii: Option<u32> = Some(0);
     while let Some(i) = non_ascii {
         let i = i as usize;
         {
-            output.reserve(i + 2); // +2 for UTF16 codepoint
             append_u8_as_u16(&mut output, &remaining[..i]);
             remaining = &remaining[i..];
         }
@@ -792,11 +811,11 @@ pub fn to_utf16_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH: b
                     3 => [remaining[0], remaining[1], remaining[2]],
                     _ => unreachable!(),
                 };
-                return Ok(Some((
-                    output,
+                return Ok((
+                    DecodedUtf8::Utf16(output),
                     buffered,
                     u8::try_from(remaining.len()).expect("int cast"),
-                )));
+                ));
             }
         }
 
@@ -810,14 +829,12 @@ pub fn to_utf16_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH: b
         remaining = &remaining[(converted.len as usize).max(1)..];
 
         // #define U16_LENGTH(c) ((uint32_t)(c)<=0xffff ? 1 : 2)
-        push_codepoint_utf16(&mut output, converted.code_point); // PERF(port): was assume_capacity
+        push_codepoint_utf16(&mut output, converted.code_point);
 
         non_ascii = first_non_ascii(remaining);
     }
 
     if !remaining.is_empty() {
-        let need = output.len() + remaining.len();
-        output.reserve_exact(need.saturating_sub(output.len()));
         append_u8_as_u16(&mut output, remaining);
     }
 
@@ -827,7 +844,7 @@ pub fn to_utf16_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH: b
         bytes.len(),
         output.len()
     );
-    Ok(Some((output, [0; 3], 0)))
+    Ok((DecodedUtf8::Utf16(output), [0; 3], 0))
 }
 
 #[inline]
@@ -890,8 +907,8 @@ pub fn utf16_codepoint(input: &[u16]) -> UTF16Replacement {
                 ..Default::default()
             };
         }
-        // PORT NOTE (unicode.zig:1378): Zig falls through with len=2 even when input[1]
-        // is not a trail surrogate; preserve that iteration behaviour.
+        // Falls through with len=2 even when input[1] is not a trail
+        // surrogate; callers depend on that iteration behaviour.
         UTF16Replacement {
             len: 2,
             code_point: u16_get_supplementary(c0, input[1]),
@@ -912,49 +929,13 @@ pub fn utf16_codepoint(input: &[u16]) -> UTF16Replacement {
     }
 }
 
-/// Zig: `pub fn toUTF16Literal(comptime str) [:0]const u16` → use `$crate::w!("...")` macro.
-#[macro_export]
-macro_rules! to_utf16_literal {
-    ($s:literal) => {
-        $crate::w!($s)
-    };
-}
-
-/// Zig: `pub fn literal(comptime T, comptime str) *const [N:0]T`.
-/// In Rust: `b"..."` for u8, `$crate::w!("...")` for u16. No runtime fn possible.
-// TODO(port): callers should use byte/wide literals directly; this is a stub for diff parity.
-#[macro_export]
-macro_rules! literal {
-    (u8, $s:literal) => {
-        concat!($s, "\0").as_bytes()
-    };
-    (u16, $s:literal) => {
-        $crate::w!($s)
-    };
-}
-
-// `literalLength` is comptime-only and folded into the macros above.
-
-pub(super) use crate::strings::push_codepoint_utf16;
+pub(super) use crate::strings_impl::push_codepoint_utf16;
 
 // `unreachable_pub`: these are re-exported externally via the parent's
 // `pub use unicode_draft::{… u16_is_lead, u16_is_trail …}`; the lint does not
 // trace that multi-hop re-export, so the `pub` is required here.
-use crate::strings::u16_get_supplementary;
-pub use crate::strings::{u16_is_lead, u16_is_trail};
-
-pub fn convert_utf8_to_utf16_in_buffer_z<'a>(buf: &'a mut [u16], input: &[u8]) -> &'a WStr {
-    // Checked conversion (see `try_convert_utf8_to_utf16_in_buffer`): the
-    // NUL reserves one slot, and over-long input fails safe to "" — which
-    // the consuming syscall rejects — instead of letting simdutf (which
-    // never bounds-checks its output) write past `buf`.
-    let cap = buf.len().saturating_sub(1);
-    let len = crate::string::immutable::try_convert_utf8_to_utf16_in_buffer(&mut buf[..cap], input)
-        .map(|converted| converted.len())
-        .unwrap_or(0);
-    buf[len] = 0;
-    wstr_in_buf(buf, len)
-}
+use crate::strings_impl::u16_get_supplementary;
+pub use crate::strings_impl::{u16_is_lead, u16_is_trail};
 
 #[rustfmt::skip]
 static CP1252_TO_UTF16_CONVERSION_TABLE: [u16; 256] = [
@@ -992,48 +973,14 @@ static CP1252_TO_UTF16_CONVERSION_TABLE: [u16; 256] = [
     0x00F8, 0x00F9, 0x00FA, 0x00FB, 0x00FC, 0x00FD, 0x00FE, 0x00FF, // F8-FF
 ];
 
-pub(super) fn cp1252_to_codepoint_bytes_assume_not_ascii16(char: u32) -> u16 {
+fn cp1252_to_codepoint_bytes_assume_not_ascii16(char: u32) -> u16 {
     CP1252_TO_UTF16_CONVERSION_TABLE[(char as u8) as usize]
 }
 
 // `copy_utf16_into_utf8` (the non-generic wrapper) lives canonically in
-// `crate::strings`; re-exported at `crate::string::immutable` (line ~391). The
+// `crate::strings_impl`; re-exported at `crate::string::immutable`. The
 // `_impl<const ALLOW_TRUNCATED>` variant below is what hot paths
 // (encoding.rs, Sink.rs, websocket_client.rs) call directly.
-
-/// See comment on `copy_utf16_into_utf8_with_buffer_impl` on what `allow_truncated_utf8_sequence` should do
-pub fn copy_utf16_into_utf8_impl<const ALLOW_TRUNCATED_UTF8_SEQUENCE: bool>(
-    buf: &mut [u8],
-    utf16: &[u16],
-) -> EncodeIntoResult {
-    if crate::FeatureFlags::USE_SIMDUTF {
-        if utf16.is_empty() {
-            return EncodeIntoResult {
-                read: 0,
-                written: 0,
-            };
-        }
-        let trimmed = simdutf::trim::utf16(utf16);
-        if trimmed.is_empty() {
-            return EncodeIntoResult {
-                read: 0,
-                written: 0,
-            };
-        }
-
-        let out_len = if buf.len() <= (trimmed.len() * 3 + 2) {
-            simdutf::length::utf8::from::utf16::le(trimmed)
-        } else {
-            buf.len()
-        };
-
-        return copy_utf16_into_utf8_with_buffer_impl::<ALLOW_TRUNCATED_UTF8_SEQUENCE>(
-            buf, utf16, out_len,
-        );
-    }
-
-    copy_utf16_into_utf8_with_buffer_impl::<ALLOW_TRUNCATED_UTF8_SEQUENCE>(buf, utf16, utf16.len())
-}
 
 /// Q: What does the `allow_truncated_utf8_sequence` parameter do?
 /// A: If the output buffer can't fit everything, this function will write
@@ -1050,28 +997,41 @@ pub fn copy_utf16_into_utf8_impl<const ALLOW_TRUNCATED_UTF8_SEQUENCE: bool>(
 /// buffer.fill("Ȣ");
 /// expect(buffer[0]).toBe(0xc8);
 /// ```
-pub(super) fn copy_utf16_into_utf8_with_buffer_impl<const ALLOW_TRUNCATED_UTF8_SEQUENCE: bool>(
+pub fn copy_utf16_into_utf8_impl<const ALLOW_TRUNCATED_UTF8_SEQUENCE: bool>(
     buf: &mut [u8],
     utf16: &[u16],
-    out_len: usize,
 ) -> EncodeIntoResult {
+    if utf16.is_empty() {
+        return EncodeIntoResult {
+            read: 0,
+            written: 0,
+        };
+    }
+
+    let utf16 = crate::strings_impl::utf16_within_reach(utf16, buf);
     let buf_total = buf.len();
     let mut remaining: &mut [u8] = buf;
     let mut utf16_remaining = utf16;
     let mut ended_on_non_ascii = false;
 
-    'brk: {
-        if crate::FeatureFlags::USE_SIMDUTF {
-            crate::scoped_log!(strings, "UTF16 {} -> UTF8 {}", utf16.len(), out_len);
-            if remaining.len() >= out_len {
-                let result = simdutf::convert::utf16::to::utf8::with_errors::le(utf16, remaining);
-                if result.status == simdutf::Status::SURROGATE {
-                    break 'brk;
-                }
-
+    if crate::FeatureFlags::USE_SIMDUTF {
+        let input = WithUtf8Len::utf16_worst_case(utf16, buf_total)
+            .unwrap_or_else(|| WithUtf8Len::utf16(utf16));
+        crate::scoped_log!(
+            strings,
+            "UTF16 {} -> UTF8 {}",
+            utf16.len(),
+            input.utf8_len()
+        );
+        if input.utf8_len() <= buf_total {
+            let result = simdutf::convert::utf16::to::utf8::with_errors::le(
+                input,
+                BorrowedBuf::from(&mut *remaining).unfilled(),
+            );
+            if result.is_successful() {
                 return EncodeIntoResult {
-                    read: utf16.len() as u32,
-                    written: result.count as u32,
+                    read: utf16.len(),
+                    written: result.count,
                 };
             }
         }
@@ -1154,12 +1114,11 @@ pub(super) fn copy_utf16_into_utf8_with_buffer_impl<const ALLOW_TRUNCATED_UTF8_S
         }
 
         utf16_remaining = &utf16_remaining[replacement.len as usize..];
-        // Zig does `remaining.ptr[0..4]` (a raw *[4]u8 with no bounds claim) and
-        // encodeWTF8RuneT only writes `width` bytes. In Rust, materializing
+        // `encode_wtf8_rune` only writes `width` bytes, but materializing
         // `&mut [u8; 4]` would assert 4 valid bytes even when remaining.len() < 4,
         // so encode into a stack buffer and copy the `width` bytes that were written.
         let mut four = [0u8; 4];
-        let _ = crate::strings::encode_wtf8_rune(&mut four, replacement.code_point);
+        let _ = crate::strings_impl::encode_wtf8_rune(&mut four, replacement.code_point);
         remaining[..width].copy_from_slice(&four[..width]);
         remaining = &mut remaining[width..];
     }
@@ -1172,8 +1131,8 @@ pub(super) fn copy_utf16_into_utf8_with_buffer_impl<const ALLOW_TRUNCATED_UTF8_S
     }
 
     EncodeIntoResult {
-        read: (utf16.len() - utf16_remaining.len()) as u32,
-        written: (buf_total - remaining.len()) as u32,
+        read: utf16.len() - utf16_remaining.len(),
+        written: buf_total - remaining.len(),
     }
 }
 
@@ -1191,9 +1150,8 @@ pub fn element_length_utf8_into_utf16(utf8: &[u8]) -> usize {
 
         utf8_remaining = &utf8_remaining[i..];
 
-        // PORT NOTE: Zig calls `utf16Codepoint` (which takes []const u16) on a []const u8 here —
-        // preserved as a TODO; this branch is dead when use_simdutf is true.
-        // TODO(port): dead non-simdutf path passes wrong slice type in Zig source
+        // Deliberate quirk: `utf16_codepoint` (which takes u16 units) is applied to
+        // raw u8 bytes here. This branch is dead when USE_SIMDUTF is true.
         let replacement = {
             let n = utf8_remaining.len() / 2;
             if n == 0 {
@@ -1240,6 +1198,15 @@ pub fn wtf8_sequence(code_point: u32) -> [u8; 4] {
             (0x80 | (code_point & 0x3f)) as u8,
         ],
     }
+}
+
+/// Append `cp` to `buf` as 1 to 4 bytes of WTF-8. Lone-surrogate code points pass through as the
+/// three bytes that they would have in UTF-8.
+#[inline]
+pub fn push_codepoint_wtf8(buf: &mut Vec<u8>, cp: u32) {
+    let mut bytes = [0u8; 4];
+    let len = crate::strings_impl::encode_wtf8_rune(&mut bytes, cp);
+    buf.extend_from_slice(&bytes[..len]);
 }
 
 /// Convert potentially ill-formed UTF-8 or UTF-16 bytes to a Unicode Codepoint.
@@ -1298,5 +1265,3 @@ pub fn decode_wtf8_rune_t_multibyte<T: CodePointZero>(p: [u8; 4], len: U3Fast, z
 }
 
 // `from_u32_const` folded into `CodePointZero` trait above.
-
-// ported from: src/string/immutable/unicode.zig

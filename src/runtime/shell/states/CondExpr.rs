@@ -1,19 +1,22 @@
 //! https://www.gnu.org/software/bash/manual/bash.html#Bash-Conditional-Expressions
 
+use crate::node::fs::stat_embedded_shell_operand;
 use crate::shell::ExitCode;
 use crate::shell::ast;
-use crate::shell::interpreter::{Interpreter, Node, NodeId, ShellExecEnv, StateKind, log};
+use crate::shell::dispatch_tasks::ShellCondExprStatTask;
+use crate::shell::interpreter::{Interpreter, Node, NodeId, PoolTask, ShellTask, ShellWork};
 use crate::shell::io::IO;
-use crate::shell::states::base::Base;
-use crate::shell::states::expansion::{Expansion, ExpansionOpts};
+use crate::shell::states::base::{Base, Env};
+use crate::shell::states::expansion::Expansion;
 use crate::shell::yield_::Yield;
 
-pub struct CondExpr {
-    pub base: Base,
+pub(crate) struct CondExpr {
+    pub(crate) base: Base,
     pub node: bun_ptr::BackRef<ast::CondExpr>,
-    pub io: IO,
-    pub state: CondExprState,
+    pub(crate) io: IO,
+    pub(crate) state: CondExprState,
     pub args: Vec<Vec<u8>>,
+    shell: Env,
 }
 
 #[derive(Default, strum::IntoStaticStr)]
@@ -25,19 +28,19 @@ pub enum CondExprState {
     },
     WaitingStat,
     WaitingWriteErr,
-    Done,
 }
 
 impl CondExpr {
     pub(crate) fn init(
         interp: &Interpreter,
-        shell: *mut ShellExecEnv,
+        shell: Env,
         node: &ast::CondExpr,
         parent: NodeId,
         io: IO,
     ) -> NodeId {
         interp.alloc_node(Node::CondExpr(CondExpr {
-            base: Base::new(StateKind::Condexpr, parent, shell),
+            base: Base::new(parent),
+            shell,
             node: bun_ptr::BackRef::new(node),
             io,
             state: CondExprState::Idle,
@@ -50,12 +53,11 @@ impl CondExpr {
     }
 
     pub(crate) fn next(interp: &Interpreter, this: NodeId) -> Yield {
-        // Spec: CondExpr.zig `next()` — expand each arg via Expansion, then
-        // evaluate the operator.
+        // Expand each arg via Expansion, then evaluate the operator.
         loop {
             let (shell, node) = {
                 let me = interp.as_condexpr(this);
-                (me.base.shell, me.node)
+                (me.shell.as_ptr(), me.node)
             };
             let n = node.get();
             match interp.as_condexpr(this).state {
@@ -64,42 +66,26 @@ impl CondExpr {
                     continue;
                 }
                 CondExprState::ExpandingArgs { idx } => {
-                    if (idx as usize) >= n.args.len() {
+                    let Some(atom) = n.args.slice().get(idx as usize) else {
                         return Self::command_impl_start(interp, this, n.op);
-                    }
-                    let atom: *const ast::Atom = n.args.get_const(idx as usize);
-                    let io = interp.as_condexpr(this).io.clone();
-                    let child = Expansion::init(
-                        interp,
-                        shell,
-                        atom,
-                        this,
-                        io,
-                        ExpansionOpts {
-                            for_spawn: false,
-                            single: true,
-                        },
-                    );
+                    };
+                    let child = Expansion::init(interp, shell, atom, this, false);
                     return Expansion::start(interp, child);
                 }
                 CondExprState::WaitingStat => return Yield::suspended(),
                 CondExprState::WaitingWriteErr => return Yield::suspended(),
-                CondExprState::Done => {
-                    let parent = interp.as_condexpr(this).base.parent;
-                    return interp.child_done(parent, this, 0);
-                }
             }
         }
     }
 
-    /// Spec: CondExpr.zig `commandImplStart`. Evaluates the operator against
+    /// Evaluates the operator against
     /// the expanded `args` and returns the resulting exit code.
     fn command_impl_start(interp: &Interpreter, this: NodeId, op: ast::CondExprOp) -> Yield {
         use ast::CondExprOp as Op;
         let parent = interp.as_condexpr(this).base.parent;
         match op {
             Op::DashC | Op::DashD | Op::DashF => {
-                // Spec: empty expansion or empty path → exit 1 (bash always
+                // Empty expansion or empty path → exit 1 (bash always
                 // gives 1; Windows `stat("")` can succeed and return cwd's
                 // stat, so the empty-path check must be explicit).
                 let path_empty = {
@@ -109,36 +95,19 @@ impl CondExpr {
                 if path_empty {
                     return interp.child_done(parent, this, 1);
                 }
-                // PORT NOTE: spec posts a `ShellCondExprStatTask` to the
-                // thread pool then resumes via `.stat_complete`. The async
-                // task plumbing isn't wired into the NodeId trampoline yet,
-                // so call `shell_statat` synchronously and evaluate inline.
-                // TODO(port): route through ShellCondExprStatTask once
-                // ShellTask scheduling is un-gated.
+                // Post a
+                // `ShellCondExprStatTask` to the thread pool; the result comes
+                // back on the main thread via `on_stat_task_done`.
                 let (cwd_fd, mut path) = {
                     let me = interp.as_condexpr(this);
-                    let cwd_fd = me.base.shell().cwd_fd;
+                    let cwd_fd = me.shell.cwd_fd.fd();
                     (cwd_fd, me.args[0].clone())
                 };
                 if path.last() != Some(&0) {
                     path.push(0);
                 }
-                let z = bun_core::ZStr::from_buf(&path, path.len() - 1);
-                let stat = crate::shell::interpreter::shell_statat(cwd_fd, z);
-                let exit = match stat {
-                    Err(_) => 1, // Spec: "bash always gives exit code 1".
-                    Ok(st) => {
-                        let mode = st.st_mode as _;
-                        let ok = match op {
-                            Op::DashF => bun_sys::S::ISREG(mode),
-                            Op::DashD => bun_sys::S::ISDIR(mode),
-                            Op::DashC => bun_sys::S::ISCHR(mode),
-                            _ => unreachable!(),
-                        };
-                        if ok { 0 } else { 1 }
-                    }
-                };
-                interp.child_done(parent, this, exit)
+                interp.as_condexpr_mut(this).state = CondExprState::WaitingStat;
+                Self::do_stat(interp, this, cwd_fd, path)
             }
             Op::DashZ => {
                 let exit = {
@@ -184,13 +153,15 @@ impl CondExpr {
                     !ast::CondExprOp::is_supported(op),
                     "supported CondExprOp not handled in command_impl_start"
                 );
-                // Spec: unsupported op is unreachable (parser rejects it).
+                // Unsupported op is unreachable (parser rejects it).
                 interp.child_done(parent, this, 1)
             }
         }
     }
 
-    /// Spec: CondExpr.zig `onIOWriterChunk` (lines 267-279).
+    /// IOWriter completion callback for the error message written in
+    /// `WaitingWriteErr`: on write failure finish with the errno as the exit
+    /// code, otherwise finish with exit code 1.
     pub(crate) fn on_io_writer_chunk(
         interp: &Interpreter,
         this: NodeId,
@@ -199,8 +170,7 @@ impl CondExpr {
     ) -> Yield {
         let parent = interp.as_condexpr(this).base.parent;
         if let Some(e) = err {
-            // Spec: `@intFromEnum(err.?.getErrno())` — recover the positive
-            // errno (`to_shell_system_error` negated it).
+            // Recover the positive errno (`to_shell_system_error` negated it).
             let exit_code: ExitCode = e.errno.unsigned_abs() as ExitCode;
             return interp.child_done(parent, this, exit_code);
         }
@@ -216,25 +186,29 @@ impl CondExpr {
         )
     }
 
-    /// Spec: CondExpr.zig `onStatTaskComplete`. Main-thread re-entry for the
+    /// Main-thread re-entry for the
     /// off-thread `stat`/`lstat` posted by a unary file-test operator.
-    pub(crate) fn on_stat_task_done(
+    fn on_stat_task_done(
         interp: &Interpreter,
         this: NodeId,
         stat: &bun_sys::Result<bun_sys::Stat>,
         path: &[u8],
-    ) {
-        // Spec: CondExpr.zig `onStatTaskComplete` + `.stat_complete` arm of
-        // `next()` — evaluate `op` against the stat result.
-        let _ = path;
+    ) -> Yield {
+        // Evaluate `op` against the stat result.
         debug_assert!(matches!(
             interp.as_condexpr(this).state,
             CondExprState::WaitingStat
         ));
         let op = interp.as_condexpr(this).node.op;
-        let exit = match stat {
-            Err(_) => 1,
-            Ok(st) => {
+        let cwd = interp.as_condexpr(this).shell.cwd();
+        let operand = path.strip_suffix(b"\0").unwrap_or(path);
+        let embedded = match stat {
+            Err(_) => stat_embedded_shell_operand(cwd, operand),
+            Ok(_) => None,
+        };
+        let exit = match stat.as_ref().ok().or(embedded.as_ref()) {
+            None => 1,
+            Some(st) => {
                 let mode = st.st_mode as _;
                 let ok = match op {
                     ast::CondExprOp::DashF => bun_sys::S::ISREG(mode),
@@ -248,7 +222,7 @@ impl CondExpr {
             }
         };
         let parent = interp.as_condexpr(this).base.parent;
-        interp.child_done(parent, this, exit).run(interp);
+        interp.child_done(parent, this, exit)
     }
 
     pub(crate) fn child_done(
@@ -258,13 +232,20 @@ impl CondExpr {
         exit_code: ExitCode,
     ) -> Yield {
         // Child is always an Expansion that produced one arg.
-        // Spec: CondExpr.zig `childDone` — on nonzero, write the failing
-        // error and finish; otherwise collect the expanded word and advance.
+        // On nonzero exit, write the failing error and finish; otherwise
+        // collect the expanded word and advance.
         if exit_code != 0 {
-            // TODO(port): writeFailingError("{f}\n", err) — IOWriter path.
+            // Pull the expansion error out before deiniting the child, then
+            // write the failing error.
+            let err = Expansion::take_err(interp, child);
             interp.deinit_node(child);
+            if let Some(err) = err {
+                return Self::write_failing_error(interp, this, format_args!("{}\n", err));
+            }
+            // Defensive fallback — finish via `writeFailingError` with exit 1.
+            debug_assert!(interp.failed(), "Expansion child failed without an error");
             let parent = interp.as_condexpr(this).base.parent;
-            return interp.child_done(parent, this, exit_code);
+            return interp.child_done(parent, this, 1);
         }
         let out = Expansion::take_out(interp, child);
         interp.deinit_node(child);
@@ -278,12 +259,63 @@ impl CondExpr {
         Yield::Next(this)
     }
 
-    pub(crate) fn deinit(interp: &Interpreter, this: NodeId) {
-        log!("CondExpr {} deinit", this);
+    /// `path` is NUL-terminated by the caller.
+    fn do_stat(interp: &Interpreter, this: NodeId, cwd_fd: bun_sys::Fd, path: Vec<u8>) -> Yield {
+        debug_assert!(path.last() == Some(&0));
+        let task = ShellCondExprStatTask {
+            cond: this,
+            // Overwritten by `run_from_thread_pool`.
+            stat: Err(Default::default()),
+            path,
+            cwd_fd,
+        };
+        PoolTask::schedule(interp, task);
+        Yield::suspended()
+    }
+
+    /// Same shape as `Builtin::cmd_write_failing_error`: `.fd` stderr
+    /// enqueues an async
+    /// write and parks in `WaitingWriteErr` (resumed by
+    /// `on_io_writer_chunk`); otherwise append to the captured stderr buffer
+    /// and finish with exit 1.
+    fn write_failing_error(
+        interp: &Interpreter,
+        this: NodeId,
+        args: core::fmt::Arguments<'_>,
+    ) -> Yield {
+        use crate::shell::io::OutKind;
+        use crate::shell::io_writer;
+        use std::io::Write as _;
+        let mut buf = Vec::new();
+        let _ = buf.write_fmt(args);
         let me = interp.as_condexpr_mut(this);
-        me.args.clear();
-        me.base.end_scope();
+        if let OutKind::Fd(fd) = &me.io.stderr {
+            me.state = CondExprState::WaitingWriteErr;
+            let child = io_writer::ChildPtr::new(this, io_writer::WriterTag::CondExpr);
+            return fd.writer.enqueue(child, fd.captured, &buf);
+        }
+        // No-IO path: append to the shell env's captured stderr and finish
+        // synchronously with exit 1 (matches `on_io_writer_chunk`).
+        if let OutKind::Pipe = &interp.as_condexpr(this).io.stderr {
+            // SAFETY: single trampoline frame; no other borrow of the env's
+            // (or its parent's) stderr buffer is live.
+            let stderr = unsafe { interp.as_condexpr_mut(this).shell.buffered_stderr_mut() };
+            stderr.extend_from_slice(&buf);
+        }
+        let parent = interp.as_condexpr(this).base.parent;
+        interp.child_done(parent, this, 1)
     }
 }
 
-// ported from: src/shell/states/CondExpr.zig
+impl ShellWork for ShellCondExprStatTask {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ShellCondExprStatTask;
+
+    fn run_from_thread_pool(&mut self, _: &ShellTask) {
+        let z = bun_core::ZStr::from_slice_with_nul(&self.path);
+        self.stat = crate::shell::interpreter::shell_statat(self.cwd_fd, z);
+    }
+
+    fn run_from_main_thread(&mut self, interp: &Interpreter) -> Yield {
+        CondExpr::on_stat_task_done(interp, self.cond, &self.stat, &self.path)
+    }
+}

@@ -10,11 +10,10 @@
 //! `SelectorParseErrorKind`, `compute_specificity`, the recursive-descent
 //! `parse_*` functions). `selector.rs` carries the high-level API
 //! (`is_equivalent`/`downlevel_selectors`/`get_prefix`/`is_compatible`) and
-//! the two serializer namespaces (`serialize::*`, `tocss_servo::*`).
+//! the serializer (`serialize::*`).
 //! `builder.rs` carries `SelectorBuilder`.
 //!
-//! The `impl_::Selectors` marker (Rust trait-based reshaping of Zig's
-//! `selector.impl.Selectors.SelectorImpl` type-alias namespace) lives here in
+//! The `impl_::Selectors` marker lives here in
 //! the hub so the parser↔selector cycle has a single anchor; both files reach
 //! it via `bun_css::selector::impl_` / `super::impl_`.
 
@@ -25,9 +24,9 @@ pub mod selector;
 
 pub use parser::{Component, PseudoClass, PseudoElement, Selector, SelectorList};
 
-/// Our implementation of the `SelectorImpl` interface — the Rust-shaped
-/// equivalent of Zig's `selector.impl.Selectors`. Defined in the hub (not in
-/// `selector.rs`) to break the parser↔selector dependency cycle: `parser.rs`
+/// Our implementation of the `SelectorImpl` interface. Defined in the hub
+/// (not in `selector.rs`) to break the parser↔selector dependency cycle:
+/// `parser.rs`
 /// needs `impl_::Selectors` to instantiate `Component`/`Selector`/
 /// `SelectorList`, and `selector.rs` needs those instantiations.
 pub mod impl_ {
@@ -40,20 +39,16 @@ pub mod impl_ {
     #[derive(Debug, Clone, Copy)]
     pub struct Selectors;
 
-    impl super::parser::SelectorImpl for Selectors {
-        type ExtraMatchingData = ();
-        type AttrValue = CssString;
-        type Identifier = Ident;
+    impl<'bump> super::parser::SelectorImpl<'bump> for Selectors {
+        type AttrValue = CssString<'bump>;
+        type Identifier = Ident<'bump>;
         /// An identifier which could be a local name for use in CSS modules
-        type LocalIdentifier = IdentOrRef;
-        type LocalName = Ident;
-        type NamespacePrefix = Ident;
-        // TODO(port): lifetime — Zig `[]const u8` type alias borrowing input.
-        type NamespaceUrl = &'static [u8];
-        type BorrowedNamespaceUrl = &'static [u8];
-        type BorrowedLocalName = Ident;
-        type NonTSPseudoClass = super::parser::PseudoClass;
-        type PseudoElement = super::parser::PseudoElement;
+        type LocalIdentifier = IdentOrRef<'bump>;
+        type LocalName = Ident<'bump>;
+        type NamespacePrefix = Ident<'bump>;
+        type NamespaceUrl = &'bump [u8];
+        type NonTSPseudoClass = super::parser::PseudoClass<'bump>;
+        type PseudoElement = super::parser::PseudoElement<'bump>;
         type VendorPrefix = VendorPrefix;
     }
 }

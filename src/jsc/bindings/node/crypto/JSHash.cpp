@@ -1,17 +1,20 @@
 #include "JSHash.h"
 #include "CryptoUtil.h"
 #include "BunClientData.h"
+#include "Bindgen/JSBytesView.h"
 #include <JavaScriptCore/ArrayBuffer.h>
 #include <JavaScriptCore/Error.h>
 #include <JavaScriptCore/Exception.h>
 #include <JavaScriptCore/JSArrayBufferView.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSTypedArrays.h>
+#include <JavaScriptCore/StringObject.h>
 #include <JavaScriptCore/ThrowScope.h>
 #include <openssl/evp.h>
 #include <JavaScriptCore/Error.h>
 #include "NodeValidator.h"
 #include <JavaScriptCore/FunctionPrototype.h>
+#include "UpdateWithUTF8.h"
 
 namespace Bun {
 
@@ -36,9 +39,7 @@ void JSHash::destroy(JSC::JSCell* cell)
 
 JSHash::~JSHash()
 {
-    if (m_zigHasher) {
-        ExternZigHash::destroy(m_zigHasher);
-    }
+    OPENSSL_cleanse(m_shortDigest.data(), m_shortDigest.size());
 }
 
 void JSHash::finishCreation(JSC::VM& vm)
@@ -46,18 +47,25 @@ void JSHash::finishCreation(JSC::VM& vm)
     Base::finishCreation(vm);
 }
 
+template<typename Visitor>
+void JSHash::visitChildrenImpl(JSCell* cell, Visitor& visitor)
+{
+    JSHash* thisObject = uncheckedDowncast<JSHash>(cell);
+    ASSERT_GC_OBJECT_INHERITS(thisObject, info());
+    Base::visitChildren(thisObject, visitor);
+
+    visitor.reportExtraMemoryVisited(thisObject->m_sizeForGC);
+}
+
+DEFINE_VISIT_CHILDREN(JSHash);
+
 template<typename, JSC::SubspaceAccess mode>
 JSC::GCClient::IsoSubspace* JSHash::subspaceFor(JSC::VM& vm)
 {
     if constexpr (mode == JSC::SubspaceAccess::Concurrently)
         return nullptr;
 
-    return WebCore::subspaceForImpl<JSHash, WebCore::UseCustomHeapCellType::No>(
-        vm,
-        [](auto& spaces) { return spaces.m_clientSubspaceForJSHash.get(); },
-        [](auto& spaces, auto&& space) { spaces.m_clientSubspaceForJSHash = std::forward<decltype(space)>(space); },
-        [](auto& spaces) { return spaces.m_subspaceForJSHash.get(); },
-        [](auto& spaces, auto&& space) { spaces.m_subspaceForJSHash = std::forward<decltype(space)>(space); });
+    return WebCore::subspaceForImpl<JSHash, WebCore::UseCustomHeapCellType::No>(vm, BUN_SUBSPACE_SLOTS(m_clientSubspaceForJSHash, m_subspaceForJSHash));
 }
 
 JSHash* JSHash::create(JSC::VM& vm, JSC::Structure* structure)
@@ -94,31 +102,42 @@ bool JSHash::init(JSC::JSGlobalObject* globalObject, ThrowScope& scope, const EV
         m_mdLen = xofLen.value();
     }
 
+    m_sizeForGC = sizeof(EVP_MD_CTX) + m_mdLen;
+    globalObject->vm().heap.reportExtraMemoryAllocated(this, m_sizeForGC);
+
     return true;
 }
 
-bool JSHash::initZig(JSGlobalObject* globalObject, ThrowScope& scope, ExternZigHash::Hasher* hasher, std::optional<uint32_t> xofLen)
+bool JSHash::initZig(JSGlobalObject* globalObject, ThrowScope& scope, ExternZigHash::HasherPointer&& hasher, std::optional<uint32_t> xofLen)
 {
-    m_zigHasher = hasher;
-    m_mdLen = ExternZigHash::getDigestSize(hasher);
+    m_zigHasher = WTF::move(hasher);
+    m_mdLen = ExternZigHash::getDigestSize(m_zigHasher.get());
 
     if (m_mdLen == 0) {
         return false;
     }
 
     if (xofLen.has_value() && xofLen.value() != m_mdLen) {
-        if (!ExternZigHash::isXof(hasher)) {
+        if (!ExternZigHash::isXof(m_zigHasher.get())) {
             EVPerr(EVP_F_EVP_DIGESTFINALXOF, EVP_R_NOT_XOF_OR_INVALID_LENGTH);
             return false;
         }
         m_mdLen = xofLen.value();
     }
 
+    m_sizeForGC = m_mdLen;
+    globalObject->vm().heap.reportExtraMemoryAllocated(this, m_sizeForGC);
+
     return true;
 }
 
 bool JSHash::update(std::span<const uint8_t> input)
 {
+    // Empty input succeeds even once digest() freed the state, as in OpenSSL and so Node: https://github.com/openssl/openssl/blob/openssl-3.5.0/crypto/evp/digest.c#L387-L393
+    if (input.empty()) {
+        return true;
+    }
+
     if (m_ctx) {
         ncrypto::Buffer<const void> buffer {
             .data = input.data(),
@@ -129,7 +148,7 @@ bool JSHash::update(std::span<const uint8_t> input)
     }
 
     if (m_zigHasher) {
-        return ExternZigHash::update(m_zigHasher, input);
+        return ExternZigHash::update(m_zigHasher.get(), input);
     }
 
     return false;
@@ -138,8 +157,8 @@ bool JSHash::update(std::span<const uint8_t> input)
 void JSHashPrototype::finishCreation(JSC::VM& vm)
 {
     Base::finishCreation(vm);
-    reifyStaticProperties(vm, JSHash::info(), JSHashPrototypeTableValues, *this);
-    JSC_TO_STRING_TAG_WITHOUT_TRANSITION();
+    Bun::reifyStaticPropertyTable(vm, JSHash::info(), JSHashPrototypeTableValues, *this);
+    Bun::putToStringTagWithoutTransition(vm, this, info());
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsHashProtoFuncUpdate, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
@@ -158,6 +177,10 @@ JSC_DEFINE_HOST_FUNCTION(jsHashProtoFuncUpdate, (JSC::JSGlobalObject * globalObj
 
     // Check if the Hash is already finalized
     if (hash->m_finalized) {
+        // Hash.prototype._transform passes `false`. Node drops a chunk written after digest().
+        if (callFrame->argument(3).isFalse()) {
+            return JSValue::encode(jsUndefined());
+        }
         return Bun::ERR::CRYPTO_HASH_FINALIZED(scope, globalObject);
     }
 
@@ -183,6 +206,13 @@ JSC_DEFINE_HOST_FUNCTION(jsHashProtoFuncUpdate, (JSC::JSGlobalObject * globalObj
         auto inputView = inputString->view(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
 
+        if (encoding == WebCore::BufferEncodingType::utf8) {
+            if (!updateWithUTF8(*hash, inputView)) {
+                return Bun::ERR::CRYPTO_HASH_UPDATE_FAILED(scope, globalObject);
+            }
+            return JSValue::encode(hashWrapper);
+        }
+
         JSValue converted = JSValue::decode(WebCore::constructFromEncoding(globalObject, inputView, encoding));
         RETURN_IF_EXCEPTION(scope, {});
 
@@ -194,9 +224,6 @@ JSC_DEFINE_HOST_FUNCTION(jsHashProtoFuncUpdate, (JSC::JSGlobalObject * globalObj
 
         return JSValue::encode(hashWrapper);
     } else if (auto* view = dynamicDowncast<JSArrayBufferView>(inputValue)) {
-        if (view->isDetached()) [[unlikely]] {
-            return Bun::ERR::INVALID_STATE(scope, globalObject, "Cannot hash a detached buffer"_s);
-        }
         if (!hash->update(view->span())) {
             return Bun::ERR::CRYPTO_HASH_UPDATE_FAILED(scope, globalObject);
         }
@@ -219,8 +246,14 @@ JSC_DEFINE_HOST_FUNCTION(jsHashProtoFuncDigest, (JSC::JSGlobalObject * lexicalGl
         return Bun::ERR::INVALID_THIS(scope, lexicalGlobalObject, "Hash"_s);
     }
 
-    // Check if already finalized
-    if (hash->m_finalized) {
+    // Hash.prototype._flush passes `false`: no finalized check and no finalizing, like Node's _flush: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/crypto/hash.js#L129-L160
+    bool finalize = true;
+    JSValue finalizeValue = callFrame->argument(1);
+    if (finalizeValue.isBoolean()) {
+        finalize = finalizeValue.asBoolean();
+    }
+
+    if (finalize && hash->m_finalized) {
         return Bun::ERR::CRYPTO_HASH_FINALIZED(scope, globalObject);
     }
 
@@ -234,54 +267,162 @@ JSC_DEFINE_HOST_FUNCTION(jsHashProtoFuncDigest, (JSC::JSGlobalObject * lexicalGl
         WTF::String encodingString = encodingValue.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         encoding = parseEnumerationFromString<BufferEncodingType>(encodingString).value_or(BufferEncodingType::buffer);
-        RETURN_IF_EXCEPTION(scope, {});
-    }
-
-    bool finalized = true;
-    JSValue setFinalizedValue = callFrame->argument(1);
-    if (setFinalizedValue.isBoolean()) {
-        finalized = setFinalizedValue.asBoolean();
     }
 
     uint32_t len = hash->m_mdLen;
 
-    if (hash->m_zigHasher) {
-        if (hash->m_digestBuffer.size() > 0 || len == 0) {
-            RELEASE_AND_RETURN(scope, StringBytes::encode(lexicalGlobalObject, scope, hash->m_digestBuffer.span().subspan(0, hash->m_mdLen), encoding));
+    // EVP_DigestFinal_ex cleanses the context (SHA-3 then spins in EVP_DigestUpdate), so free it here and serve later calls from the stored digest.
+    if (len > 0) {
+        if (hash->m_zigHasher) {
+            size_t maxDigestLen = std::max((uint32_t)EVP_MAX_MD_SIZE, len);
+            auto data = ncrypto::DataPointer::Alloc(maxDigestLen);
+            if (!data) {
+                throwOutOfMemoryError(lexicalGlobalObject, scope);
+                return {};
+            }
+
+            auto totalDigestLen = ExternZigHash::digest(hash->m_zigHasher.get(), std::span { data.get<uint8_t>(), data.size() });
+            if (!totalDigestLen) {
+                throwCryptoError(lexicalGlobalObject, scope, ERR_get_error(), "Failed to finalize digest"_s);
+                return {};
+            }
+
+            len = hash->m_mdLen = std::min(len, totalDigestLen);
+            hash->m_sizeForGC = data.size();
+            hash->m_digest = WTF::move(data);
+            hash->m_zigHasher = nullptr;
+        } else if (hash->m_ctx && len <= hash->m_shortDigest.size()) {
+            ncrypto::Buffer<void> into { .data = hash->m_shortDigest.data(), .len = len };
+            if (!hash->m_ctx.digestFinalInto(&into)) {
+                throwCryptoError(lexicalGlobalObject, scope, ERR_get_error(), "Failed to finalize digest"_s);
+                return {};
+            }
+
+            hash->m_sizeForGC = len;
+            hash->m_ctx.reset();
+        } else if (hash->m_ctx) {
+            auto data = hash->m_ctx.digestFinal(len);
+            if (!data) {
+                throwCryptoError(lexicalGlobalObject, scope, ERR_get_error(), "Failed to finalize digest"_s);
+                return {};
+            }
+
+            hash->m_sizeForGC = data.size();
+            hash->m_digest = WTF::move(data);
+            hash->m_ctx.reset();
         }
-
-        uint32_t maxDigestLen = std::max((uint32_t)EVP_MAX_MD_SIZE, len);
-        hash->m_digestBuffer.resizeToFit(maxDigestLen);
-        auto totalDigestLen = ExternZigHash::digest(hash->m_zigHasher, globalObject, hash->m_digestBuffer.mutableSpan());
-        if (!totalDigestLen) {
-            throwCryptoError(lexicalGlobalObject, scope, ERR_get_error(), "Failed to finalize digest"_s);
-            return {};
-        }
-
-        hash->m_finalized = finalized;
-        hash->m_mdLen = std::min(len, totalDigestLen);
-
-        RELEASE_AND_RETURN(scope, StringBytes::encode(lexicalGlobalObject, scope, hash->m_digestBuffer.span().subspan(0, hash->m_mdLen), encoding));
     }
 
-    // Only compute the digest if it hasn't been cached yet
-    if (!hash->m_digest && len > 0) {
-        auto data = hash->m_ctx.digestFinal(len);
-        if (!data) {
-            throwCryptoError(lexicalGlobalObject, scope, ERR_get_error(), "Failed to finalize digest"_s);
-            return {};
-        }
-
-        // Some hash algorithms don't support calling EVP_DigestFinal_ex more than once
-        // We need to cache the result for future calls
-        hash->m_digest = ByteSource::allocated(data.release());
+    if (finalize) {
+        hash->m_finalized = true;
     }
 
-    // Mark as finalized
-    hash->m_finalized = finalized;
+    auto digest = hash->m_digest ? hash->m_digest.span() : std::span<const uint8_t> { hash->m_shortDigest };
+    RELEASE_AND_RETURN(scope, StringBytes::encode(lexicalGlobalObject, scope, digest.first(len), encoding));
+}
 
-    // Return the digest with the requested encoding
-    RELEASE_AND_RETURN(scope, StringBytes::encode(lexicalGlobalObject, scope, std::span<const uint8_t> { reinterpret_cast<const uint8_t*>(hash->m_digest.data()), len }, encoding));
+// oneShotDigest(algorithm, input, outputEncoding, outputLength, hasDigestOptions), which crypto.hash() has validated.
+// https://github.com/nodejs/node/blob/v26.12.1/src/crypto/crypto_hash.cc#L362-L501
+JSC_DEFINE_HOST_FUNCTION(jsOneShotDigest, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+{
+    JSC::VM& vm = lexicalGlobalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    ncrypto::ClearErrorOnReturn clearErrorOnReturn;
+
+    // Not in Node: a String object, an ArrayBuffer or a Blob, which Bun.CryptoHasher.hash() takes too.
+    JSValue inputValue = callFrame->argument(1);
+    if (auto* stringObject = dynamicDowncast<StringObject>(inputValue)) [[unlikely]] {
+        inputValue = stringObject->internalValue();
+    }
+    if (!inputValue.isString() && !inputValue.inherits<JSArrayBufferView>() && !inputValue.inherits<JSArrayBuffer>()) [[unlikely]] {
+        bool isBlob = Bindgen::checkInMemoryBlob(*lexicalGlobalObject, inputValue);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!isBlob) {
+            return Bun::ERR::INVALID_ARG_TYPE(scope, lexicalGlobalObject, "input"_s, "string or an instance of Buffer, TypedArray, or DataView"_s, inputValue);
+        }
+    }
+
+    WTF::String algorithm = callFrame->argument(0).toWTFString(lexicalGlobalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+
+    // The message holds `algorithm`, which can be as long as a string gets.
+    auto throwError = [&](WTF::String&& message) -> EncodedJSValue {
+        if (message.isNull()) {
+            throwOutOfMemoryError(lexicalGlobalObject, scope);
+        } else {
+            throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, message));
+        }
+        return {};
+    };
+
+    const EVP_MD* md = ncrypto::getDigestByName(algorithm);
+    auto zigHasher = md ? nullptr : ExternZigHash::getByName(algorithm);
+    if (!md && !zigHasher) [[unlikely]] {
+        return throwError(tryMakeString("Digest method "_s, algorithm, " is not supported"_s));
+    }
+
+    auto encoding = parseEnumeration<BufferEncodingType>(*lexicalGlobalObject, callFrame->argument(2)).value_or(BufferEncodingType::buffer);
+    RETURN_IF_EXCEPTION(scope, {});
+
+    uint32_t digestSize = md ? EVP_MD_size(md) : ExternZigHash::getDigestSize(zigHasher.get());
+    uint32_t outputLength = digestSize;
+    JSValue outputLengthValue = callFrame->argument(3);
+    if (!outputLengthValue.isUndefined()) {
+        outputLength = outputLengthValue.toUInt32(lexicalGlobalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        bool isXof = !md && ExternZigHash::isXof(zigHasher.get());
+        if (!isXof && outputLength != digestSize) {
+            return throwError(tryMakeString("Output length "_s, outputLength, " is invalid for "_s, algorithm, ", which does not support XOF"_s));
+        }
+    }
+
+    // They are for cSHAKE, which BoringSSL does not have.
+    if (callFrame->argument(4).isTrue()) {
+        throwCryptoError(lexicalGlobalObject, scope, ERR_get_error(), "Digest options are not supported"_s);
+        return {};
+    }
+
+    if (outputLength == 0) {
+        RELEASE_AND_RETURN(scope, StringBytes::encode(lexicalGlobalObject, scope, {}, encoding));
+    }
+
+    auto digest = [&](std::span<const uint8_t> input) -> EncodedJSValue {
+        if (md) {
+            std::array<uint8_t, EVP_MAX_MD_SIZE> output;
+            if (!EVP_Digest(input.data(), input.size(), output.data(), nullptr, md, nullptr)) {
+                throwCryptoError(lexicalGlobalObject, scope, ERR_get_error());
+                return {};
+            }
+            RELEASE_AND_RETURN(scope, StringBytes::encode(lexicalGlobalObject, scope, std::span { output }.first(outputLength), encoding));
+        }
+
+        auto output = ncrypto::DataPointer::Alloc(std::max<size_t>(EVP_MAX_MD_SIZE, outputLength));
+        if (!output) {
+            throwOutOfMemoryError(lexicalGlobalObject, scope);
+            return {};
+        }
+        std::span<uint8_t> bytes { output.get<uint8_t>(), output.size() };
+        if ((!input.empty() && !ExternZigHash::update(zigHasher.get(), input)) || ExternZigHash::digest(zigHasher.get(), bytes) < outputLength) {
+            throwCryptoError(lexicalGlobalObject, scope, ERR_get_error());
+            return {};
+        }
+        RELEASE_AND_RETURN(scope, StringBytes::encode(lexicalGlobalObject, scope, bytes.first(outputLength), encoding));
+    };
+
+    if (!inputValue.isString()) {
+        return digest(Bindgen::bytesOfBlobOrBuffer(inputValue));
+    }
+
+    auto inputView = asString(inputValue)->view(lexicalGlobalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (inputView->is8Bit() && WTF::charactersAreAllASCII(inputView->span8())) {
+        return digest(byteCast<uint8_t>(inputView->span8()));
+    }
+
+    JSValue converted = JSValue::decode(WebCore::constructFromEncoding(lexicalGlobalObject, inputView, BufferEncodingType::utf8));
+    RETURN_IF_EXCEPTION(scope, {});
+    JSC::EnsureStillAliveScope keepAlive(converted);
+    return digest(uncheckedDowncast<JSArrayBufferView>(converted)->span());
 }
 
 JSC_DEFINE_HOST_FUNCTION(constructHash, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
@@ -307,21 +448,22 @@ JSC_DEFINE_HOST_FUNCTION(constructHash, (JSC::JSGlobalObject * globalObject, JSC
     }
 
     JSValue algorithmOrHashInstanceValue = callFrame->argument(0);
+    ncrypto::ClearErrorOnReturn clearErrorOnReturn;
 
     // Because we aren't checking if m_finalized true in Hash.prototype.copy, we need to check here
     // and make sure we validate arguments in the correct order.
     // If clone, check m_finalized before anything else.
     JSHash* original = nullptr;
     const EVP_MD* md = nullptr;
-    ExternZigHash::Hasher* zigHasher = nullptr;
-    if (algorithmOrHashInstanceValue.inherits(JSHash::info())) {
-        original = dynamicDowncast<JSHash>(algorithmOrHashInstanceValue);
-        if (!original || original->m_finalized) {
+    ExternZigHash::HasherPointer zigHasher;
+    if ((original = dynamicDowncast<JSHash>(algorithmOrHashInstanceValue))) {
+        // Not finalized, and no live state to copy: _flush took the digest (Node returns an unusable copy).
+        if (original->m_finalized || (!original->m_zigHasher && !original->m_ctx)) {
             return Bun::ERR::CRYPTO_HASH_FINALIZED(scope, globalObject);
         }
 
         if (original->m_zigHasher) {
-            zigHasher = ExternZigHash::getFromOther(zigGlobalObject, original->m_zigHasher);
+            zigHasher = ExternZigHash::getFromOther(original->m_zigHasher.get());
         } else {
             md = original->m_ctx.getDigest();
         }
@@ -334,7 +476,7 @@ JSC_DEFINE_HOST_FUNCTION(constructHash, (JSC::JSGlobalObject * globalObject, JSC
 
         md = ncrypto::getDigestByName(algorithm);
         if (!md) {
-            zigHasher = ExternZigHash::getByName(zigGlobalObject, algorithm);
+            zigHasher = ExternZigHash::getByName(algorithm);
         }
     }
 
@@ -360,7 +502,7 @@ JSC_DEFINE_HOST_FUNCTION(constructHash, (JSC::JSGlobalObject * globalObject, JSC
     JSHash* hash = JSHash::create(vm, structure);
 
     if (zigHasher) {
-        if (!hash->initZig(globalObject, scope, zigHasher, xofLen)) {
+        if (!hash->initZig(globalObject, scope, WTF::move(zigHasher), xofLen)) {
             throwCryptoError(globalObject, scope, ERR_get_error(), "Digest method not supported"_s);
             return {};
         }
@@ -391,7 +533,7 @@ JSC_DEFINE_HOST_FUNCTION(callHash, (JSC::JSGlobalObject * globalObject, JSC::Cal
 
 JSC::Structure* JSHashConstructor::createStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSValue prototype)
 {
-    return JSC::Structure::create(vm, globalObject, prototype, JSC::TypeInfo(JSC::InternalFunctionType, StructureFlags), info());
+    return Bun::createClassStructure(vm, globalObject, prototype, JSC::TypeInfo(JSC::InternalFunctionType, StructureFlags), info());
 }
 
 void setupJSHashClassStructure(JSC::LazyClassStructure::Initializer& init)

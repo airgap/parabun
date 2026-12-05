@@ -14,11 +14,12 @@ BunBroadcastChannelRegistry& BunBroadcastChannelRegistry::singleton()
     return registry.get();
 }
 
-void BunBroadcastChannelRegistry::subscribe(const String& name, ScriptExecutionContextIdentifier ctxId, BroadcastChannel& channel)
+void BunBroadcastChannelRegistry::subscribe(const String& name, ScriptExecutionContext& context, BroadcastChannel& channel)
 {
+    Subscriber subscriber { context.identifier(), ThreadSafeWeakPtr<BroadcastChannel> { channel }, &channel };
     Locker locker { m_lock };
     auto& list = m_subscribers.ensure(name.isolatedCopy(), [] { return Vector<Subscriber> {}; }).iterator->value;
-    list.append(Subscriber { ctxId, ThreadSafeWeakPtr<BroadcastChannel> { channel }, &channel });
+    list.append(WTF::move(subscriber));
 }
 
 void BunBroadcastChannelRegistry::unsubscribe(const String& name, BroadcastChannel& channel)
@@ -47,7 +48,11 @@ void BunBroadcastChannelRegistry::post(const String& name, BroadcastChannel& sou
     // local ref as the last), and ~BroadcastChannel → ~EventTarget →
     // EventListenerMap::clear() would then fire on the wrong thread and
     // trip releaseAssertOrSetThreadUID.
-    Vector<std::pair<ScriptExecutionContextIdentifier, ThreadSafeWeakPtr<BroadcastChannel>>, 4> targets;
+    struct Target {
+        ScriptExecutionContextIdentifier ctxId;
+        ThreadSafeWeakPtr<BroadcastChannel> channel;
+    };
+    Vector<Target, 4> targets;
     {
         Locker locker { m_lock };
         auto it = m_subscribers.find(name);

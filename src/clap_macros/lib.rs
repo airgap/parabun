@@ -1,8 +1,8 @@
 //! Proc-macro backend for `bun_clap::parse_param!` / `bun_clap::parse_params!`.
 //!
-//! This is a 1:1 port of the comptime `parseParam` from `src/clap/clap.zig`, lifted into
+//! Param-spec parsing implemented as
 //! a proc-macro so the resulting `Param<Help>` values are fully const and usable in
-//! `static` tables (the Zig original ran at comptime via `@setEvalBranchQuota`).
+//! `static` tables.
 //!
 //! Do **not** call these proc-macros directly — they take a leading crate-path argument
 //! (`$crate`) injected by the `macro_rules!` wrappers in `bun_clap`. Use
@@ -28,6 +28,7 @@ enum Values {
     One,
     Many,
     OneOptional,
+    ManyOptional,
 }
 
 #[derive(Default)]
@@ -76,10 +77,10 @@ impl ParseParamError {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Parser — direct port of clap.zig `parseParam` / `parseParamRest` / `parseLongNames`
+// Parser — `parse_param` / `parse_param_rest` / `parse_long_names`
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `std.mem.tokenizeAny` with a `.rest()` that skips leading delimiters.
+/// Delimiter tokenizer with a `.rest()` accessor that skips leading delimiters.
 struct TokenizeAny<'a> {
     buf: &'a [u8],
     index: usize,
@@ -225,11 +226,20 @@ fn parse_param_rest(line: &[u8]) -> Param {
             break 'blk;
         };
         let after = &line[len + 1..];
-        let takes_many = after.starts_with(b"...");
-        let takes_one_optional = after.starts_with(b"?");
-        let help_start = len + 1 + 3 * (takes_many as usize) + (takes_one_optional as usize);
+        let takes_many_optional = after.starts_with(b"?...");
+        let takes_many = !takes_many_optional && after.starts_with(b"...");
+        let takes_one_optional = !takes_many_optional && after.starts_with(b"?");
+        let help_start = len
+            + 1
+            + if takes_many_optional {
+                4
+            } else {
+                3 * (takes_many as usize) + (takes_one_optional as usize)
+            };
         return Param {
-            takes_value: if takes_many {
+            takes_value: if takes_many_optional {
+                Values::ManyOptional
+            } else if takes_many {
                 Values::Many
             } else if takes_one_optional {
                 Values::OneOptional
@@ -272,8 +282,6 @@ fn byte_str_b(s: &[u8]) -> LitByteStr {
 /// in rodata. The ANSI form is *not* baked in — it is rare (only `bun --help` on
 /// a colour TTY) and would otherwise roughly triple the help-string rodata, so
 /// `bun_clap::pretty_help_desc` derives it from `Help::msg` on demand instead.
-/// (Zig did the equivalent rewrite at `comptime` via `Output.prettyFmt` inside
-/// `clap.simpleHelpBunTopLevel`.)
 fn pretty_rewrite(fmt: &[u8], is_enabled: bool) -> Vec<u8> {
     use bun_output_tags::{RESET, color_for_bytes};
     let mut out: Vec<u8> = Vec::with_capacity(fmt.len() * 2);
@@ -322,9 +330,8 @@ fn pretty_rewrite(fmt: &[u8], is_enabled: bool) -> Vec<u8> {
                     is_reset = true;
                     ""
                 } else {
-                    // Unknown tag: Zig's comptime `prettyFmt` would `@compileError`
-                    // here, but `pretty_fmt_runtime` (the path this replaces) drops
-                    // it silently and so does Zig's actual `clap.simpleHelp`. Match
+                    // Unknown tag: `pretty_fmt_runtime` (the path this replaces)
+                    // drops it silently. Match
                     // the lenient runtime behaviour — a compile error would be
                     // stricter than what shipped, and param specs don't carry
                     // unknown tags anyway.
@@ -386,6 +393,7 @@ fn emit_param(krate: &Path, p: &Param) -> TokenStream2 {
         Values::One => quote! { #krate::Values::One },
         Values::Many => quote! { #krate::Values::Many },
         Values::OneOptional => quote! { #krate::Values::OneOptional },
+        Values::ManyOptional => quote! { #krate::Values::ManyOptional },
     };
 
     quote! {

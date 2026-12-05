@@ -1,6 +1,3 @@
-//! This is a copy-pasta of std.Thread.Futex, except without `unreachable`
-//! Synchronized with std as of Zig 0.14.1
-//!
 //! A mechanism used to block (`wait`) and unblock (`wake`) threads using a
 //! 32bit memory address as hints.
 //!
@@ -19,12 +16,6 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub enum TimeoutError {
     #[error("Timeout")]
     Timeout,
-}
-
-impl From<TimeoutError> for bun_core::Error {
-    fn from(_: TimeoutError) -> Self {
-        bun_core::err!("Timeout")
-    }
 }
 
 /// Checks if `ptr` still contains the value `expect` and, if so, blocks the caller until either:
@@ -64,6 +55,13 @@ pub fn wait_forever(ptr: &AtomicU32, expect: u32) {
 /// Unblocks at most `max_waiters` callers blocked in a `wait()` call on `ptr`.
 #[cold]
 pub fn wake(ptr: &AtomicU32, max_waiters: u32) {
+    wake_raw(core::ptr::from_ref(ptr), max_waiters);
+}
+
+/// [`wake`] for a word the woken side may already have freed (`Mutex::unlock_raw`): every
+/// backend keys on the address and never reads the word, so at worst this wakes spuriously.
+#[cold]
+pub(crate) fn wake_raw(ptr: *const AtomicU32, max_waiters: u32) {
     // Avoid calling into the OS if there's nothing to wake up.
     if max_waiters == 0 {
         return;
@@ -76,8 +74,8 @@ pub fn wake(ptr: &AtomicU32, max_waiters: u32) {
 use darwin_impl as imp;
 #[cfg(target_os = "freebsd")]
 use freebsd_impl as imp;
-// PORT NOTE: Zig's `builtin.os.tag == .linux` covers Android (Android uses the .linux OS tag with
-// the android ABI). Rust splits these into distinct target_os values, so we must list both.
+// Android is the same Linux kernel; Rust splits it into a distinct target_os
+// value, so we must list both.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use linux_impl as imp;
 #[cfg(not(any(
@@ -115,13 +113,13 @@ mod unsupported_impl {
         unsupported()
     }
 
-    pub(super) fn wake(_ptr: &AtomicU32, _max_waiters: u32) {
+    pub(super) fn wake(_ptr: *const AtomicU32, _max_waiters: u32) {
         unsupported()
     }
 
     fn unsupported() -> ! {
-        // PORT NOTE: Zig used @compileError here; Rust cfg already gates this module,
-        // so reaching this at runtime means the cfg ladder above is incomplete.
+        // The cfg ladder above already gates this module, so reaching this at
+        // runtime means the ladder is incomplete.
         unreachable!("Unsupported operating system for Futex");
     }
 }
@@ -171,11 +169,11 @@ mod windows_impl {
         }
     }
 
-    pub(super) fn wake(ptr: &AtomicU32, max_waiters: u32) {
-        let address: *const c_void = ptr.as_ptr().cast();
+    pub(super) fn wake(ptr: *const AtomicU32, max_waiters: u32) {
+        let address: *const c_void = ptr.cast();
         debug_assert!(max_waiters != 0);
 
-        // SAFETY: address points at a live AtomicU32.
+        // SAFETY: RtlWakeAddress* only key on `address`; it need not be live (`super::wake_raw`).
         unsafe {
             match max_waiters {
                 1 => windows::ntdll::RtlWakeAddressSingle(address),
@@ -188,63 +186,15 @@ mod windows_impl {
 #[cfg(target_vendor = "apple")]
 mod darwin_impl {
     use super::*;
-    use bun_core::time::NS_PER_US;
     use bun_sys::darwin as c;
-    use core::ffi::c_void;
 
     pub(super) fn wait(
         ptr: &AtomicU32,
         expect: u32,
         timeout: Option<u64>,
     ) -> Result<(), TimeoutError> {
-        // Darwin XNU 7195.50.7.100.1 introduced __ulock_wait2 and migrated code paths (notably pthread_cond_t) towards it:
-        // https://github.com/apple/darwin-xnu/commit/d4061fb0260b3ed486147341b72468f836ed6c8f#diff-08f993cc40af475663274687b7c326cc6c3031e0db3ac8de7b24624610616be6
-        //
-        // This XNU version appears to correspond to 11.0.1:
-        // https://kernelshaman.blogspot.com/2021/01/building-xnu-for-macos-big-sur-1101.html
-        //
-        // ulock_wait() uses 32-bit micro-second timeouts where 0 = INFINITE or no-timeout
-        // ulock_wait2() uses 64-bit nano-second timeouts (with the same convention)
-        // Bun's deployment target is macOS 13+, so ulock_wait2 is always available.
-        let supports_ulock_wait2: bool = true;
-
-        let mut timeout_ns: u64 = 0;
-        if let Some(delay) = timeout {
-            debug_assert!(delay != 0); // handled by timedWait()
-            timeout_ns = delay;
-        }
-
-        // If we're using `__ulock_wait` and `timeout` is too big to fit inside a `u32` count of
-        // micro-seconds (around 70min), we'll request a shorter timeout. This is fine (users
-        // should handle spurious wakeups), but we need to remember that we did so, so that
-        // we don't return `Timeout` incorrectly. If that happens, we set this variable to
-        // true so that we we know to ignore the ETIMEDOUT result.
-        let mut timeout_overflowed = false;
-
-        let addr: *const c_void = ptr.as_ptr().cast();
-        let flags = c::UL {
-            op: c::ULOp::COMPARE_AND_WAIT,
-            no_errno: true,
-            ..Default::default()
-        };
-        // SAFETY: addr points at a live AtomicU32; flags/expect/timeout are plain values.
-        let status = unsafe {
-            'blk: {
-                if supports_ulock_wait2 {
-                    break 'blk c::__ulock_wait2(flags, addr, expect as u64, timeout_ns, 0);
-                }
-
-                let timeout_us = match u32::try_from(timeout_ns / NS_PER_US) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        timeout_overflowed = true;
-                        u32::MAX
-                    }
-                };
-
-                c::__ulock_wait(flags, addr, expect as u64, timeout_us)
-            }
-        };
+        debug_assert!(timeout != Some(0)); // handled by `super::wait`
+        let status = c::ulock_wait(ptr, expect, timeout.unwrap_or(0));
 
         if status >= 0 {
             return Ok(());
@@ -258,30 +208,17 @@ mod darwin_impl {
             // pthread/libdispatch on darwin bother to handle it. In this case we'll return
             // without waiting, but the caller should retry anyway.
             c::E::EFAULT => Ok(()),
-            // Only report Timeout if we didn't have to cap the timeout
             c::E::ETIMEDOUT => {
                 debug_assert!(timeout.is_some());
-                if !timeout_overflowed {
-                    return Err(TimeoutError::Timeout);
-                }
-                Ok(())
+                Err(TimeoutError::Timeout)
             }
             _ => panic!("Unexpected __ulock_wait() return code"),
         }
     }
 
-    pub(super) fn wake(ptr: &AtomicU32, max_waiters: u32) {
-        let flags = c::UL {
-            op: c::ULOp::COMPARE_AND_WAIT,
-            no_errno: true,
-            wake_all: max_waiters > 1,
-            ..Default::default()
-        };
-
+    pub(super) fn wake(ptr: *const AtomicU32, max_waiters: u32) {
         loop {
-            let addr: *const c_void = ptr.as_ptr().cast();
-            // SAFETY: addr points at a live AtomicU32.
-            let status = unsafe { c::__ulock_wake(flags, addr, 0) };
+            let status = c::ulock_wake(ptr, max_waiters > 1);
 
             if status >= 0 {
                 return;
@@ -309,31 +246,11 @@ mod linux_impl {
         timeout: Option<u64>,
     ) -> Result<(), TimeoutError> {
         use bun_sys::linux;
-        // SAFETY: ts is fully initialized below before being passed to the kernel when
-        // timeout.is_some(); when timeout is None we pass null and ts is never read.
-        let mut ts: linux::timespec = unsafe { bun_core::ffi::zeroed_unchecked() };
-        if let Some(timeout_ns) = timeout {
-            ts.sec = <_>::try_from(timeout_ns / NS_PER_S).unwrap();
-            ts.nsec = <_>::try_from(timeout_ns % NS_PER_S).unwrap();
-        }
-
-        // SAFETY: ptr.as_ptr() is a valid *const u32 for the duration of the call; the
-        // timespec pointer is either null or points at the stack local above.
-        let rc = unsafe {
-            linux::futex_4arg(
-                ptr.as_ptr().cast(),
-                linux::FutexOp {
-                    cmd: linux::FutexCmd::WAIT,
-                    private: true,
-                },
-                expect,
-                if timeout.is_some() {
-                    &raw const ts
-                } else {
-                    core::ptr::null()
-                },
-            )
-        };
+        let ts = timeout.map(|timeout_ns| linux::timespec {
+            sec: <_>::try_from(timeout_ns / NS_PER_S).unwrap(),
+            nsec: <_>::try_from(timeout_ns % NS_PER_S).unwrap(),
+        });
+        let rc = linux::futex_wait(ptr, expect, ts.as_ref());
 
         match linux::E::init(rc) {
             linux::E::SUCCESS => Ok(()), // notified by `wake()`
@@ -346,7 +263,6 @@ mod linux_impl {
             linux::E::INVAL => Ok(()), // possibly timeout overflow
             linux::E::FAULT => panic!("futex_wait() returned EFAULT unexpectedly"), // ptr was invalid
             err => {
-                // TODO(port): bun.Output.panic — using core panic! for now.
                 panic!(
                     "Unexpected futex_wait() return code: {} - {}",
                     rc,
@@ -356,28 +272,18 @@ mod linux_impl {
         }
     }
 
-    pub(super) fn wake(ptr: &AtomicU32, max_waiters: u32) {
+    pub(super) fn wake(ptr: *const AtomicU32, max_waiters: u32) {
         use bun_sys::linux;
         let val: u32 = match i32::try_from(max_waiters) {
             Ok(v) => v as u32,
             Err(_) => i32::MAX as u32,
         };
-        // SAFETY: ptr.as_ptr() is a valid *const u32 for the duration of the call.
-        let rc = unsafe {
-            linux::futex_3arg(
-                ptr.as_ptr().cast(),
-                linux::FutexOp {
-                    cmd: linux::FutexCmd::WAKE,
-                    private: true,
-                },
-                val,
-            )
-        };
+        let rc = linux::futex_wake(ptr, val);
 
         match linux::E::init(rc) {
             linux::E::SUCCESS => {} // successful wake up
             linux::E::INVAL => {}   // invalid futex_wait() on ptr done elsewhere
-            linux::E::FAULT => panic!("futex_wake() returned EFAULT unexpectedly"), // pointer became invalid while doing the wake
+            linux::E::FAULT => {}   // word already freed (Miri reports this; see `super::wake_raw`)
             _ => panic!("Unexpected futex_wake() return code"),
         }
     }
@@ -397,7 +303,6 @@ mod freebsd_impl {
         timeout: Option<u64>,
     ) -> Result<(), TimeoutError> {
         let mut tm_size: usize = 0;
-        // SAFETY: all-zero is a valid `_umtx_time` (POD).
         let mut tm: libc::_umtx_time = bun_core::ffi::zeroed();
         let mut tm_ptr: *mut c_void = core::ptr::null_mut();
 
@@ -437,15 +342,15 @@ mod freebsd_impl {
         }
     }
 
-    pub(super) fn wake(ptr: &AtomicU32, max_waiters: u32) {
+    pub(super) fn wake(ptr: *const AtomicU32, max_waiters: u32) {
         // The kernel reads n_wake as `int`; passing maxInt(u32) truncates to
         // -1 and umtxq_signal_queue's `++ret >= n_wake` returns after one
         // wakeup. _umtx_op(2): "Specify INT_MAX to wake up all waiters."
         let n: c_ulong = max_waiters.min(c_int::MAX as u32) as c_ulong;
-        // SAFETY: ptr.as_ptr() is valid for the duration of the call.
+        // SAFETY: a private WAKE only keys on the address; it need not be live (`super::wake_raw`).
         let rc = unsafe {
             libc::_umtx_op(
-                ptr.as_ptr().cast::<c_void>(),
+                ptr.cast::<c_void>().cast_mut(),
                 libc::UMTX_OP_WAKE_PRIVATE,
                 n,
                 core::ptr::null_mut(), // there is no timeout struct
@@ -490,65 +395,16 @@ mod wasm_impl {
         }
     }
 
-    pub fn wake(ptr: &AtomicU32, max_waiters: u32) {
+    pub fn wake(ptr: *const AtomicU32, max_waiters: u32) {
         #[cfg(not(target_feature = "atomics"))]
         compile_error!("WASI target missing cpu feature 'atomics'");
 
         debug_assert!(max_waiters != 0);
-        // SAFETY: ptr.as_ptr() is a valid aligned *mut i32 (AtomicU32 has the same layout).
+        // SAFETY: memory.atomic.notify only keys on the aligned address, and linear memory is
+        // never unmapped (see `super::wake_raw`); AtomicU32 has the layout of i32.
         let woken_count = unsafe {
-            core::arch::wasm32::memory_atomic_notify(ptr.as_ptr().cast::<i32>(), max_waiters)
+            core::arch::wasm32::memory_atomic_notify(ptr.cast::<i32>().cast_mut(), max_waiters)
         };
         let _ = woken_count; // can be 0 when linker flag 'shared-memory' is not enabled
     }
 }
-
-/// Deadline is used to wait efficiently for a pointer's value to change using Futex and a fixed timeout.
-///
-/// Futex's timedWait() api uses a relative duration which suffers from over-waiting
-/// when used in a loop which is often required due to the possibility of spurious wakeups.
-///
-/// Deadline instead converts the relative timeout to an absolute one so that multiple calls
-/// to Futex timedWait() can block for and report more accurate error.Timeouts.
-pub(crate) struct Deadline {
-    timeout: Option<u64>,
-    started: std::time::Instant,
-}
-
-impl Deadline {
-    /// Create the deadline to expire after the given amount of time in nanoseconds passes.
-    /// Pass in `null` to have the deadline call `Futex.wait()` and never expire.
-    pub(crate) fn init(expires_in_ns: Option<u64>) -> Deadline {
-        // std.time.Timer is required to be supported for somewhat accurate reportings of error.Timeout.
-        // PORT NOTE: Zig only initialized `started` when timeout != null; Instant::now() is
-        // infallible and cheap, so we always initialize it to avoid MaybeUninit gymnastics.
-        Deadline {
-            timeout: expires_in_ns,
-            started: std::time::Instant::now(),
-        }
-    }
-
-    /// Wait until either:
-    /// - the `ptr`'s value changes from `expect`.
-    /// - `Futex.wake()` is called on the `ptr`.
-    /// - A spurious wake occurs.
-    /// - The deadline expires; In which case `error.Timeout` is returned.
-    #[cold]
-    pub(crate) fn wait(&mut self, ptr: &AtomicU32, expect: u32) -> Result<(), TimeoutError> {
-        // Check if we actually have a timeout to wait until.
-        // If not just wait "forever".
-        let Some(timeout_ns) = self.timeout else {
-            wait_forever(ptr, expect);
-            return Ok(());
-        };
-
-        // Get how much time has passed since we started waiting
-        // then subtract that from the init() timeout to get how much longer to wait.
-        // Use overflow to detect when we've been waiting longer than the init() timeout.
-        let elapsed_ns = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let until_timeout_ns = timeout_ns.saturating_sub(elapsed_ns);
-        wait(ptr, expect, Some(until_timeout_ns))
-    }
-}
-
-// ported from: src/threading/Futex.zig

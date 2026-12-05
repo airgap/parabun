@@ -25,13 +25,14 @@ public:
     static JSHash* create(JSC::VM& vm, JSC::Structure* structure);
 
     DECLARE_INFO;
+    DECLARE_VISIT_CHILDREN;
 
     template<typename, JSC::SubspaceAccess mode>
     static JSC::GCClient::IsoSubspace* subspaceFor(JSC::VM& vm);
 
     static JSC::Structure* createStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSValue prototype)
     {
-        return JSC::Structure::create(vm, globalObject, prototype, JSC::TypeInfo(JSC::ObjectType, StructureFlags), info());
+        return Bun::createClassStructure(vm, globalObject, prototype, JSC::TypeInfo(JSC::ObjectType, StructureFlags), info());
     }
 
     static void destroy(JSC::JSCell* cell);
@@ -41,17 +42,18 @@ public:
 
     void finishCreation(JSC::VM& vm);
     bool init(JSC::JSGlobalObject* globalObject, ThrowScope& scope, const EVP_MD* md, std::optional<uint32_t> xofLen);
-    bool initZig(JSGlobalObject* globalObject, ThrowScope& scope, ExternZigHash::Hasher* hasher, std::optional<uint32_t> xofLen);
+    bool initZig(JSGlobalObject* globalObject, ThrowScope& scope, ExternZigHash::HasherPointer&& hasher, std::optional<uint32_t> xofLen);
     bool update(std::span<const uint8_t> input);
 
     ncrypto::EVPMDCtxPointer m_ctx;
     unsigned int m_mdLen { 0 };
-    ByteSource m_digest;
+    // Once digest() has freed the state, the digest is here or, when this is empty, in m_shortDigest.
+    ncrypto::DataPointer m_digest;
+    std::array<uint8_t, EVP_MAX_MD_SIZE> m_shortDigest;
     bool m_finalized { false };
 
-    Vector<uint8_t, EVP_MAX_MD_SIZE> m_digestBuffer;
-
-    ExternZigHash::Hasher* m_zigHasher { nullptr };
+    ExternZigHash::HasherPointer m_zigHasher;
+    size_t m_sizeForGC { 0 };
 };
 
 class JSHashPrototype final : public JSC::JSNonFinalObject {
@@ -76,7 +78,7 @@ public:
 
     static JSC::Structure* createStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSValue prototype)
     {
-        auto* structure = JSC::Structure::create(vm, globalObject, prototype, JSC::TypeInfo(JSC::ObjectType, StructureFlags), info());
+        auto* structure = Bun::createClassStructure(vm, globalObject, prototype, JSC::TypeInfo(JSC::ObjectType, StructureFlags), info());
         structure->setMayBePrototype(true);
         return structure;
     }
@@ -128,6 +130,7 @@ private:
 
 JSC_DECLARE_HOST_FUNCTION(jsHashProtoFuncUpdate);
 JSC_DECLARE_HOST_FUNCTION(jsHashProtoFuncDigest);
+JSC_DECLARE_HOST_FUNCTION(jsOneShotDigest);
 
 void setupJSHashClassStructure(JSC::LazyClassStructure::Initializer& init);
 

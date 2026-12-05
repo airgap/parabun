@@ -1,67 +1,82 @@
 //! Base header struct embedded in every state-machine node.
-//!
-//! In Zig this carried `interpreter: *Interpreter` and `shell: *ShellExecEnv`
-//! back-pointers. In the NodeId-arena port the interpreter is passed as
-//! `&Interpreter` to every method, so only `parent: NodeId` and the
-//! `*mut ShellExecEnv` (which may be owned or borrowed — see field doc) are
-//! stored here.
 
-use crate::shell::interpreter::{NodeId, ShellExecEnv, StateKind};
+use core::ops::{Deref, DerefMut};
 
-pub struct Base {
-    pub kind: StateKind,
+use bun_ptr::AliasableBox;
+
+use crate::shell::interpreter::{NodeId, ShellExecEnv};
+
+pub(crate) struct Base {
     /// Index of the parent node in `Interpreter::nodes`, or
     /// `NodeId::INTERPRETER` if the parent is the interpreter itself.
-    /// Replaces Zig's `parent: ParentPtr` tagged-pointer back-ref.
-    pub parent: NodeId,
-    /// Borrowed or owned in specific cases — affects whether this node must
-    /// `deinit` it. Owned when created via `dupe_for_subshell` (Script,
-    /// pipeline children, subshells, command substitutions); otherwise
-    /// borrows the parent's env.
-    // TODO(port): lifetime — enum Owned(Box)/Borrowed once ShellExecEnv body
-    // is un-gated. Kept raw because the env may outlive this node's slot
-    // (shared across multiple children) and is freed by the owning node, not
-    // by Drop on Base.
-    pub shell: *mut ShellExecEnv,
+    pub(crate) parent: NodeId,
+    /// This node, or the part of it that decides its status, was killed by a
+    /// Ctrl+C the interpreter left to it. See `Interpreter::propagate_interrupt`.
+    pub(crate) interrupted: bool,
 }
 
 impl Base {
-    pub fn new(kind: StateKind, parent: NodeId, shell: *mut ShellExecEnv) -> Self {
+    pub(crate) fn new(parent: NodeId) -> Self {
         Self {
-            kind,
             parent,
-            shell,
+            interrupted: false,
         }
     }
+}
 
-    /// No-op kept for call-site parity. Zig used this to flush the per-node
-    /// debug allocation scope; Rust ownership (`EnvStr`, `Box`, `Vec`) makes
-    /// that tracking redundant.
-    #[inline]
-    pub fn end_scope(&mut self) {}
+/// Owned by the interpreter or by an ancestor of the node that holds this.
+pub(crate) struct InheritedEnv(pub(crate) *mut ShellExecEnv);
 
-    #[inline]
-    pub fn shell(&self) -> &ShellExecEnv {
-        // SAFETY: `shell` is set in `new()` from a live env owned either by
-        // the interpreter (root) or by an ancestor node that outlives this
-        // node's slot (deinit order is child→parent).
-        unsafe { &*self.shell }
-    }
-
-    #[inline]
-    pub fn shell_mut(&mut self) -> &mut ShellExecEnv {
-        // SAFETY: see `shell()`. Mutation is single-threaded (interpreter
-        // runs on one thread) and the trampoline only holds one `&mut` at a
-        // time.
-        unsafe { &mut *self.shell }
+impl Deref for InheritedEnv {
+    type Target = ShellExecEnv;
+    fn deref(&self) -> &ShellExecEnv {
+        // SAFETY: a node is freed before its ancestors.
+        unsafe { &*self.0 }
     }
 }
 
-/// `error{Sys}` — see `Interpreter::try_`.
-#[derive(thiserror::Error, strum::IntoStaticStr, Debug)]
-pub enum TryError {
-    #[error("Sys")]
-    Sys,
+impl DerefMut for InheritedEnv {
+    fn deref_mut(&mut self) -> &mut ShellExecEnv {
+        // SAFETY: as in `deref`, and the trampoline runs one node at a time.
+        unsafe { &mut *self.0 }
+    }
 }
 
-// ported from: src/shell/states/Base.zig
+pub(crate) enum Env {
+    /// Of a command substitution or of a member of a pipeline.
+    Owned(AliasableBox<ShellExecEnv>),
+    Inherited(InheritedEnv),
+}
+
+impl Env {
+    pub(crate) fn inherited(env: *mut ShellExecEnv) -> Self {
+        Env::Inherited(InheritedEnv(env))
+    }
+
+    pub(crate) fn as_ptr(&self) -> *mut ShellExecEnv {
+        match self {
+            Env::Owned(env) => env.as_ptr(),
+            Env::Inherited(env) => env.0,
+        }
+    }
+}
+
+impl Deref for Env {
+    type Target = ShellExecEnv;
+    fn deref(&self) -> &ShellExecEnv {
+        match self {
+            Env::Owned(env) => env,
+            Env::Inherited(env) => env,
+        }
+    }
+}
+
+impl DerefMut for Env {
+    fn deref_mut(&mut self) -> &mut ShellExecEnv {
+        match self {
+            // SAFETY: the trampoline runs one node at a time.
+            Env::Owned(env) => unsafe { &mut *env.as_ptr() },
+            Env::Inherited(env) => env,
+        }
+    }
+}

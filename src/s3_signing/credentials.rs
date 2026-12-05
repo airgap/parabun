@@ -4,9 +4,9 @@ use std::io::Write as _;
 use bstr::BStr;
 
 use bun_core::strings;
+use bun_http_types::ETag::{Header, Headers};
 use bun_http_types::Method::Method;
-use bun_picohttp::Header as PicoHeader;
-use bun_ptr::{IntrusiveRc, RawSlice, RefCount};
+use bun_ptr::{RefCount, RefPtr};
 
 use super::acl::ACL;
 use super::storage_class::StorageClass;
@@ -15,7 +15,7 @@ bun_core::declare_scope!(AWS, visible);
 
 use bun_core::fmt::buf_print;
 
-/// `std.fmt.allocPrint` equivalent: build into a fresh Vec<u8>.
+/// Format into a fresh `Vec<u8>` and return it.
 macro_rules! alloc_print {
     ($($arg:tt)*) => {{
         let mut v: Vec<u8> = Vec::new();
@@ -26,21 +26,11 @@ macro_rules! alloc_print {
 
 use bun_core::fmt::hex_lower as HexLower;
 
-#[inline]
-fn pico_header_empty() -> PicoHeader {
-    PicoHeader::ZERO
-}
-
-#[inline]
-fn pico_header_new(name: &[u8], value: &[u8]) -> PicoHeader {
-    PicoHeader::new(name, value)
-}
-
 // ──────────────────────────────────────────────────────────────────────────
 // MultiPartUploadOptions
 // Moved from bun_runtime::webcore::s3::multipart_options.
 // Pure config (no JSC deps), so it lives here at the signing tier; runtime
-// re-exports it. Source of truth: src/runtime/webcore/s3/multipart_options.zig
+// re-exports it.
 // ──────────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug)]
@@ -63,13 +53,13 @@ pub struct MultiPartUploadOptions {
 }
 
 impl MultiPartUploadOptions {
-    pub const ONE_MIB: usize = 1_048_576;
+    pub(crate) const ONE_MIB: usize = 1_048_576;
     /// we limit to 5 GiB
     pub const MAX_SINGLE_UPLOAD_SIZE: usize = 5120 * Self::ONE_MIB;
     pub const MIN_SINGLE_UPLOAD_SIZE: usize = 5 * Self::ONE_MIB;
     pub const DEFAULT_PART_SIZE: usize = Self::MIN_SINGLE_UPLOAD_SIZE;
     /// dont make sense more than this because we use fetch; anything greater will be 64
-    pub const MAX_QUEUE_SIZE: u8 = 64;
+    pub(crate) const MAX_QUEUE_SIZE: u8 = 64;
 }
 
 impl Default for MultiPartUploadOptions {
@@ -85,10 +75,7 @@ impl Default for MultiPartUploadOptions {
 // ──────────────────────────────────────────────────────────────────────────
 // AWSSignatureCache — storage moved DOWN from `bun_jsc::rare_data`.
 //
-// Zig (`credentials.zig:485`) reached `jsc.VirtualMachine.getMainThreadVM()
-// orelse get()).rareData().awsCache` inline. The "per-VM" placement was
-// nominal: the lookup always picked the *main-thread* VM, so the cache was
-// process-global in practice. Hosting it here as a `static` makes the
+// The cache is process-global. Hosting it here as a `static` makes the
 // layering honest — `bun_s3_signing` reads its own data, no upward hook.
 // ──────────────────────────────────────────────────────────────────────────
 
@@ -96,11 +83,10 @@ use bun_collections::StringArrayHashMap;
 use bun_core::Mutex;
 
 /// Memoised SigV4 derived signing key, keyed by `(numeric_day,
-/// region+service+secret)`. PORTING.md §Concurrency: lock owns the data — Zig
-/// had a sidecar `bun.Mutex` next to `cache`/`date`; here the mutex wraps
-/// both.
+/// sha256(region, service, secret))`. The lock owns the data — the mutex
+/// wraps both `cache` and `date`.
 #[derive(Default)]
-pub struct AWSSignatureCache(Mutex<AWSSignatureCacheInner>);
+struct AWSSignatureCache(Mutex<AWSSignatureCacheInner>);
 
 #[derive(Default)]
 struct AWSSignatureCacheInner {
@@ -112,12 +98,9 @@ impl AWSSignatureCache {
     /// Returns the cached 32-byte derived signing key for `key` if it was set
     /// for `numeric_day`.
     ///
-    /// PORT NOTE: Zig returned `cache.getKey(key)` (a borrow into map storage)
-    /// past `lock.unlock()` — racy against a concurrent `set` rehashing the
-    /// map. Return the 32-byte *value* by copy instead; the only consumer
-    /// (`sign` below) wants the digest, and a fixed-size copy avoids handing
-    /// out a guard.
-    pub fn get(&self, numeric_day: u64, key: &[u8]) -> Option<[u8; DIGESTED_HMAC_256_LEN]> {
+    /// Returns the 32-byte *value* by copy; the only consumer (`sign` below)
+    /// wants the digest, and a fixed-size copy avoids handing out a guard.
+    pub(crate) fn get(&self, numeric_day: u64, key: &[u8]) -> Option<[u8; DIGESTED_HMAC_256_LEN]> {
         let inner = self.0.lock();
         if inner.date == 0 || inner.date != numeric_day {
             return None;
@@ -125,13 +108,12 @@ impl AWSSignatureCache {
         inner.cache.get(key).copied()
     }
 
-    pub fn set(&self, numeric_day: u64, key: &[u8], value: [u8; DIGESTED_HMAC_256_LEN]) {
+    pub(crate) fn set(&self, numeric_day: u64, key: &[u8], value: [u8; DIGESTED_HMAC_256_LEN]) {
         let mut inner = self.0.lock();
         if inner.date == 0 {
             inner.cache = StringArrayHashMap::new();
         } else if inner.date != numeric_day {
-            // day changed so we clean the old cache
-            // PORT NOTE: Zig freed each key explicitly; StringArrayHashMap with
+            // day changed so we clean the old cache; StringArrayHashMap with
             // owned Box<[u8]> keys drops them on clear.
             inner.cache.clear();
         }
@@ -140,11 +122,9 @@ impl AWSSignatureCache {
     }
 }
 
-// Drop: `StringArrayHashMap` drops its owned `Box<[u8]>` keys automatically;
-// Zig's `deinit { date = 0; clean(); cache.deinit() }` is fully covered.
+// Drop: `StringArrayHashMap` drops its owned `Box<[u8]>` keys automatically.
 
-/// Process-global instance. Zig hung this off `RareData` but always reached it
-/// via `getMainThreadVM()`, so it was a singleton in practice.
+/// Process-global instance.
 /// `StringArrayHashMap::new` is not `const`, so lazy-init the inner on first
 /// use; the outer `Mutex` itself is const-constructible.
 static AWS_SIGNATURE_CACHE: std::sync::LazyLock<AWSSignatureCache> =
@@ -160,27 +140,12 @@ fn aws_cache_set(day: u64, key: &[u8], digest: [u8; DIGESTED_HMAC_256_LEN]) {
     AWS_SIGNATURE_CACHE.set(day, key, digest)
 }
 
-/// BoringSSL `ENGINE*` for `EVP_Digest`. Zig lazily `ENGINE_new()`'d one per
-/// VM via `RareData::boringEngine`; BoringSSL's `EVP_Digest` ignores the
-/// `impl` argument entirely (it's an OpenSSL-compat shim — see
-/// `vendor/boringssl/include/openssl/digest.h`: "BoringSSL does not support
-/// engines"). Passing null is bit-identical, so the upward hook is dropped.
-#[inline]
-fn boring_engine() -> *mut bun_sha_hmac::sha::ffi::ENGINE {
-    core::ptr::null_mut()
-}
-
 // ──────────────────────────────────────────────────────────────────────────
 // S3Credentials
 // ──────────────────────────────────────────────────────────────────────────
 
-// `bun.ptr.RefCount(...)` mixin → IntrusiveRc handles ref/deref; when count hits
-// zero the boxed allocation is dropped, which drops the Box<[u8]> fields. The
-// Zig `deinit` body only freed those fields + `bun.destroy(this)`, so no
-// explicit Drop body is needed here.
 #[derive(bun_ptr::RefCounted)]
 pub struct S3Credentials {
-    // Intrusive refcount; managed by bun_ptr::IntrusiveRc<S3Credentials>.
     ref_count: RefCount<S3Credentials>,
     pub access_key_id: Box<[u8]>,
     pub secret_access_key: Box<[u8]>,
@@ -188,28 +153,27 @@ pub struct S3Credentials {
     pub endpoint: Box<[u8]>,
     pub bucket: Box<[u8]>,
     pub session_token: Box<[u8]>,
-    pub storage_class: Option<StorageClass>,
+    pub(crate) storage_class: Option<StorageClass>,
     /// Important for MinIO support.
     pub insecure_http: bool,
     /// indicates if the endpoint is a virtual hosted style bucket
     pub virtual_hosted_style: bool,
 }
 
-// PORT NOTE: Zig `S3Credentials` is a value type with `[]const u8` fields and is
-// freely copied (e.g. `default_credentials.*`). The Rust port owns its bytes via
+// `S3Credentials` owns its bytes via
 // `Box<[u8]>`, so a manual `Clone` deep-copies them and resets `ref_count` — the
-// intrusive count only applies to heap (`IntrusiveRc`) instances; a fresh value
+// intrusive count only applies to heap (`RefPtr`) instances; a fresh value
 // must start at 1.
 impl Clone for S3Credentials {
     fn clone(&self) -> Self {
         Self {
             ref_count: RefCount::init(),
-            access_key_id: dupe_slice(&self.access_key_id),
-            secret_access_key: dupe_slice(&self.secret_access_key),
-            region: dupe_slice(&self.region),
-            endpoint: dupe_slice(&self.endpoint),
-            bucket: dupe_slice(&self.bucket),
-            session_token: dupe_slice(&self.session_token),
+            access_key_id: self.access_key_id.clone(),
+            secret_access_key: self.secret_access_key.clone(),
+            region: self.region.clone(),
+            endpoint: self.endpoint.clone(),
+            bucket: self.bucket.clone(),
+            session_token: self.session_token.clone(),
             storage_class: self.storage_class,
             insecure_http: self.insecure_http,
             virtual_hosted_style: self.virtual_hosted_style,
@@ -239,7 +203,6 @@ impl S3Credentials {
     /// higher-tier callers (e.g. `bun_runtime`) can build the refcounted
     /// signing credentials from the lower-tier `bun_dotenv::S3Credentials`
     /// POD mirror without naming the private `ref_count` field.
-    #[allow(clippy::too_many_arguments)]
     pub fn new_value(
         access_key_id: Box<[u8]>,
         secret_access_key: Box<[u8]>,
@@ -272,21 +235,15 @@ impl S3Credentials {
             + self.bucket.len()
     }
 
-    // `hash_const` DELETED — dead code (no callers in Rust or Zig). If
-    // resurrected: `bun_wyhash::hash_ascii_lowercase(0, acl)`.
-
-    // Zig: `pub const getCredentialsWithOptions = @import("../runtime/webcore/s3/credentials_jsc.zig").getCredentialsWithOptions;`
-    // Deleted per PORTING.md — *_jsc alias; the JS-facing fn lives in the *_jsc crate.
-
-    pub fn dupe(&self) -> IntrusiveRc<S3Credentials> {
-        IntrusiveRc::new(S3Credentials {
+    pub fn dupe(&self) -> RefPtr<S3Credentials> {
+        RefPtr::new(S3Credentials {
             ref_count: RefCount::init(),
-            access_key_id: dupe_slice(&self.access_key_id),
-            secret_access_key: dupe_slice(&self.secret_access_key),
-            region: dupe_slice(&self.region),
-            endpoint: dupe_slice(&self.endpoint),
-            bucket: dupe_slice(&self.bucket),
-            session_token: dupe_slice(&self.session_token),
+            access_key_id: self.access_key_id.clone(),
+            secret_access_key: self.secret_access_key.clone(),
+            region: self.region.clone(),
+            endpoint: self.endpoint.clone(),
+            bucket: self.bucket.clone(),
+            session_token: self.session_token.clone(),
             storage_class: None,
             insecure_http: self.insecure_http,
             virtual_hosted_style: self.virtual_hosted_style,
@@ -413,6 +370,9 @@ impl S3Credentials {
                 // only the host part is needed here
                 break 'brk_host Box::<[u8]>::from(host);
             } else {
+                if !is_valid_host_component(region) {
+                    return Err(SignError::InvalidEndpoint);
+                }
                 if self.virtual_hosted_style {
                     // virtual hosted style requires a bucket name if an endpoint is not provided
                     if bucket.is_empty() {
@@ -421,7 +381,7 @@ impl S3Credentials {
                     // The bucket is interpolated into the host; a `/` (or `\`,
                     // which encode_uri_component normalizes to `/`) would let a
                     // crafted bucket redirect the signed request to another host.
-                    if bucket.contains(&b'/') {
+                    if strings::contains_char(bucket, b'/') {
                         return Err(SignError::InvalidEndpoint);
                     }
                     // default to https://<BUCKET_NAME>.s3.<REGION>.amazonaws.com/
@@ -443,8 +403,8 @@ impl S3Credentials {
                 break 'brk_host v.into_boxed_slice();
             }
         };
-        let _ = endpoint_owned; // PORT NOTE: in Zig `endpoint` was reassigned for later reuse; not read after this point.
-        // errdefer free(host) — Box<[u8]> drops on `?`.
+        let _ = endpoint_owned; // not read after this point.
+        // `host` (Box<[u8]>) drops on `?`.
 
         let normalized_path: &[u8] = 'brk: {
             if self.virtual_hosted_style {
@@ -469,7 +429,7 @@ impl S3Credentials {
 
         let date_result = get_amz_date();
         let amz_date: Box<[u8]> = date_result.date;
-        // errdefer free(amz_date) — Box<[u8]> drops on `?`.
+        // `amz_date` (Box<[u8]>) drops on `?`.
 
         let amz_day = &amz_date[0..8];
         let request_payer = sign_options.request_payer;
@@ -494,25 +454,25 @@ impl S3Credentials {
         let aws_content_hash: &[u8] = content_hash.unwrap_or(b"UNSIGNED-PAYLOAD");
         let mut tmp_buffer = [0u8; 4096];
 
-        let authorization: Box<[u8]> = 'brk: {
+        let mut authorization: Box<[u8]> = 'brk: {
             // we hash the hash so we need 2 buffers
             let mut hmac_sig_service = [0u8; bun_sha_hmac::hmac::EVP_MAX_MD_SIZE];
             let mut hmac_sig_service2 = [0u8; bun_sha_hmac::hmac::EVP_MAX_MD_SIZE];
 
             let sig_date_region_service_req: [u8; DIGESTED_HMAC_256_LEN] = 'brk_sign: {
-                let key = buf_print(
-                    &mut tmp_buffer,
-                    format_args!(
-                        "{}{}{}",
-                        BStr::new(region),
-                        service_name,
-                        BStr::new(&self.secret_access_key)
-                    ),
-                )
-                .map_err(|_| SignError::NoSpaceLeft)?;
-                // PORT NOTE: was `bun_jsc::VirtualMachine::get*().rare_data().aws_cache()`.
+                let mut cache_key = [0u8; bun_sha_hmac::sha::hashers::SHA256::DIGEST];
+                {
+                    let mut hasher = bun_sha_hmac::sha::hashers::SHA256::init();
+                    hasher.update(region);
+                    hasher.update(b"\0");
+                    hasher.update(service_name.as_bytes());
+                    hasher.update(b"\0");
+                    hasher.update(&self.secret_access_key);
+                    hasher.r#final(&mut cache_key);
+                }
+                // was `bun_jsc::VirtualMachine::get*().rare_data().aws_cache()`.
                 // Storage moved DOWN — `AWS_SIGNATURE_CACHE` is a process static here.
-                if let Some(cached) = aws_cache_get(date_result.numeric_day, key) {
+                if let Some(cached) = aws_cache_get(date_result.numeric_day, &cache_key) {
                     break 'brk_sign cached;
                 }
                 // not cached yet lets generate a new one
@@ -554,21 +514,7 @@ impl S3Credentials {
                     [0..DIGESTED_HMAC_256_LEN]
                     .try_into()
                     .expect("infallible: size matches");
-                // PORT NOTE: intentionally diverges from Zig. In Zig, `key` is a slice into
-                // `tmp_buffer` which has since been overwritten by the `AWS4{secret}` bufPrint,
-                // so Zig passes corrupted bytes to `cache.set` (latent bug → cache never hits).
-                // We recompute the correct `{region}{service}{secret}` key here.
-                let key = buf_print(
-                    &mut tmp_buffer,
-                    format_args!(
-                        "{}{}{}",
-                        BStr::new(region),
-                        service_name,
-                        BStr::new(&self.secret_access_key)
-                    ),
-                )
-                .map_err(|_| SignError::NoSpaceLeft)?;
-                aws_cache_set(date_result.numeric_day, key, digest);
+                aws_cache_set(date_result.numeric_day, &cache_key, digest);
                 break 'brk_sign digest;
             };
 
@@ -679,10 +625,7 @@ impl S3Credentials {
                     .map_err(|_| SignError::NoSpaceLeft)?;
                 };
                 let mut sha_digest = [0u8; bun_sha_hmac::SHA256::DIGEST];
-                // PORT NOTE: was `bun_jsc::VirtualMachine::get().rare_data().boring_engine()`;
-                // BoringSSL ignores the ENGINE arg, so pass null (see `boring_engine()` doc).
-                // SAFETY: `boring_engine()` returns null (default engine).
-                unsafe { bun_sha_hmac::SHA256::hash(canonical, &mut sha_digest, boring_engine()) };
+                bun_sha_hmac::SHA256::hash(canonical, &mut sha_digest);
 
                 let sign_value = buf_print(
                     &mut tmp_buffer,
@@ -787,10 +730,7 @@ impl S3Credentials {
                 )
                 .map_err(|_| SignError::NoSpaceLeft)?;
                 let mut sha_digest = [0u8; bun_sha_hmac::SHA256::DIGEST];
-                // PORT NOTE: was `bun_jsc::VirtualMachine::get().rare_data().boring_engine()`;
-                // BoringSSL ignores the ENGINE arg, so pass null (see `boring_engine()` doc).
-                // SAFETY: `boring_engine()` returns null (default engine).
-                unsafe { bun_sha_hmac::SHA256::hash(canonical, &mut sha_digest, boring_engine()) };
+                bun_sha_hmac::SHA256::hash(canonical, &mut sha_digest);
 
                 let sign_value = buf_print(
                     &mut tmp_buffer,
@@ -825,30 +765,26 @@ impl S3Credentials {
                 .into_boxed_slice();
             }
         };
-        // errdefer free(authorization) — Box<[u8]> drops on `?`.
+        // `authorization` (Box<[u8]>) drops on `?`.
 
         if sign_query {
-            // defer free(host); defer free(amz_date); — drop at scope exit.
-            // PORT NOTE: SignResult implements Drop, so struct-update `..default()`
-            // is forbidden; mutate a default in place instead.
-            let mut r = SignResult::default();
-            r.acl = sign_options.acl;
-            r.url = authorization;
-            r.storage_class = sign_options.storage_class;
-            return Ok(r);
+            return Ok(SignResult {
+                url: authorization,
+                headers: Headers::default(),
+            });
         }
 
-        if contains_newline_or_cr(aws_content_hash)
-            || search_params.is_some_and(contains_newline_or_cr)
-            || acl.is_some_and(contains_newline_or_cr)
-            || storage_class.is_some_and(contains_newline_or_cr)
-            || content_md5.as_deref().is_some_and(contains_newline_or_cr)
-            || content_disposition.is_some_and(contains_newline_or_cr)
-            || content_encoding.is_some_and(contains_newline_or_cr)
-            || session_token.is_some_and(contains_newline_or_cr)
-            || contains_newline_or_cr(region)
-            || contains_newline_or_cr(&self.access_key_id)
-            || contains_newline_or_cr(&host)
+        if contains_newline_or_nul(aws_content_hash)
+            || search_params.is_some_and(contains_newline_or_nul)
+            || acl.is_some_and(contains_newline_or_nul)
+            || storage_class.is_some_and(contains_newline_or_nul)
+            || content_md5.as_deref().is_some_and(contains_newline_or_nul)
+            || content_disposition.is_some_and(contains_newline_or_nul)
+            || content_encoding.is_some_and(contains_newline_or_nul)
+            || session_token.is_some_and(contains_newline_or_nul)
+            || contains_newline_or_nul(region)
+            || contains_newline_or_nul(&self.access_key_id)
+            || contains_newline_or_nul(&host)
         {
             return Err(SignError::InvalidHeaderValue);
         }
@@ -862,79 +798,27 @@ impl S3Credentials {
         )
         .into_boxed_slice();
 
-        // PORT NOTE: SignResult implements Drop, so struct-update `..default()` is forbidden.
-        let mut result = SignResult::default();
-        result.amz_date = amz_date;
-        result.host = host;
-        result.authorization = authorization;
-        result.acl = sign_options.acl;
-        result.storage_class = sign_options.storage_class;
-        result.request_payer = request_payer;
-        result.url = url;
-        result._headers_len = 4;
-        // TODO(port): self-referential — _headers borrows from owned Box<[u8]> fields on SignResult.
-        // bun_picohttp::Header stores raw `*const u8, len` (verified), so the heap pointers stay
-        // valid across SignResult moves. SAFETY relies on the Box<[u8]> fields not being mutated
-        // after the corresponding header is written.
-        result._headers[0] = pico_header_new(b"x-amz-content-sha256", aws_content_hash);
-        result._headers[1] = pico_header_new(b"x-amz-date", &result.amz_date);
-        result._headers[2] = pico_header_new(b"Host", &result.host);
-        result._headers[3] = pico_header_new(b"Authorization", &result.authorization);
+        let headers = [
+            Some(Header::new(b"x-amz-content-sha256", aws_content_hash)),
+            Some(Header::new(b"x-amz-date", &amz_date)),
+            Some(Header::new(b"Host", &host)),
+            Some(Header::new(b"Authorization", &authorization)),
+            acl.map(|value| Header::new(b"x-amz-acl", value)),
+            session_token.map(|value| Header::new(b"x-amz-security-token", value)),
+            storage_class.map(|value| Header::new(b"x-amz-storage-class", value)),
+            content_disposition.map(|value| Header::new(b"content-disposition", value)),
+            content_encoding.map(|value| Header::new(b"content-encoding", value)),
+            content_md5
+                .as_deref()
+                .map(|value| Header::new(b"content-md5", value)),
+            request_payer.then_some(Header::new(b"x-amz-request-payer", b"requester")),
+        ];
+        let headers = Headers::copy_of(headers.iter().copied().flatten());
+        bun_core::secure_zero(&mut authorization);
 
-        if let Some(acl_value) = acl {
-            result._headers[result._headers_len as usize] =
-                pico_header_new(b"x-amz-acl", acl_value);
-            result._headers_len += 1;
-        }
-
-        if let Some(token) = session_token {
-            let session_token_value = Box::<[u8]>::from(token);
-            result._headers[result._headers_len as usize] =
-                pico_header_new(b"x-amz-security-token", &session_token_value);
-            result.session_token = session_token_value;
-            result._headers_len += 1;
-        }
-        if let Some(storage_class_value) = storage_class {
-            result._headers[result._headers_len as usize] =
-                pico_header_new(b"x-amz-storage-class", storage_class_value);
-            result._headers_len += 1;
-        }
-
-        if let Some(cd) = content_disposition {
-            let content_disposition_value = Box::<[u8]>::from(cd);
-            result._headers[result._headers_len as usize] =
-                pico_header_new(b"content-disposition", &content_disposition_value);
-            result.content_disposition = content_disposition_value;
-            result._headers_len += 1;
-        }
-
-        if let Some(ce) = content_encoding {
-            let content_encoding_value = Box::<[u8]>::from(ce);
-            result._headers[result._headers_len as usize] =
-                pico_header_new(b"content-encoding", &content_encoding_value);
-            result.content_encoding = content_encoding_value;
-            result._headers_len += 1;
-        }
-
-        if let Some(c_md5) = content_md5.as_deref() {
-            let content_md5_value = Box::<[u8]>::from(c_md5);
-            result._headers[result._headers_len as usize] =
-                pico_header_new(b"content-md5", &content_md5_value);
-            result.content_md5 = content_md5_value;
-            result._headers_len += 1;
-        }
-
-        if request_payer {
-            result._headers[result._headers_len as usize] =
-                pico_header_new(b"x-amz-request-payer", b"requester");
-            result._headers_len += 1;
-        }
-
-        Ok(result)
+        Ok(SignResult { url, headers })
     }
 }
-
-use bun_ptr::owned::alloc_dupe_slice as dupe_slice;
 
 // ──────────────────────────────────────────────────────────────────────────
 // DateResult / getAMZDate
@@ -951,9 +835,7 @@ fn get_amz_date() -> DateResult {
     // the code below is the same as new Date(Date.now()).toISOString()
     // Date.now() ISO string via JS removed; uses libc gmtime_r
 
-    // Create UTC timestamp
-    // TODO(port): Zig used std.time.milliTimestamp() + std.time.epoch helpers. Could move to
-    // bun_core::time equivalents; using std::time here is OK (not banned).
+    // Create UTC timestamp.
     let secs: u64 = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -975,10 +857,8 @@ fn get_amz_date() -> DateResult {
     }
 }
 
-// Port of Zig std.time.epoch.{EpochSeconds, EpochDay, YearAndDay} → Gregorian Y/M/D from
-// Unix-epoch seconds. Uses Howard Hinnant's `civil_from_days` algorithm (public domain),
-// which is what Zig's stdlib derives from. Matches credentials.zig:116-123 exactly for the
-// fields getAMZDate consumes.
+// Gregorian Y/M/D from Unix-epoch seconds, using Howard Hinnant's
+// `civil_from_days` algorithm (public domain).
 fn epoch_to_utc_components(secs: u64) -> (u32, u32, u32, u32, u32, u32, u64) {
     // returns (year, month(1-based), day(1-based), hours, minutes, seconds, seconds_into_day)
     let day_seconds = secs % 86_400;
@@ -1001,91 +881,35 @@ fn epoch_to_utc_components(secs: u64) -> (u32, u32, u32, u32, u32, u32, u64) {
     (year, month, day, hours, minutes, seconds, day_seconds)
 }
 
-pub(crate) const DIGESTED_HMAC_256_LEN: usize = 32;
+const DIGESTED_HMAC_256_LEN: usize = 32;
 
 // ──────────────────────────────────────────────────────────────────────────
 // SignResult
 // ──────────────────────────────────────────────────────────────────────────
 
 pub struct SignResult {
-    pub amz_date: Box<[u8]>,
-    pub host: Box<[u8]>,
-    pub authorization: Box<[u8]>,
     pub url: Box<[u8]>,
-
-    pub content_disposition: Box<[u8]>,
-    pub content_encoding: Box<[u8]>,
-    pub content_md5: Box<[u8]>,
-    pub session_token: Box<[u8]>,
-    pub acl: Option<ACL>,
-    pub storage_class: Option<StorageClass>,
-    pub request_payer: bool,
-    // TODO(port): self-referential — entries borrow from the Box<[u8]> fields above. PicoHeader
-    // must be a raw (ptr,len) pair; see note in sign_request.
-    pub _headers: [PicoHeader; Self::MAX_HEADERS],
-    pub _headers_len: u8,
+    headers: Headers,
 }
 
 impl SignResult {
-    pub const MAX_HEADERS: usize = 11;
-
-    pub fn headers(&self) -> &[PicoHeader] {
-        &self._headers[0..self._headers_len as usize]
-    }
-
-    pub fn mix_with_header<'b>(
-        &self,
-        headers_buffer: &'b mut [PicoHeader],
-        header: PicoHeader,
-    ) -> &'b [PicoHeader] {
-        // copy the headers to buffer
-        let len = self._headers_len as usize;
-        for (i, existing_header) in self._headers[0..len].iter().enumerate() {
-            headers_buffer[i] = *existing_header;
-        }
-        headers_buffer[len] = header;
-        &headers_buffer[0..len + 1]
-    }
-}
-
-impl Default for SignResult {
-    fn default() -> Self {
-        Self {
-            amz_date: Box::default(),
-            host: Box::default(),
-            authorization: Box::default(),
-            url: Box::default(),
-            content_disposition: Box::default(),
-            content_encoding: Box::default(),
-            content_md5: Box::default(),
-            session_token: Box::default(),
-            acl: None,
-            storage_class: None,
-            request_payer: false,
-            _headers: [pico_header_empty(); Self::MAX_HEADERS],
-            _headers_len: 0,
-        }
+    /// The signed headers, then `range` or else `content_type`.
+    pub fn headers(&self, range: Option<&[u8]>, content_type: Option<&[u8]>) -> Headers {
+        let unsigned = match (range, content_type) {
+            (Some(range), _) => Some(Header::new(b"range", range)),
+            (None, Some(value @ [_, ..])) => Some(Header::new(b"Content-Type", value)),
+            _ => None,
+        };
+        Headers::copy_of(self.headers.iter().chain(unsigned))
     }
 }
 
 impl Drop for SignResult {
     fn drop(&mut self) {
-        // Zig used bun.freeSensitive (zero-before-free) for secrets.
-        zero_sensitive(&mut self.amz_date);
-        zero_sensitive(&mut self.session_token);
-        zero_sensitive(&mut self.content_disposition);
-        zero_sensitive(&mut self.content_encoding);
-        zero_sensitive(&mut self.host);
-        zero_sensitive(&mut self.authorization);
-        zero_sensitive(&mut self.url);
-        // content_md5 was a plain free in Zig; Box drop handles it.
+        // Zero-before-free for secrets.
+        bun_core::secure_zero(&mut self.url);
+        bun_core::secure_zero(&mut self.headers.buf);
     }
-}
-
-#[inline]
-fn zero_sensitive(b: &mut Box<[u8]>) {
-    // SAFETY: `b` is exclusively borrowed; `len` bytes are valid for writes.
-    unsafe { bun_core::secure_zero(b.as_mut_ptr(), b.len()) };
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -1097,13 +921,7 @@ pub struct SignQueryOptions {
     pub expires: usize,
 }
 
-impl Default for SignQueryOptions {
-    fn default() -> Self {
-        Self { expires: 86400 }
-    }
-}
-
-// PORT NOTE: transient param-pack struct; lifetime added because every field is a caller-owned
+// transient param-pack struct; lifetime added because every field is a caller-owned
 // borrow. PORTING.md discourages struct lifetimes, but raw pointers here would be strictly worse.
 #[derive(Clone, Copy)]
 pub struct SignOptions<'a> {
@@ -1134,7 +952,11 @@ pub fn guess_bucket(endpoint: &[u8]) -> Option<&[u8]> {
             let Some(start) = strings::index_of(endpoint, b"/") else {
                 return Some(&endpoint[0..end]);
             };
-            return Some(&endpoint[start + 1..end]);
+            return Some(
+                endpoint
+                    .get(start + 1..end)
+                    .unwrap_or_else(|| &endpoint[0..end]),
+            );
         }
     } else if let Some(r2_start) = strings::index_of(endpoint, b".r2.cloudflarestorage.com") {
         // check if is <BUCKET>.<ACCOUNT_ID>.r2.cloudflarestorage.com
@@ -1147,7 +969,11 @@ pub fn guess_bucket(endpoint: &[u8]) -> Option<&[u8]> {
         let Some(start) = strings::index_of(endpoint, b"/") else {
             return Some(&endpoint[0..end]);
         };
-        return Some(&endpoint[start + 1..end]);
+        return Some(
+            endpoint
+                .get(start + 1..end)
+                .unwrap_or_else(|| &endpoint[0..end]),
+        );
     }
     None
 }
@@ -1159,7 +985,7 @@ pub fn guess_region(endpoint: &[u8]) -> &[u8] {
         }
         if let Some(end) = strings::index_of(endpoint, b".amazonaws.com") {
             if let Some(start) = strings::index_of(endpoint, b"s3.") {
-                return &endpoint[start + 3..end];
+                return endpoint.get(start + 3..end).unwrap_or(b"us-east-1");
             }
         }
         // endpoint is informed but is not s3 so auto detect
@@ -1184,7 +1010,7 @@ pub fn encode_uri_component<'b, const ENCODE_SLASH: bool>(
     input: &[u8],
     buffer: &'b mut [u8],
 ) -> Result<&'b [u8], EncodeError> {
-    // PORT NOTE: returns a borrow into `buffer`; caller must not reuse buffer while result is live.
+    // returns a borrow into `buffer`; caller must not reuse buffer while result is live.
     let mut written: usize = 0;
 
     for &c in input {
@@ -1253,8 +1079,6 @@ pub enum SignError {
     NoSpaceLeft,
 }
 
-bun_core::named_error_set!(SignError);
-
 impl<'a> Default for SignOptions<'a> {
     fn default() -> Self {
         Self {
@@ -1283,41 +1107,20 @@ pub struct S3CredentialsWithOptions {
     pub options: MultiPartUploadOptions,
     pub acl: Option<ACL>,
     pub storage_class: Option<StorageClass>,
-    // Self-referential views: these `?[]const u8` fields are NOT freed in Zig
-    // `deinit`; they borrow into the sibling `_*_slice: ZigStringSlice` fields
-    // below. `RawSlice` encodes that non-owning contract (and gives callers
-    // `.as_deref()` instead of an open-coded `unsafe { &*p }`).
-    pub content_disposition: Option<RawSlice<u8>>,
-    pub content_type: Option<RawSlice<u8>>,
-    pub content_encoding: Option<RawSlice<u8>>,
+    pub content_disposition: Option<bun_core::Utf8Bytes<'static>>,
+    pub content_type: Option<bun_core::Utf8Bytes<'static>>,
+    pub content_encoding: Option<bun_core::Utf8Bytes<'static>>,
     /// indicates if requester pays for the request (for requester pays buckets)
     pub request_payer: bool,
     /// indicates if the credentials have changed
     pub changed_credentials: bool,
-    /// indicates if the virtual hosted style is used
-    pub virtual_hosted_style: bool,
-    pub _access_key_id_slice: Option<bun_core::ZigStringSlice>,
-    pub _secret_access_key_slice: Option<bun_core::ZigStringSlice>,
-    pub _region_slice: Option<bun_core::ZigStringSlice>,
-    pub _endpoint_slice: Option<bun_core::ZigStringSlice>,
-    pub _bucket_slice: Option<bun_core::ZigStringSlice>,
-    pub _session_token_slice: Option<bun_core::ZigStringSlice>,
-    pub _content_disposition_slice: Option<bun_core::ZigStringSlice>,
-    pub _content_type_slice: Option<bun_core::ZigStringSlice>,
-    pub _content_encoding_slice: Option<bun_core::ZigStringSlice>,
 }
 
-// `deinit` only called .deinit() on each Option<ZigStringSlice>; ZigStringSlice impls Drop, so
-// the body is empty — no explicit Drop needed.
-
 // ──────────────────────────────────────────────────────────────────────────
-// SignedHeaders — runtime port of Zig comptime lookup table
+// SignedHeaders
 // ──────────────────────────────────────────────────────────────────────────
 
 /// Headers must be in alphabetical order per AWS Signature V4 spec.
-// TODO(port): Zig `packed struct(u7)` (all-bool fields). Kept as a plain struct for
-// readability of `key.field` accesses in SignedHeaders/CanonicalRequest; could move to
-// bitflags!/`#[repr(transparent)] u8`. `bits()` below preserves the u7 layout.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SignedHeadersKey {
     pub content_disposition: bool,
@@ -1332,8 +1135,7 @@ pub(crate) struct SignedHeadersKey {
 struct SignedHeaders;
 
 impl SignedHeaders {
-    // PERF(port): Zig builds a comptime [128]&'static str table via string concatenation.
-    // Rust cannot concat &str in a const loop, so we build at runtime into a caller buffer.
+    // Built at runtime into a caller buffer.
     // Could switch to a build.rs-generated static table if profiling shows this matters.
     fn get(key: SignedHeadersKey, buf: &mut [u8; 256]) -> &[u8] {
         let mut n = 0usize;
@@ -1367,22 +1169,19 @@ impl SignedHeaders {
         if key.storage_class {
             push!(b";x-amz-storage-class");
         }
-        // SAFETY: n <= 256 by construction.
-        unsafe { core::slice::from_raw_parts(buf.as_ptr(), n) }
+        &buf[..n]
     }
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// CanonicalRequest — runtime port of Zig comptime format-string dispatch
+// CanonicalRequest
 // ──────────────────────────────────────────────────────────────────────────
 
 struct CanonicalRequest;
 
 impl CanonicalRequest {
-    // PERF(port): Zig generates 128 monomorphized format strings and dispatches via
-    // `switch (bits) { inline 0..127 => |idx| ... }`. We build the canonical request at
-    // runtime with conditional writes. Same output bytes; profile if hot.
-    pub(crate) fn format<'b>(
+    // Builds the canonical request at runtime with conditional writes; profile if hot.
+    fn format<'b>(
         buf: &'b mut [u8],
         key: SignedHeadersKey,
         method: &[u8],
@@ -1461,10 +1260,14 @@ impl CanonicalRequest {
 // Helpers
 // ──────────────────────────────────────────────────────────────────────────
 
-/// Returns true if the given slice contains any CR (\r) or LF (\n) characters,
-/// which would allow HTTP header injection if used in a header value.
-fn contains_newline_or_cr(value: &[u8]) -> bool {
-    strings::index_of_any(value, b"\r\n").is_some()
+/// Returns true if the given slice contains CR, LF or NUL, which a header value cannot hold.
+fn contains_newline_or_nul(value: &[u8]) -> bool {
+    strings::index_of_any(value, b"\r\n\0").is_some()
 }
 
-// ported from: src/s3_signing/credentials.zig
+fn is_valid_host_component(value: &[u8]) -> bool {
+    !value.is_empty()
+        && value
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.' || c == b'_')
+}

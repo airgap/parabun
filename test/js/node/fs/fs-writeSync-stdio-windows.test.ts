@@ -1,21 +1,11 @@
-// Regression: on Windows, `FD.fromJSValidated(0|1|2)` used to return the
-// stdio HANDLE cached at process startup, forcing `sys_uv` to map that
-// `.system` FD back to libuv fd 0/1/2 via `FD.uv()`. `FD.uv()` compared the
-// handle against the *live* `GetStdHandle()` result, so a user-space
-// `SetStdHandle` (or `AllocConsole`/`AttachConsole`) made the round-trip fail
-// and `fs.writeSync(1, ...)` panicked with:
-//   "Cast bun.FD.uv(N[handle]) makes closing impossible!"
-// Now `fromJS`/`fromJSValidated` return `.fromUV(0|1|2)` directly, and
-// `FD.uv()` checks the cached stdio handles before `GetStdHandle`.
+// fds 0-2 are CRT descriptors: `SetStdHandle`, `AllocConsole` and `AttachConsole`
+// change what `GetStdHandle()` returns but do not rebind them.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isArm64, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
 describe.concurrent.skipIf(!isWindows)("fs.writeSync on Windows stdio/handles", () => {
-  // bun:ffi (TinyCC) is unavailable on Windows arm64, so this repro can only
-  // run on x64. The second test below covers the plain openSync→writeSync path
-  // on all Windows arches.
-  test.skipIf(isArm64)("fs.writeSync(1, ...) does not panic after SetStdHandle swaps stdout", async () => {
+  test("fs.writeSync(1, ...) does not panic after SetStdHandle swaps stdout", async () => {
     const fixture = `
       const fs = require("node:fs");
       const { dlopen } = require("bun:ffi");
@@ -58,12 +48,9 @@ describe.concurrent.skipIf(!isWindows)("fs.writeSync on Windows stdio/handles", 
         throw new Error("GetStdHandle did not change after SetStdHandle");
       }
 
-      // Before the fix this panics: the cached stdout HANDLE no longer equals
-      // the live GetStdHandle(STD_OUTPUT_HANDLE), so FD.uv() falls through to
-      // the "makes closing impossible" panic.
       const n = fs.writeSync(1, "after-setstdhandle\\n");
 
-      // fs.writeSync(1, ...) maps to libuv fd 1, which is the C runtime's
+      // fs.writeSync(1, ...) maps to fd 1, which is the C runtime's
       // original stdout — SetStdHandle does not rewire CRT fds — so the write
       // should land on the parent-observed stdout.
       k32.symbols.SetStdHandle(STD_OUTPUT_HANDLE, original);

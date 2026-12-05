@@ -3,46 +3,44 @@ use crate::properties::custom::TokenList;
 use crate::{PrintErr, Printer};
 
 /// An unknown at-rule, stored as raw tokens.
-pub struct UnknownAtRule {
+pub struct UnknownAtRule<'bump> {
     /// The name of the at-rule (without the @).
-    // TODO(port): arena lifetime — Zig `[]const u8` backed by parser arena.
-    pub name: &'static [u8],
+    pub name: &'bump [u8],
     /// The prelude of the rule.
-    pub prelude: TokenList,
+    pub(crate) prelude: TokenList<'bump>,
     /// The contents of the block, if any.
-    pub block: Option<TokenList>,
+    pub(crate) block: Option<TokenList<'bump>>,
     /// The location of the rule in the source file.
-    pub loc: Location,
+    pub(crate) loc: Location,
 }
 
-impl UnknownAtRule {
+impl<'bump> UnknownAtRule<'bump> {
     pub fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
         // #[cfg(feature = "sourcemap")]
         // dest.add_mapping(self.loc);
 
         dest.write_char(b'@')?;
-        dest.write_str(self.name)?;
+        dest.serialize_identifier(self.name)?;
 
         if !self.prelude.v.is_empty() {
             dest.write_char(b' ')?;
-            self.prelude.to_css(dest, false)?;
+            self.prelude.to_css(dest)?;
         }
 
         if let Some(block) = &self.block {
             dest.block(|d| {
                 d.newline()?;
-                block.to_css(d, false)
+                block.to_css(d)
             })
         } else {
             dest.write_char(b';')
         }
     }
 
-    pub fn deep_clone(&self, bump: &bun_alloc::Arena) -> Self {
+    pub(crate) fn deep_clone(&self, bump: &'bump bun_alloc::Arena) -> Self {
         use crate::generics::DeepClone as _;
-        // PORT NOTE: `css.implementDeepClone` field-walk. `name: &'static [u8]`
-        // is an arena-owned slice → identity copy (generics.zig "const strings"
-        // rule); `TokenList` carries `#[derive(DeepClone)]`.
+        // `name` is an arena-owned slice → identity copy; `TokenList`
+        // carries `#[derive(DeepClone)]`.
         Self {
             name: self.name,
             prelude: self.prelude.deep_clone(bump),
@@ -51,5 +49,3 @@ impl UnknownAtRule {
         }
     }
 }
-
-// ported from: src/css/rules/unknown.zig

@@ -1,7 +1,9 @@
 /**
  * zlib-ng — next-generation zlib with SIMD-accelerated CRC, adler32, hash,
  * and chunk operations across SSE2/AVX2/AVX512/NEON. Runtime CPU detection
- * picks the fastest path. Backs node:zlib and gzip Content-Encoding.
+ * picks the fastest path. Backs libpng, which `parabun:image` decodes and
+ * encodes PNG with. Upstream replaced zlib-ng with a codec in Rust for
+ * node:zlib and Content-Encoding; the fork carries this dep for libpng alone.
  *
  * Built in ZLIB_COMPAT mode so the ABI matches stock zlib (z_stream layout,
  * deflateInit_/inflateInit_ symbols).
@@ -236,7 +238,7 @@ export const zlib: Dependency = {
   },
 
   // The substituted zlib.h / zconf.h land in the build dir, not the source
-  // tree, so consumers (libarchive, bun's own bindings) include from there.
+  // tree, so consumers (lsquic, bun's own bindings) include from there.
   provides: cfg => ({
     libs: [],
     includes: [depBuildDir(cfg, "zlib")],

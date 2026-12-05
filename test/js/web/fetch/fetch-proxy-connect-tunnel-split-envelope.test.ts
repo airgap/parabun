@@ -13,14 +13,9 @@
 //      never recognized — a spec-compliant keep-alive upstream that doesn't
 //      promptly FIN would deadlock the stream.
 //
-// Root cause: `handle_short_read` stashed partial envelope bytes into
-// `state.response_message_buffer` and `handle_on_data_headers` re-entered
-// from `ProxyTunnel`'s `on_data` with `response_stage == proxy_headers`,
-// appending decrypted upstream bytes onto the stale envelope and re-parsing
-// it as the user-facing response. The fix (`src/http/lib.rs`,
-// `start_proxy_handshake`) `std::mem::take`s the buffer into a local before
-// `ProxyTunnel::start` and drops it after the TLS BIO has copied any
-// trailing payload.
+// Root cause: the buffered envelope was still there when `handle_on_data_headers`
+// re-entered from `ProxyTunnel`'s `on_data`, so the decrypted upstream bytes were
+// appended to it and the envelope was parsed again as the user-facing response.
 //
 // A CONNECT response that arrives in one TCP read does NOT trigger the bug —
 // the buffer stays empty on the first parse. This test forces two separate
@@ -28,8 +23,10 @@
 // `Bun.sleep(5)` yield so the kernel flushes the first segment and the
 // fetch client's HTTP thread consumes it before the second segment lands.
 
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tls as tlsCert } from "harness";
+import { once } from "node:events";
+import net from "node:net";
 
 // Give the subprocess headroom on slow ASAN CI machines — the combined
 // setup (Bun.serve TLS + net.createServer + fetch TLS handshake) runs
@@ -85,7 +82,7 @@ test("fetch through CONNECT proxy with split 200 envelope surfaces upstream resp
               return;
             }
             const upstreamSock = net.connect(upstreamPort, "127.0.0.1", async () => {
-              // Force handle_short_read on the client by making the CONNECT
+              // Force a short read on the client by making the CONNECT
               // 200 envelope arrive across two separate on_data() calls in
               // the fetch client. Nagle + TCP coalescence would otherwise
               // batch back-to-back writes into one segment. Disable Nagle
@@ -175,3 +172,74 @@ test("fetch through CONNECT proxy with split 200 envelope surfaces upstream resp
   });
   expect(exitCode).toBe(0);
 }, 30_000);
+
+// A head split across reads: alone, after 1xx interim responses, and with a body
+// in the same read as the end of the header block.
+describe("handle_on_data_headers split-read header accumulation", () => {
+  async function serveSplit(splitAt: number | "bytes", wire: string): Promise<Response> {
+    const server = net.createServer(socket => {
+      socket.setNoDelay(true);
+      socket.once("data", async () => {
+        if (splitAt === "bytes") {
+          for (let i = 0; i < wire.length; i++) {
+            socket.write(wire[i]);
+            await new Promise(r => setImmediate(r));
+          }
+        } else {
+          socket.write(wire.slice(0, splitAt));
+          await Bun.sleep(5);
+          socket.write(wire.slice(splitAt));
+        }
+        socket.end();
+      });
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as net.AddressInfo;
+    try {
+      return await fetch(`http://127.0.0.1:${port}/`, { keepalive: false });
+    } finally {
+      server.close();
+    }
+  }
+
+  test.concurrent("byte-by-byte headers with a leading 100 Continue", async () => {
+    const res = await serveSplit(
+      "bytes",
+      "HTTP/1.1 100 Continue\r\n\r\n" + "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello",
+    );
+    expect({ status: res.status, ct: res.headers.get("content-type"), body: await res.text() }).toEqual({
+      status: 200,
+      ct: "text/plain",
+      body: "hello",
+    });
+  });
+
+  test.concurrent("multiple 1xx responses accumulated across reads then final 204", async () => {
+    const interim = "HTTP/1.1 102 Processing\r\n\r\n";
+    // Split lands mid-second-interim so the second read must be appended to the
+    // already-buffered tail before the loop can consume both and the 204.
+    const res = await serveSplit(
+      interim.length + 10,
+      interim + interim + "HTTP/1.1 204 No Content\r\nX-Foo: bar\r\n\r\n",
+    );
+    expect({ status: res.status, xfoo: res.headers.get("x-foo"), body: await res.text() }).toEqual({
+      status: 204,
+      xfoo: "bar",
+      body: "",
+    });
+  });
+
+  test.concurrent("chunked body in the same read as the buffered header tail", async () => {
+    // Split at 30 so the first read buffers a partial header block and the
+    // second read brings the rest of the headers plus the whole chunked body in
+    // one on_data() call.
+    const res = await serveSplit(30, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+    expect({ status: res.status, body: await res.text() }).toEqual({ status: 200, body: "hello" });
+  });
+
+  test.concurrent("content-length body in the same read as the buffered header tail", async () => {
+    // Non-chunked single-packet body: handle_response_body_from_single_packet.
+    const res = await serveSplit(30, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+    expect({ status: res.status, body: await res.text() }).toEqual({ status: 200, body: "hello" });
+  });
+});

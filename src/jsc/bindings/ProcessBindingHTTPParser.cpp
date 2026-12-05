@@ -1,47 +1,27 @@
 #include "ProcessBindingHTTPParser.h"
 #include "ZigGlobalObject.h"
-#include "llhttp/llhttp.h"
+
+extern "C" SYSV_ABI JSC::EncodedJSValue Bun__HTTPParser__createMethods(JSC::JSGlobalObject*);
+extern "C" SYSV_ABI JSC::EncodedJSValue Bun__HTTPParser__createAllMethods(JSC::JSGlobalObject*);
+extern "C" SYSV_ABI JSC::EncodedJSValue Bun__HTTPParser__createConstructor(JSC::JSGlobalObject*);
 
 namespace Bun {
 
 using namespace JSC;
 
-static JSValue ProcessBindingHTTPParser_methods(VM& vm, JSObject* binding)
+template<auto create>
+static JSValue createInRust(VM& vm, JSObject* binding)
 {
-    JSGlobalObject* globalObject = binding->globalObject();
-
-    JSArray* methods = constructEmptyArray(globalObject, nullptr, 35);
-
-    int index = 0;
-#define FOR_EACH_METHOD(num, name, string) \
-    methods->putDirectIndex(globalObject, index++, jsString(vm, #string##_str));
-    HTTP_METHOD_MAP(FOR_EACH_METHOD)
-#undef FOR_EACH_METHOD
-
-    return methods;
+    // reifyAllStaticProperties calls PropertyCallback builders without checking for exceptions, so check here.
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    JSValue value = JSValue::decode(create(defaultGlobalObject(binding->globalObject())));
+    RETURN_IF_EXCEPTION(scope, {});
+    return value;
 }
 
-static JSValue ProcessBindingHTTPParser_allMethods(VM& vm, JSObject* binding)
-{
-    JSGlobalObject* globalObject = binding->globalObject();
-
-    JSArray* methods = constructEmptyArray(globalObject, nullptr, 47);
-
-    int index = 0;
-#define FOR_EACH_METHOD(num, name, string) \
-    methods->putDirectIndex(globalObject, index++, jsString(vm, #string##_str));
-    HTTP_ALL_METHOD_MAP(FOR_EACH_METHOD)
-#undef FOR_EACH_METHOD
-
-    return methods;
-}
-
-static JSValue ProcessBindingHTTPParser_HTTPParser(VM& vm, JSObject* binding)
-{
-    auto* lexicalGlobalObject = binding->globalObject();
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    return globalObject->m_JSHTTPParserClassStructure.constructor(lexicalGlobalObject);
-}
+static constexpr auto ProcessBindingHTTPParser_methods = createInRust<Bun__HTTPParser__createMethods>;
+static constexpr auto ProcessBindingHTTPParser_allMethods = createInRust<Bun__HTTPParser__createAllMethods>;
+static constexpr auto ProcessBindingHTTPParser_HTTPParser = createInRust<Bun__HTTPParser__createConstructor>;
 
 static JSValue ProcessBindingHTTPParser_ConnectionsList(VM& vm, JSObject* binding)
 {

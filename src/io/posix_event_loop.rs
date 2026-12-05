@@ -1,46 +1,21 @@
-#[cfg(unix)]
-use core::ffi::c_int;
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::fmt;
-#[cfg(unix)]
 use core::ptr;
 
-#[cfg(not(windows))]
 use bun_sys::{self as sys, Fd};
-use bun_uws_sys::Loop as UwsLoop;
+use bun_uws_sys::Loop;
 
-pub type Loop = UwsLoop;
-
-// PORT NOTE: `addActive`/`subActive` live on `PosixLoop` in Zig (uws_sys/Loop.zig)
-// but the Rust `bun_uws_sys::Loop` only exposes `inc`/`dec`/`ref_`/`unref`. The
-// `active` counter is a public field, so inline the saturating math here until
-// `bun_uws_sys` grows `add_active`/`sub_active`. On Windows the uws loop has no
-// such counter (libuv tracks active handles itself); `posix_event_loop` is only
-// reachable from non-Windows `Loop` consumers, so the Windows arm is a no-op.
-#[cfg(not(windows))]
-#[inline]
-fn loop_add_active(loop_: &mut Loop, value: u32) {
-    loop_.active = loop_.active.saturating_add(value);
-}
-#[cfg(not(windows))]
-#[inline]
-fn loop_sub_active(loop_: &mut Loop, value: u32) {
-    loop_.active = loop_.active.saturating_sub(value);
-}
-
-bun_core::declare_scope!(KeepAlive, visible);
-
-#[cfg(not(windows))]
 use bun_sys::syslog;
 
-/// Local port of `Maybe(T).errnoSys` (Zig: src/runtime/node.zig). `bun_sys`
+/// Local `errno_sys` helper. `bun_sys`
 /// does not yet expose this helper on `Result<T>`; once it does, drop this and
 /// call `sys::Result::<()>::errno_sys` directly.
 ///
 /// Decodes the -1-sentinel *return-code* convention (the thread-local errno is
 /// only read when `rc` is the all-ones failure value). Do NOT feed it a value
 /// that already is an errno — use [`kevent_change_error`] for those.
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[inline]
 fn errno_sys<R>(rc: R, syscall: sys::Tag) -> Option<sys::Result<()>>
 where
@@ -55,11 +30,8 @@ where
 /// Error for a kevent changelist entry that came back with `EV_ERROR` set:
 /// the kernel stores the errno *value* in `data`. That is not the -1-sentinel
 /// return-code convention `errno_sys` decodes — feeding `data` through it
-/// yields `None` for every real errno. `EV_DELETE` reports EBADF/ENOENT here
-/// when the knote is already gone (e.g. the fd was closed while the poll was
-/// still registered, which removes its kevents); the deinit path tolerates
-/// that race by discarding the returned error.
-#[cfg(any(target_os = "macos", all(test, not(windows))))]
+/// yields `None` for every real errno.
+#[cfg(any(target_os = "macos", test))]
 #[inline]
 fn kevent_change_error(data: i64) -> sys::Result<()> {
     sys::Result::Err(sys::Error::from_code(
@@ -68,65 +40,27 @@ fn kevent_change_error(data: i64) -> sys::Result<()> {
     ))
 }
 
-pub use crate::{EventLoopCtx, EventLoopCtxKind, EventLoopKind, OpaqueCallback};
-
-unsafe extern "Rust" {
-    /// Defined `#[no_mangle]` in `bun_runtime::jsc_hooks`.
-    // safe: by-value enum arg only; the `#[no_mangle] pub fn` body in
-    // `bun_runtime::jsc_hooks` is itself a safe fn (reads process globals) —
-    // no memory-safety preconditions.
-    safe fn __bun_get_vm_ctx(kind: AllocatorType) -> EventLoopCtx;
-}
-
-/// Kind of fd a `FilePoll` (or pipe reader/writer) is wrapping. Lives here so
-/// `bun_io` (which now depends on this crate) and `FilePoll::file_type` share
-/// one definition; `bun_io::pipes` re-exports it for downstream callers.
-// PORT NOTE: Zig defines this in src/io/pipes.zig; sunk one tier to break the
-// io↔aio cycle (FilePoll::file_type was the only aio→io edge).
-#[derive(Copy, Clone, Eq, PartialEq)]
-pub enum FileType {
-    File,
-    Pipe,
-    NonblockingPipe,
-    Socket,
-}
-
-impl FileType {
-    pub fn is_pollable(self) -> bool {
-        matches!(
-            self,
-            FileType::Pipe | FileType::NonblockingPipe | FileType::Socket
-        )
-    }
-
-    pub fn is_blocking(self) -> bool {
-        self == FileType::Pipe
-    }
-}
-
-#[inline]
-pub fn get_vm_ctx(kind: AllocatorType) -> EventLoopCtx {
-    // Link-time-resolved Rust-ABI fn; `kind` selects between the
-    // process-global JS VM and Mini loop, both initialised before any
-    // `KeepAlive`/`FilePoll` caller reaches this.
-    __bun_get_vm_ctx(kind)
-}
-
-/// JS-thread [`EventLoopCtx`] for `KeepAlive::{ref_,unref}` / `FilePoll`.
+/// Is this errno from a failed deregistration just "the registration is
+/// already gone"? Two routine producers:
+/// - the fd was closed while the poll was still registered (close() removes
+///   an fd's kevents; epoll drops closed fds automatically) → EBADF/ENOENT
+/// - on macOS, closing a pty master marks the slave's knotes
+///   `EV_EOF|EV_ONESHOT`, so the kernel deletes them when the hangup event is
+///   delivered; the reader's teardown `EV_DELETE` then finds nothing → ENOENT.
+///   This happens on every terminal window/tab close while a tty is polled.
 ///
-/// Zig passed `*jsc.VirtualMachine` directly via `anytype` dispatch
-/// (`posix_event_loop.zig:45`); the Rust crate split routes through the
-/// link-time `__bun_get_vm_ctx` hook installed by `bun_runtime::init()`.
-/// Every `Js`-tier caller (i.e. everything outside the install/Mini loop)
-/// wants exactly `get_vm_ctx(AllocatorType::Js)`, so this shorthand replaces
-/// the ~21 byte-identical local wrappers each ported file grew independently.
+/// Both mean the kernel-side state already matches what unregistration wants,
+/// so they count as success — in particular the registration flags must still
+/// be cleared, which an error return would skip, leaving the poll claiming to
+/// be registered and re-issuing doomed deletes on later teardown calls. libuv
+/// ignores the same errnos for its kqueue/epoll delete operations.
 #[inline]
-pub fn js_vm_ctx() -> EventLoopCtx {
-    get_vm_ctx(AllocatorType::Js)
+fn deregistration_already_gone(errno: sys::E) -> bool {
+    matches!(errno, sys::E::ENOENT | sys::E::EBADF)
 }
 
-// `KeepAlive` (struct + 14-method impl) was duplicated here and in
-// `windows_event_loop.rs`; both copies now live in `crate::keep_alive`.
+use crate::owner::{__bun_run_io, IoEvent, Owner};
+use crate::{EventLoopCtx, EventLoopCtxKind, FileType};
 
 // ──────────────────────────────────────────────────────────────────────────
 // FilePoll
@@ -135,11 +69,10 @@ pub fn js_vm_ctx() -> EventLoopCtx {
 // `KQueueGenerationNumber` is `usize` on macOS-debug, else a zero-size sentinel.
 #[cfg(all(target_os = "macos", debug_assertions))]
 type KQueueGenerationNumber = usize;
-#[cfg(all(unix, not(all(target_os = "macos", debug_assertions))))]
-type KQueueGenerationNumber = u8; // PORT NOTE: Zig uses `u0`; smallest Rust int is u8. Gated by cfg below.
+#[cfg(not(all(target_os = "macos", debug_assertions)))]
+type KQueueGenerationNumber = u8; // Note: conceptually zero-width; smallest Rust int is u8. Gated by cfg below.
 
-// PORTING.md §Global mutable state: counter → Atomic. Debug-only diagnostic;
-// `Relaxed` matches Zig's `+%=` (no synchronization implied).
+// Debug-only diagnostic; `Relaxed` (no synchronization implied).
 #[cfg(all(target_os = "macos", debug_assertions))]
 static MAX_GENERATION_NUMBER: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
@@ -174,163 +107,68 @@ fn make_kevent(
     ev
 }
 
-/// Zig std's `.freebsd` `EV` struct omits EOF; the kernel value is the
+/// The kernel value is the
 /// same as Darwin/OpenBSD (sys/event.h: `#define EV_EOF 0x8000`).
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 const EV_EOF: u16 = 0x8000;
 
-// PORT NOTE: Zig's `kqueue_or_epoll` comptime literal was only spliced into a
-// `panicLog` that the Rust port routes through `bun_output::panic!` (which
-// already names the syscall via `Tag`). No remaining call site → dropped.
-
-// ──────────────────────────────────────────────────────────────────────────
-// FilePoll Owner — hot-path tag+ptr (CYCLEBREAK §Hot dispatch list).
-// Low tier (here) stores `(tag: u8, ptr: *mut ())`; `bun_runtime::dispatch::on_poll`
-// owns the per-tag `match` so the variant types are never named in this crate.
-// ──────────────────────────────────────────────────────────────────────────
-
-/// Closed set of `FilePoll` owner kinds. Variant types live in higher-tier
-/// crates; `__bun_run_file_poll` (link-time, in `bun_runtime::dispatch`)
-/// matches on this and calls the per-kind handler directly — same enum-dispatch
-/// shape as `EventLoopCtx`, with the match on the runtime side because there
-/// are 13 variants × 1 dispatch fn (vs 2 × 9 for `EventLoopCtx`).
-#[repr(u8)]
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub enum PollTag {
-    Null = 0,
-    FileSink,
-    StaticPipeWriter,
-    ShellStaticPipeWriter,
-    SecurityScanStaticPipeWriter,
-    BufferedReader,
-    DnsResolver,
-    GetAddrInfoRequest,
-    Request,
-    Process,
-    ShellBufferedWriter,
-    TerminalPoll,
-    ParentDeathWatchdog,
-    LifecycleScriptSubprocessOutputReader,
-}
-
-/// Compatibility module — call sites in `bun_runtime`/`bun_install` still spell
-/// `poll_tag::FILE_SINK`. Re-export the enum variants under the old constant
-/// names; the literal values are unchanged. New code should use
-/// `PollTag::FileSink` directly.
-pub mod poll_tag {
-    use super::PollTag;
-    pub const NULL: PollTag = PollTag::Null;
-    pub const FILE_SINK: PollTag = PollTag::FileSink;
-    pub const STATIC_PIPE_WRITER: PollTag = PollTag::StaticPipeWriter;
-    pub const SHELL_STATIC_PIPE_WRITER: PollTag = PollTag::ShellStaticPipeWriter;
-    pub const SECURITY_SCAN_STATIC_PIPE_WRITER: PollTag = PollTag::SecurityScanStaticPipeWriter;
-    pub const BUFFERED_READER: PollTag = PollTag::BufferedReader;
-    pub const DNS_RESOLVER: PollTag = PollTag::DnsResolver;
-    pub const GET_ADDR_INFO_REQUEST: PollTag = PollTag::GetAddrInfoRequest;
-    pub const REQUEST: PollTag = PollTag::Request;
-    pub const PROCESS: PollTag = PollTag::Process;
-    pub const SHELL_BUFFERED_WRITER: PollTag = PollTag::ShellBufferedWriter;
-    pub const TERMINAL_POLL: PollTag = PollTag::TerminalPoll;
-    pub const PARENT_DEATH_WATCHDOG: PollTag = PollTag::ParentDeathWatchdog;
-    pub const LIFECYCLE_SCRIPT_SUBPROCESS_OUTPUT_READER: PollTag =
-        PollTag::LifecycleScriptSubprocessOutputReader;
-}
-
-#[derive(Copy, Clone)]
-pub struct Owner {
-    pub tag: PollTag,
-    pub ptr: *mut (),
-}
-
-impl Owner {
-    pub const NULL: Owner = Owner {
-        tag: PollTag::Null,
-        ptr: core::ptr::null_mut(),
-    };
-    #[inline]
-    pub const fn new(tag: PollTag, ptr: *mut ()) -> Owner {
-        Owner { tag, ptr }
-    }
-    #[inline]
-    pub fn is_null(&self) -> bool {
-        self.ptr.is_null()
-    }
-    #[inline]
-    pub fn clear(&mut self) {
-        *self = Self::NULL;
-    }
-    #[inline]
-    pub fn tag(&self) -> PollTag {
-        self.tag
-    }
-}
-
-unsafe extern "Rust" {
-    fn __bun_run_file_poll(poll: *mut crate::FilePoll, size_or_offset: i64);
-}
-
-#[repr(u8)]
-#[derive(Copy, Clone, PartialEq, Eq, Default)]
-pub enum AllocatorType {
-    #[default]
-    Js,
-    Mini,
-}
-
-// `FilePoll`/`Store` here are POSIX-specific (kqueue/epoll registration,
-// generation_number, allocator_type). On Windows the variants live in
-// `windows_event_loop`; the shared `EventLoopCtxVTable` above names
-// `crate::FilePoll`/`crate::Store` so the right one is picked.
-#[cfg(not(windows))]
+/// Shared borrows only: the kernel holds its address.
 pub struct FilePoll {
-    pub fd: Fd,
-    pub flags: FlagsSet,
-    pub owner: Owner,
+    fd: Fd,
+    flags: Cell<FlagsSet>,
+    owner: Cell<Owner>,
 
     /// We re-use FilePoll objects to avoid allocating new ones.
     ///
     /// That means we might run into situations where the event is stale.
     /// on macOS kevent64 has an extra pointer field so we use it for that
     /// linux doesn't have a field like that
-    pub generation_number: KQueueGenerationNumber,
-    pub next_to_free: *mut FilePoll,
+    generation_number: KQueueGenerationNumber,
+    next_to_free: Cell<*mut FilePoll>,
 
-    pub allocator_type: AllocatorType,
+    /// Where it is registered and counted, and whose `Store` the slot is from.
+    event_loop: EventLoopCtx,
 }
 
-#[cfg(not(windows))]
-impl Default for FilePoll {
-    fn default() -> Self {
-        Self {
-            fd: INVALID_FD,
-            flags: FlagsSet::empty(),
-            owner: Owner::NULL,
-            generation_number: 0,
-            next_to_free: ptr::null_mut(),
-            allocator_type: AllocatorType::Js,
-        }
-    }
-}
-
-#[cfg(not(windows))]
 impl FilePoll {
-    fn update_flags(&mut self, updated: FlagsSet) {
-        let mut flags = self.flags;
-        flags.remove(Flags::Readable);
-        flags.remove(Flags::Writable);
-        flags.remove(Flags::Process);
-        flags.remove(Flags::Machport);
-        flags.remove(Flags::Eof);
-        flags.remove(Flags::Hup);
-
-        flags |= updated;
-        self.flags = flags;
+    pub fn has_flag(&self, flag: Flags) -> bool {
+        self.flags.get().contains(flag)
     }
 
-    pub fn file_type(&self) -> FileType {
-        let flags = self.flags;
+    pub(crate) fn set_flag(&self, flag: Flags) {
+        self.flags.update(|flags| flags | flag);
+    }
+
+    fn remove_flags(&self, removed: impl Into<FlagsSet>) {
+        self.flags.update(|flags| flags - removed);
+    }
+
+    /// # Safety
+    /// See [`crate::OwnedFilePoll::new`].
+    pub(crate) unsafe fn set_owner(&self, owner: Owner) {
+        self.owner.set(owner);
+    }
+
+    fn update_flags(&self, updated: FlagsSet) {
+        self.remove_flags(
+            Flags::Readable
+                | Flags::Writable
+                | Flags::Process
+                | Flags::Machport
+                | Flags::MemoryPressure
+                | Flags::Eof
+                | Flags::Hup,
+        );
+        self.flags.update(|flags| flags | updated);
+    }
+
+    pub(crate) fn file_type(&self) -> FileType {
+        let flags = self.flags.get();
         if flags.contains(Flags::Socket) {
             return FileType::Socket;
+        }
+        if flags.contains(Flags::Tty) {
+            return FileType::File;
         }
         if flags.contains(Flags::Nonblocking) {
             return FileType::NonblockingPipe;
@@ -338,307 +176,134 @@ impl FilePoll {
         FileType::Pipe
     }
 
-    // PORT NOTE: Zig `onKQueueEvent`/`onEpollEvent` take `_: *Loop` (unused, raw-pointer
-    // semantics). The Rust signatures drop the loop parameter entirely: holding a
-    // protected `&mut Loop` across `on_update` would alias the fresh `&mut Loop`
-    // that downstream `__bun_run_file_poll` handlers conjure via
-    // `EventLoopCtx::platform_event_loop()` when they re-enter the loop
-    // (`register_with_fd`/`unregister`/`deinit`).
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-    pub fn on_kqueue_event(&mut self, kqueue_event: &KQueueEvent) {
+    fn on_kqueue_event(&self, kqueue_event: &KQueueEvent) -> IoEvent {
         self.update_flags(Flags::from_kqueue_event(kqueue_event));
         syslog!("onKQueueEvent: {}", self);
 
         #[cfg(all(target_os = "macos", debug_assertions))]
         debug_assert!(self.generation_number == kqueue_event.ext[0] as usize);
 
-        self.on_update(kqueue_event.data as i64);
+        // EVFILT_MEMORYSTATUS reports the pressure level in `fflags`, not `data`;
+        // thread it through `size_or_offset` so the dispatch arm can read it.
+        #[cfg(target_os = "macos")]
+        if kqueue_event.filter == bun_sys::darwin::EVFILT::MEMORYSTATUS {
+            return self.on_update(kqueue_event.fflags as i64);
+        }
+
+        self.on_update(kqueue_event.data as i64)
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub fn on_epoll_event(&mut self, epoll_event: &bun_sys::linux::epoll_event) {
+    fn on_epoll_event(&self, epoll_event: &bun_sys::linux::epoll_event) -> IoEvent {
         self.update_flags(Flags::from_epoll_event(epoll_event));
-        self.on_update(0);
+        self.on_update(0)
     }
 
-    pub fn clear_event(&mut self, flag: Flags) {
-        self.flags.remove(flag);
+    /// Returns whether it was ever registered.
+    fn reset(&self, force_unregister: bool) -> bool {
+        let _ = self.unregister(force_unregister);
+
+        self.owner.set(Owner::NULL);
+        self.flags.take().contains(Flags::WasEverRegistered)
     }
 
-    pub fn is_readable(&mut self) -> bool {
-        let readable = self.flags.contains(Flags::Readable);
-        self.flags.remove(Flags::Readable);
-        readable
+    pub(crate) fn is_registered(&self) -> bool {
+        self.has_flag(Flags::PollWritable)
+            || self.has_flag(Flags::PollReadable)
+            || self.has_flag(Flags::PollProcess)
+            || self.has_flag(Flags::PollMachport)
+            || self.has_flag(Flags::PollMemoryPressure)
     }
 
-    pub fn is_hup(&mut self) -> bool {
-        let readable = self.flags.contains(Flags::Hup);
-        self.flags.remove(Flags::Hup);
-        readable
-    }
-
-    pub fn is_eof(&mut self) -> bool {
-        let readable = self.flags.contains(Flags::Eof);
-        self.flags.remove(Flags::Eof);
-        readable
-    }
-
-    pub fn is_writable(&mut self) -> bool {
-        let readable = self.flags.contains(Flags::Writable);
-        self.flags.remove(Flags::Writable);
-        readable
-    }
-
-    // PORT NOTE: not `impl Drop` — FilePoll is pool-allocated (HiveArray) and explicitly
-    // put back via `Store::put`; Drop would be wrong here.
-    pub fn deinit(&mut self) {
-        let ctx = get_vm_ctx(self.allocator_type);
-        self.deinit_possibly_defer(ctx, false);
-    }
-
-    pub fn deinit_force_unregister(&mut self) {
-        let ctx = get_vm_ctx(self.allocator_type);
-        self.deinit_possibly_defer(ctx, true);
-    }
-
-    fn deinit_possibly_defer(&mut self, vm: EventLoopCtx, force_unregister: bool) {
-        // `loop_mut()` is the crate-private nonnull-asref accessor (single
-        // deref in `EventLoopCtx`); the `&mut Loop` is consumed by `unregister`
-        // and dropped before any `&mut Store` is materialised.
-        let _ = self.unregister(vm.loop_mut(), force_unregister);
-
-        self.owner.clear();
-        let was_ever_registered = self.flags.contains(Flags::WasEverRegistered);
-        self.flags = FlagsSet::empty();
-        self.fd = INVALID_FD;
-        // `self` may live inside the `Store.hive` inline array, so a
-        // `&mut Store` taken while `&mut self` is live would assert unique
-        // access over the slot and invalidate `self`'s tag (Stacked Borrows).
-        // Decay `self` to a raw slot pointer first, *then* materialise the
-        // `&mut Store` via the crate-private backref-deref accessor.
-        let this = ptr::NonNull::from(self);
-        // `file_polls_mut()` is the per-thread set-once `Store` back-pointer
-        // (`BackRef`-shaped); `&mut self` has been retired to `this` above so
-        // the `&mut Store` it produces is the sole unique borrow into the hive.
-        // `Store::put` touches `this` only via raw-pointer ops (see its doc).
-        vm.file_polls_mut().put(this, vm, was_ever_registered);
-    }
-
-    pub fn deinit_with_vm(&mut self, vm: EventLoopCtx) {
-        self.deinit_possibly_defer(vm, false);
-    }
-
-    pub fn is_registered(&self) -> bool {
-        self.flags.contains(Flags::PollWritable)
-            || self.flags.contains(Flags::PollReadable)
-            || self.flags.contains(Flags::PollProcess)
-            || self.flags.contains(Flags::PollMachport)
-    }
-
-    pub fn on_update(&mut self, size_or_offset: i64) {
-        if self.flags.contains(Flags::OneShot) && !self.flags.contains(Flags::NeedsRearm) {
-            self.flags.insert(Flags::NeedsRearm);
+    fn on_update(&self, size_or_offset: i64) -> IoEvent {
+        if self.has_flag(Flags::OneShot) {
+            self.set_flag(Flags::NeedsRearm);
         }
 
-        debug_assert!(!self.owner.is_null());
-
-        // Hot-path hoisted-match: the per-tag `switch` lives in
-        // `bun_runtime::dispatch::__bun_run_file_poll` (link-time extern) so
-        // this T3 crate names no variant types. // PERF(port): was inline switch.
-        // SAFETY: `self` is a live FilePoll for the duration of the call
-        // (guaranteed by the uws loop callback contract).
-        unsafe { __bun_run_file_poll(self, size_or_offset) };
+        IoEvent {
+            fd: self.fd,
+            flags: self.flags.get(),
+            size_or_offset,
+        }
     }
 
     #[inline]
-    pub fn is_active(&self) -> bool {
-        self.flags.contains(Flags::HasIncrementedPollCount)
-    }
-
-    #[inline]
-    pub fn is_watching(&self) -> bool {
-        !self.flags.contains(Flags::NeedsRearm)
-            && (self.flags.contains(Flags::PollReadable)
-                || self.flags.contains(Flags::PollWritable)
-                || self.flags.contains(Flags::PollProcess))
+    pub(crate) fn is_watching(&self) -> bool {
+        !self.has_flag(Flags::NeedsRearm)
+            && (self.has_flag(Flags::PollReadable)
+                || self.has_flag(Flags::PollWritable)
+                || self.has_flag(Flags::PollProcess))
     }
 
     /// This decrements the active counter if it was previously incremented
     /// "active" controls whether or not the event loop should potentially idle
-    pub fn disable_keeping_process_alive(&mut self, event_loop_ctx: EventLoopCtx) {
-        event_loop_ctx
-            .loop_sub_active(self.flags.contains(Flags::HasIncrementedActiveCount) as u32);
+    pub fn disable_keeping_process_alive(&self) {
+        self.event_loop
+            .loop_sub_active(self.has_flag(Flags::HasIncrementedActiveCount) as u32);
 
-        self.flags.remove(Flags::KeepsEventLoopAlive);
-        self.flags.remove(Flags::HasIncrementedActiveCount);
+        self.remove_flags(Flags::KeepsEventLoopAlive | Flags::HasIncrementedActiveCount);
     }
 
-    #[inline]
-    pub fn can_enable_keeping_process_alive(&self) -> bool {
-        self.flags.contains(Flags::KeepsEventLoopAlive)
-            && self.flags.contains(Flags::HasIncrementedPollCount)
+    pub fn enable_keeping_process_alive(&self) {
+        self.event_loop
+            .loop_add_active((!self.has_flag(Flags::HasIncrementedActiveCount)) as u32);
+
+        self.set_flag(Flags::KeepsEventLoopAlive);
+        self.set_flag(Flags::HasIncrementedActiveCount);
     }
 
-    pub fn set_keeping_process_alive(&mut self, event_loop_ctx: EventLoopCtx, value: bool) {
+    pub(crate) fn set_keeping_process_alive(&self, value: bool) {
         if value {
-            self.enable_keeping_process_alive(event_loop_ctx);
+            self.enable_keeping_process_alive()
         } else {
-            self.disable_keeping_process_alive(event_loop_ctx);
+            self.disable_keeping_process_alive()
         }
-    }
-
-    pub fn enable_keeping_process_alive(&mut self, event_loop_ctx: EventLoopCtx) {
-        if self.flags.contains(Flags::Closed) {
-            return;
-        }
-
-        event_loop_ctx
-            .loop_add_active((!self.flags.contains(Flags::HasIncrementedActiveCount)) as u32);
-
-        self.flags.insert(Flags::KeepsEventLoopAlive);
-        self.flags.insert(Flags::HasIncrementedActiveCount);
     }
 
     /// Only intended to be used from EventLoop.Pollable
-    fn deactivate(&mut self, loop_: &mut Loop) {
-        if self.flags.contains(Flags::HasIncrementedPollCount) {
+    fn deactivate(&self, loop_: &Loop) {
+        if self.has_flag(Flags::HasIncrementedPollCount) {
             loop_.dec();
         }
-        self.flags.remove(Flags::HasIncrementedPollCount);
+        self.remove_flags(Flags::HasIncrementedPollCount);
 
-        loop_sub_active(
-            loop_,
-            self.flags.contains(Flags::HasIncrementedActiveCount) as u32,
-        );
-        self.flags.remove(Flags::KeepsEventLoopAlive);
-        self.flags.remove(Flags::HasIncrementedActiveCount);
+        loop_.sub_active(self.has_flag(Flags::HasIncrementedActiveCount) as u32);
+        self.remove_flags(Flags::KeepsEventLoopAlive | Flags::HasIncrementedActiveCount);
     }
 
     /// Only intended to be used from EventLoop.Pollable
-    fn activate(&mut self, loop_: &mut Loop) {
-        self.flags.remove(Flags::Closed);
-
-        if !self.flags.contains(Flags::HasIncrementedPollCount) {
+    fn activate(&self, loop_: &Loop) {
+        if !self.has_flag(Flags::HasIncrementedPollCount) {
             loop_.inc();
         }
-        self.flags.insert(Flags::HasIncrementedPollCount);
+        self.set_flag(Flags::HasIncrementedPollCount);
 
-        if self.flags.contains(Flags::KeepsEventLoopAlive) {
-            loop_add_active(
-                loop_,
-                (!self.flags.contains(Flags::HasIncrementedActiveCount)) as u32,
-            );
-            self.flags.insert(Flags::HasIncrementedActiveCount);
+        if self.has_flag(Flags::KeepsEventLoopAlive) {
+            loop_.add_active((!self.has_flag(Flags::HasIncrementedActiveCount)) as u32);
+            self.set_flag(Flags::HasIncrementedActiveCount);
         }
     }
 
-    /// Build a fully-initialized `FilePoll` value for `Store::get_init`.
-    ///
-    /// PORT NOTE: the previous `&mut *pool.get()` + field-assign pattern was
-    /// instant validity UB — `FilePoll.owner`/`allocator_type` are enums with
-    /// niches, and `&mut FilePoll` over an uninitialized hive slot asserts a
-    /// valid discriminant. It also left `generation_number` uninitialized on
-    /// non-macOS-debug builds and then read it in the `syslog!` below. Building
-    /// the whole struct by value fixes both.
-    #[inline]
-    fn new_value(vm: EventLoopCtx, fd: Fd, flags: FlagsSet, owner: Owner) -> FilePoll {
-        FilePoll {
-            fd,
-            flags,
-            owner,
-            next_to_free: ptr::null_mut(),
-            allocator_type: if vm.is_js() { AllocatorType::Js } else { AllocatorType::Mini },
-            #[cfg(all(target_os = "macos", debug_assertions))]
-            // Matches Zig `max_generation_number +%= 1`; single-threaded event
-            // loop so `Relaxed` ordering is sufficient.
-            generation_number: MAX_GENERATION_NUMBER
-                .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-                .wrapping_add(1),
-            #[cfg(not(all(target_os = "macos", debug_assertions)))]
-            generation_number: 0,
-        }
-    }
-
-    // PORT NOTE: Zig branches on @TypeOf(vm) for *PackageManager, EventLoopHandle, else.
-    // Callers normalize to EventLoopCtx before calling.
-    pub fn init(vm: EventLoopCtx, fd: Fd, flags: FlagsSet, owner: Owner) -> *mut FilePoll {
-        let value = Self::new_value(vm, fd, flags, owner);
-        let generation_number = value.generation_number;
-        let poll = vm.alloc_file_poll(value).as_ptr();
-        syslog!(
-            "FilePoll.init(0x{:x}, generation_number={}, fd={})",
-            poll as usize,
-            generation_number,
-            fd
-        );
-        poll
-    }
-
-    #[inline]
-    pub fn can_ref(&self) -> bool {
-        !self.flags.contains(Flags::HasIncrementedPollCount)
-    }
-
-    #[inline]
-    pub fn can_unref(&self) -> bool {
-        self.flags.contains(Flags::HasIncrementedPollCount)
-    }
-
-    /// Prevent a poll from keeping the process alive.
-    pub fn unref(&mut self, event_loop_ctx: EventLoopCtx) {
-        syslog!("unref");
-        self.disable_keeping_process_alive(event_loop_ctx);
-    }
-
-    /// Allow a poll to keep the process alive.
-    pub fn ref_(&mut self, event_loop_ctx: EventLoopCtx) {
-        if self.flags.contains(Flags::Closed) {
-            return;
-        }
-        syslog!("ref");
-        self.enable_keeping_process_alive(event_loop_ctx);
-    }
-
-    pub fn on_ended(&mut self, event_loop_ctx: EventLoopCtx) {
-        self.flags.remove(Flags::KeepsEventLoopAlive);
-        self.flags.insert(Flags::Closed);
-        // `loop_mut()` — crate-private nonnull-asref accessor; `deactivate` is
-        // a leaf counter op so the `&mut Loop` borrow does not escape.
-        self.deactivate(event_loop_ctx.loop_mut());
-    }
-
-    #[inline]
-    pub fn file_descriptor(&self) -> Fd {
-        self.fd
-    }
-
-    pub fn register(&mut self, loop_: &mut Loop, flag: Flags, one_shot: bool) -> sys::Result<()> {
-        self.register_with_fd(
-            loop_,
+    pub fn register(&self, flag: Flags, one_shot: bool) -> sys::Result<()> {
+        self.register_with(
             flag,
             if one_shot {
                 OneShotFlag::OneShot
             } else {
                 OneShotFlag::None
             },
-            self.fd,
         )
     }
 
-    pub fn register_with_fd(
-        &mut self,
-        loop_: &mut Loop,
-        flag: Flags,
-        one_shot: OneShotFlag,
-        fd: Fd,
-    ) -> sys::Result<()> {
+    pub(crate) fn register_with(&self, flag: Flags, one_shot: OneShotFlag) -> sys::Result<()> {
         #[cfg(any(
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
             target_os = "freebsd"
         ))]
-        return self.register_with_fd_impl(loop_, flag, one_shot, fd);
+        return self.register_impl(flag, one_shot);
         #[cfg(not(any(
             target_os = "linux",
             target_os = "android",
@@ -646,7 +311,7 @@ impl FilePoll {
             target_os = "freebsd"
         )))]
         {
-            let _ = (loop_, flag, one_shot, fd);
+            let _ = (flag, one_shot);
             sys::Result::Ok(())
         }
     }
@@ -657,18 +322,13 @@ impl FilePoll {
         target_os = "macos",
         target_os = "freebsd"
     ))]
-    fn register_with_fd_impl(
-        &mut self,
-        loop_: &mut Loop,
-        flag: Flags,
-        one_shot: OneShotFlag,
-        fd: Fd,
-    ) -> sys::Result<()> {
-        let watcher_fd = loop_.fd;
+    fn register_impl(&self, flag: Flags, one_shot: OneShotFlag) -> sys::Result<()> {
+        let (loop_, fd) = (self.event_loop.loop_(), self.fd);
+        let watcher_fd = loop_.fd();
 
         syslog!(
             "register: FilePoll(0x{:x}, generation_number={}) {} ({})",
-            std::ptr::from_mut(self) as usize,
+            std::ptr::from_ref(self) as usize,
             self.generation_number,
             <&'static str>::from(flag),
             fd
@@ -677,13 +337,13 @@ impl FilePoll {
         debug_assert!(fd != INVALID_FD);
 
         if one_shot != OneShotFlag::None {
-            self.flags.insert(Flags::OneShot);
+            self.set_flag(Flags::OneShot);
         }
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             use bun_sys::linux::{self, EPOLL};
-            let one_shot_flag: u32 = if !self.flags.contains(Flags::OneShot) {
+            let one_shot_flag: u32 = if !self.has_flag(Flags::OneShot) {
                 0
             } else {
                 EPOLL::ONESHOT
@@ -692,37 +352,41 @@ impl FilePoll {
             let mut flags: u32 = match flag {
                 Flags::Process | Flags::Readable => EPOLL::IN | EPOLL::HUP | one_shot_flag,
                 Flags::Writable => EPOLL::OUT | EPOLL::HUP | EPOLL::ERR | one_shot_flag,
+                // PSI trigger fds signal via POLLPRI only.
+                Flags::MemoryPressure => EPOLL::PRI | EPOLL::ERR | one_shot_flag,
                 _ => unreachable!(),
             };
             // epoll keys on fd alone; if the other direction is already
             // registered on this poll, preserve it in the CTL_MOD mask.
             // (EPOLLONESHOT disarms the whole fd after the first event in
             // either direction, so bidirectional one-shot is not supported.)
-            if flag == Flags::Readable && self.flags.contains(Flags::PollWritable) {
-                debug_assert!(!self.flags.contains(Flags::OneShot));
+            if flag == Flags::Readable && self.has_flag(Flags::PollWritable) {
+                debug_assert!(!self.has_flag(Flags::OneShot));
                 flags |= EPOLL::OUT | EPOLL::ERR;
             }
-            if flag == Flags::Writable && self.flags.contains(Flags::PollReadable) {
-                debug_assert!(!self.flags.contains(Flags::OneShot));
+            if flag == Flags::Writable && self.has_flag(Flags::PollReadable) {
+                debug_assert!(!self.has_flag(Flags::OneShot));
                 flags |= EPOLL::IN;
             }
 
-            // PORT NOTE: Zig uses `linux.epoll_event{ .data = .{ .ptr = ... } }`;
-            // libc::epoll_event flattens the union to a single `u64` field.
-            let mut event = linux::epoll_event {
+            // Note: libc::epoll_event flattens the data union to a single `u64` field.
+            let event = linux::epoll_event {
                 events: flags,
                 u64: Pollable::init(self).ptr() as u64,
             };
 
-            let op: c_int = if self.is_registered() || self.flags.contains(Flags::NeedsRearm) {
+            let op = if self.is_registered() || self.has_flag(Flags::NeedsRearm) {
                 EPOLL::CTL_MOD
             } else {
                 EPOLL::CTL_ADD
             };
 
-            // SAFETY: FFI syscall; `event` is a stack-local valid for the call.
-            let ctl = unsafe { linux::epoll_ctl(watcher_fd, op, fd.native(), &raw mut event) };
-            self.flags.insert(Flags::WasEverRegistered);
+            // SAFETY: `watcher_fd` is the epoll instance of `loop_`, whose dispatch decodes a
+            // `Pollable`. `reset` removes the entry, or leaves one that `EPOLLONESHOT` disarmed
+            // when it fired, which is not reported again. `Store::put` then holds the slot back,
+            // marked `IgnoreUpdates`, until a tick returns, when no event fetched for it is left.
+            let ctl = unsafe { linux::epoll_ctl(watcher_fd, op, fd.native(), &event) };
+            self.set_flag(Flags::WasEverRegistered);
             if let Some(errno) = errno_sys(ctl, sys::Tag::epoll_ctl) {
                 self.deactivate(loop_);
                 return errno;
@@ -731,9 +395,7 @@ impl FilePoll {
         #[cfg(target_os = "macos")]
         {
             use bun_sys::darwin::{EV, EVFILT, NOTE, kevent64_s};
-            // SAFETY: all-zero is a valid kevent64_s
-            let mut changelist: [kevent64_s; 2] = bun_core::ffi::zeroed();
-            let one_shot_flag: u16 = if !self.flags.contains(Flags::OneShot) {
+            let one_shot_flag: u16 = if !self.has_flag(Flags::OneShot) {
                 0
             } else if one_shot == OneShotFlag::Dispatch {
                 EV::DISPATCH | EV::ENABLE
@@ -741,7 +403,7 @@ impl FilePoll {
                 EV::ONESHOT
             };
 
-            changelist[0] = match flag {
+            let change = match flag {
                 Flags::Readable => kevent64_s {
                     ident: u64::try_from(fd.native()).expect("int cast"),
                     filter: EVFILT::READ,
@@ -778,6 +440,17 @@ impl FilePoll {
                     flags: EV::ADD | one_shot_flag,
                     ext: [self.generation_number as u64, 0],
                 },
+                // System-wide memory pressure. ident is always 0; EV_CLEAR so each
+                // transition delivers once (matches libdispatch's registration).
+                Flags::MemoryPressure => kevent64_s {
+                    ident: 0,
+                    filter: EVFILT::MEMORYSTATUS,
+                    data: 0,
+                    fflags: NOTE::MEMORYSTATUS_PRESSURE_WARN | NOTE::MEMORYSTATUS_PRESSURE_CRITICAL,
+                    udata: Pollable::init(self).ptr() as u64,
+                    flags: EV::ADD | EV::CLEAR | one_shot_flag,
+                    ext: [self.generation_number as u64, 0],
+                },
                 _ => unreachable!(),
             };
 
@@ -788,19 +461,15 @@ impl FilePoll {
             // the eventlist, up to the value given by nevents.  If the time
             // limit expires, then kevent() returns 0.
             let rc = 'rc: loop {
-                // SAFETY: FFI syscall; pointers reference stack-local changelist valid for the call.
+                // SAFETY: as for `epoll_ctl` above. No change asks for a message, so `ext` is no address.
                 let rc = unsafe {
                     bun_sys::darwin::kevent64(
                         watcher_fd,
-                        changelist.as_ptr(),
-                        1,
-                        // The same array may be used for the changelist and eventlist.
-                        changelist.as_mut_ptr(),
-                        // we set 0 here so that if we get an error on
-                        // registration, it becomes errno
-                        0,
+                        &[change],
+                        // No room for events, so that an error on registration becomes errno.
+                        &mut [],
                         KEVENT_FLAG_ERROR_EVENTS,
-                        &raw const TIMEOUT,
+                        Some(&TIMEOUT),
                     )
                 };
                 if sys::get_errno(rc) == sys::E::EINTR {
@@ -809,18 +478,7 @@ impl FilePoll {
                 break 'rc rc;
             };
 
-            self.flags.insert(Flags::WasEverRegistered);
-
-            // If an error occurs while
-            // processing an element of the changelist and there is enough room
-            // in the eventlist, then the event will be placed in the eventlist
-            // with EV_ERROR set in flags and the system error in data. xnu ORs
-            // EV_ERROR into the existing action bits, so test the bit.
-            if (changelist[0].flags & EV::ERROR) != 0 && changelist[0].data != 0 {
-                return kevent_change_error(changelist[0].data);
-                // Otherwise, -1 will be returned, and errno will be set to
-                // indicate the error condition.
-            }
+            self.set_flag(Flags::WasEverRegistered);
 
             let errno = sys::get_errno(rc);
             if errno != sys::E::SUCCESS {
@@ -830,10 +488,8 @@ impl FilePoll {
         }
         #[cfg(target_os = "freebsd")]
         {
-            use bun_sys::freebsd::{EV, EVFILT, Kevent, NOTE, kevent};
-            // SAFETY: all-zero is a valid Kevent
-            let mut changelist: [Kevent; 1] = bun_core::ffi::zeroed();
-            let one_shot_flag: u16 = if !self.flags.contains(Flags::OneShot) {
+            use bun_sys::freebsd::{EV, EVFILT, NOTE};
+            let one_shot_flag: u16 = if !self.has_flag(Flags::OneShot) {
                 0
             } else if one_shot == OneShotFlag::Dispatch {
                 EV::DISPATCH | EV::ENABLE
@@ -843,7 +499,7 @@ impl FilePoll {
 
             let ident = usize::try_from(fd.native()).expect("int cast");
             let udata = Pollable::init(self).ptr();
-            changelist[0] = match flag {
+            let change = match flag {
                 Flags::Readable => {
                     make_kevent(ident, EVFILT::READ, EV::ADD | one_shot_flag, 0, udata)
                 }
@@ -857,7 +513,7 @@ impl FilePoll {
                     NOTE::EXIT,
                     udata,
                 ),
-                Flags::Machport => {
+                Flags::Machport | Flags::MemoryPressure => {
                     return sys::Result::Err(sys::Error::from_code(
                         sys::E::EOPNOTSUPP,
                         sys::Tag::kevent,
@@ -866,35 +522,20 @@ impl FilePoll {
                 _ => unreachable!(),
             };
 
-            let rc = 'rc: loop {
-                // SAFETY: FFI syscall; pointers reference stack-local changelist valid for the call.
-                let rc = unsafe {
-                    kevent(
-                        watcher_fd,
-                        changelist.as_ptr(),
-                        1,
-                        // Same array for changelist and eventlist; nevents=0 so
-                        // registration errors come back via errno.
-                        changelist.as_mut_ptr(),
-                        0,
-                        ptr::null(),
-                    )
-                };
-                if sys::get_errno(rc) == sys::E::EINTR {
-                    continue;
-                }
-                break 'rc rc;
-            };
+            // No room for events, so that an error on registration becomes errno.
+            // SAFETY: as for `epoll_ctl` above.
+            let registered =
+                unsafe { sys::kevent(Fd::from_native(watcher_fd), &[change], &mut [], None) };
 
-            self.flags.insert(Flags::WasEverRegistered);
-            if let Some(err) = errno_sys(rc, sys::Tag::kevent) {
+            self.set_flag(Flags::WasEverRegistered);
+            if let Err(err) = registered {
                 self.deactivate(loop_);
-                return err;
+                return sys::Result::Err(sys::Error::from_code(err.get_errno(), sys::Tag::kevent));
             }
         }
 
         self.activate(loop_);
-        self.flags.insert(match flag {
+        self.set_flag(match flag {
             Flags::Readable => Flags::PollReadable,
             Flags::Process => {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -908,33 +549,25 @@ impl FilePoll {
             }
             Flags::Writable => Flags::PollWritable,
             Flags::Machport => Flags::PollMachport,
+            Flags::MemoryPressure => Flags::PollMemoryPressure,
             _ => unreachable!(),
         });
-        self.flags.remove(Flags::NeedsRearm);
+        self.remove_flags(Flags::NeedsRearm);
 
         sys::Result::Ok(())
     }
 
-    pub fn unregister(&mut self, loop_: &mut Loop, force_unregister: bool) -> sys::Result<()> {
-        self.unregister_with_fd(loop_, self.fd, force_unregister)
-    }
-
-    pub fn unregister_with_fd(
-        &mut self,
-        loop_: &mut Loop,
-        fd: Fd,
-        force_unregister: bool,
-    ) -> sys::Result<()> {
-        // PORT NOTE: reshaped for borrowck (Zig `defer this.deactivate(loop)`) — compute the
-        // syscall result first, then unconditionally deactivate. Avoids the raw-pointer scopeguard
-        // the literal translation would require.
+    pub fn unregister(&self, force_unregister: bool) -> sys::Result<()> {
+        let loop_ = self.event_loop.loop_();
+        // Note: compute the syscall result first, then unconditionally
+        // deactivate. Avoids a raw-pointer scopeguard.
         #[cfg(any(
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
             target_os = "freebsd"
         ))]
-        let result = self.unregister_with_fd_impl(loop_, fd, force_unregister);
+        let result = self.unregister_impl(loop_, force_unregister);
         #[cfg(not(any(
             target_os = "linux",
             target_os = "android",
@@ -942,7 +575,7 @@ impl FilePoll {
             target_os = "freebsd"
         )))]
         let result: sys::Result<()> = {
-            let _ = (fd, force_unregister);
+            let _ = force_unregister;
             sys::Result::Ok(())
         };
         self.deactivate(loop_);
@@ -955,60 +588,58 @@ impl FilePoll {
         target_os = "macos",
         target_os = "freebsd"
     ))]
-    fn unregister_with_fd_impl(
-        &mut self,
-        loop_: &mut Loop,
-        fd: Fd,
-        force_unregister: bool,
-    ) -> sys::Result<()> {
-        #[cfg(debug_assertions)]
+    fn unregister_impl(&self, loop_: &Loop, force_unregister: bool) -> sys::Result<()> {
+        let fd = self.fd;
         debug_assert!(fd.native() >= 0 && fd != INVALID_FD);
 
-        if !(self.flags.contains(Flags::PollReadable)
-            || self.flags.contains(Flags::PollWritable)
-            || self.flags.contains(Flags::PollProcess)
-            || self.flags.contains(Flags::PollMachport))
-        {
-            // no-op
+        let registered = self.is_registered();
+        // The `needs_rearm` skip below keeps the disarmed kernel registration, so teardown must still delete it.
+        let disarmed_only = !registered && self.has_flag(Flags::NeedsRearm);
+        if !registered && !(disarmed_only && force_unregister) {
             return sys::Result::Ok(());
         }
 
-        debug_assert!(fd != INVALID_FD);
-        let watcher_fd = loop_.fd;
-        let both_directions =
-            self.flags.contains(Flags::PollReadable) && self.flags.contains(Flags::PollWritable);
+        let watcher_fd = loop_.fd();
+        let both_directions = disarmed_only
+            || (self.has_flag(Flags::PollReadable) && self.has_flag(Flags::PollWritable));
         let flag: Flags = 'brk: {
-            if self.flags.contains(Flags::PollReadable) {
+            if disarmed_only || self.has_flag(Flags::PollReadable) {
                 break 'brk Flags::Readable;
             }
-            if self.flags.contains(Flags::PollWritable) {
+            if self.has_flag(Flags::PollWritable) {
                 break 'brk Flags::Writable;
             }
-            if self.flags.contains(Flags::PollProcess) {
+            if self.has_flag(Flags::PollProcess) {
                 break 'brk Flags::Process;
             }
-            if self.flags.contains(Flags::PollMachport) {
+            if self.has_flag(Flags::PollMachport) {
                 break 'brk Flags::Machport;
+            }
+            if self.has_flag(Flags::PollMemoryPressure) {
+                break 'brk Flags::MemoryPressure;
             }
             return sys::Result::Ok(());
         };
 
-        if self.flags.contains(Flags::NeedsRearm) && !force_unregister {
+        if self.has_flag(Flags::NeedsRearm) && !force_unregister {
             syslog!(
                 "unregister: {} ({}) skipped due to needs_rearm",
                 <&'static str>::from(flag),
                 fd
             );
-            self.flags.remove(Flags::PollProcess);
-            self.flags.remove(Flags::PollReadable);
-            self.flags.remove(Flags::PollWritable);
-            self.flags.remove(Flags::PollMachport);
+            self.remove_flags(
+                Flags::PollProcess
+                    | Flags::PollReadable
+                    | Flags::PollWritable
+                    | Flags::PollMachport
+                    | Flags::PollMemoryPressure,
+            );
             return sys::Result::Ok(());
         }
 
         syslog!(
             "unregister: FilePoll(0x{:x}, generation_number={}) {}{} ({})",
-            std::ptr::from_mut(self) as usize,
+            std::ptr::from_ref(self) as usize,
             self.generation_number,
             <&'static str>::from(flag),
             if both_directions { "+writable" } else { "" },
@@ -1017,15 +648,13 @@ impl FilePoll {
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            use bun_sys::linux::{self, EPOLL};
             // CTL_DEL keys on fd alone, so both directions are removed together.
-            // SAFETY: FFI syscall; null event is valid for CTL_DEL on Linux ≥2.6.9.
-            let ctl = unsafe {
-                linux::epoll_ctl(watcher_fd, EPOLL::CTL_DEL, fd.native(), ptr::null_mut())
-            };
+            let ctl = bun_sys::linux::epoll_ctl_del(watcher_fd, fd.native());
 
-            if let Some(errno) = errno_sys(ctl, sys::Tag::epoll_ctl) {
-                return errno;
+            match sys::get_errno(ctl) {
+                sys::E::SUCCESS => {}
+                e if deregistration_already_gone(e) => {}
+                e => return sys::Result::Err(sys::Error::from_code(e, sys::Tag::epoll_ctl)),
             }
         }
         #[cfg(target_os = "macos")]
@@ -1071,10 +700,19 @@ impl FilePoll {
                     flags: EV::DELETE,
                     ext: [0, 0],
                 },
+                Flags::MemoryPressure => kevent64_s {
+                    ident: 0,
+                    filter: EVFILT::MEMORYSTATUS,
+                    data: 0,
+                    fflags: 0,
+                    udata: Pollable::init(self).ptr() as u64,
+                    flags: EV::DELETE,
+                    ext: [0, 0],
+                },
                 _ => unreachable!(),
             };
 
-            let mut nchanges: c_int = 1;
+            let mut nchanges = 1;
             if both_directions {
                 // kqueue keys on (fd, filter); delete EVFILT_WRITE as a second change.
                 changelist[1] = kevent64_s {
@@ -1095,24 +733,20 @@ impl FilePoll {
             // The kevent() system call returns the number of events placed in
             // the eventlist, up to the value given by nevents.  If the time
             // limit expires, then kevent() returns 0.
-            // SAFETY: FFI syscall; pointers reference stack-local changelist valid for the call.
+            let mut errors: [kevent64_s; 2] = bun_core::ffi::zeroed();
+            // SAFETY: EV_DELETE registers nothing.
             let rc = unsafe {
                 kevent64(
                     watcher_fd,
-                    changelist.as_ptr(),
-                    nchanges,
-                    // The same array may be used for the changelist and eventlist.
-                    changelist.as_mut_ptr(),
-                    nchanges,
+                    &changelist[..nchanges],
+                    &mut errors[..nchanges],
                     KEVENT_FLAG_ERROR_EVENTS,
-                    &raw const TIMEOUT,
+                    Some(&TIMEOUT),
                 )
             };
 
             let errno = sys::get_errno(rc);
-            // Global failure (e.g. EBADF on the kqueue fd): the eventlist
-            // was not written, so per-entry checks below would read our
-            // own input. Report errno and stop.
+            // Global failure (e.g. EBADF on the kqueue fd): the eventlist was not written.
             if rc < 0 {
                 return sys::Result::Err(sys::Error::from_code(errno, sys::Tag::kevent));
             }
@@ -1124,16 +758,19 @@ impl FilePoll {
             // such error events; they are packed from index 0 regardless of
             // which change failed. xnu ORs EV_ERROR into the existing action
             // bits (EV_DELETE|EV_ERROR = 0x4002), so test the bit, not equality.
-            if rc >= 1 && (changelist[0].flags & EV::ERROR) != 0 && changelist[0].data != 0 {
-                return kevent_change_error(changelist[0].data);
-            }
-            if rc >= 2 && (changelist[1].flags & EV::ERROR) != 0 && changelist[1].data != 0 {
-                return kevent_change_error(changelist[1].data);
+            for error in &errors[..usize::try_from(rc.min(2)).expect("int cast")] {
+                if (error.flags & EV::ERROR) == 0 || error.data == 0 {
+                    continue;
+                }
+                if sys::SystemErrno::init(error.data).is_some_and(deregistration_already_gone) {
+                    continue;
+                }
+                return kevent_change_error(error.data);
             }
         }
         #[cfg(target_os = "freebsd")]
         {
-            use bun_sys::freebsd::{EV, EVFILT, Kevent, NOTE, kevent};
+            use bun_sys::freebsd::{EV, EVFILT, Kevent, NOTE};
             // SAFETY: all-zero is a valid Kevent
             let mut changelist: [Kevent; 2] = bun_core::ffi::zeroed();
             let ident = usize::try_from(fd.native()).expect("int cast");
@@ -1142,7 +779,7 @@ impl FilePoll {
                 Flags::Readable => make_kevent(ident, EVFILT::READ, EV::DELETE, 0, udata),
                 Flags::Writable => make_kevent(ident, EVFILT::WRITE, EV::DELETE, 0, udata),
                 Flags::Process => make_kevent(ident, EVFILT::PROC, EV::DELETE, NOTE::EXIT, udata),
-                Flags::Machport => {
+                Flags::Machport | Flags::MemoryPressure => {
                     return sys::Result::Err(sys::Error::from_code(
                         sys::E::EOPNOTSUPP,
                         sys::Tag::kevent,
@@ -1151,7 +788,7 @@ impl FilePoll {
                 _ => unreachable!(),
             };
 
-            let mut nchanges: c_int = 1;
+            let mut nchanges = 1;
             if both_directions {
                 changelist[1] = make_kevent(ident, EVFILT::WRITE, EV::DELETE, 0, udata);
                 nchanges = 2;
@@ -1160,34 +797,30 @@ impl FilePoll {
             // nevents=0: per-entry errors surface as rc=-1/errno for the
             // first failing change. For EV_DELETE (typically ENOENT) a silent
             // miss on the second entry is harmless.
-            // SAFETY: FFI syscall; pointers reference stack-local changelist valid for the call.
-            let rc = unsafe {
-                kevent(
-                    watcher_fd,
-                    changelist.as_ptr(),
-                    nchanges,
-                    changelist.as_mut_ptr(),
-                    0,
-                    ptr::null(),
-                )
-            };
-            if let Some(err) = errno_sys(rc, sys::Tag::kevent) {
-                return err;
+            let kq = Fd::from_native(watcher_fd);
+            // SAFETY: EV_DELETE registers nothing.
+            let removed = unsafe { sys::kevent(kq, &changelist[..nchanges], &mut [], None) };
+            match removed.map_err(|err| err.get_errno()) {
+                Ok(_) => {}
+                Err(e) if deregistration_already_gone(e) => {}
+                Err(e) => return sys::Result::Err(sys::Error::from_code(e, sys::Tag::kevent)),
             }
         }
 
-        self.flags.remove(Flags::NeedsRearm);
-        self.flags.remove(Flags::OneShot);
-        self.flags.remove(Flags::PollReadable);
-        self.flags.remove(Flags::PollWritable);
-        self.flags.remove(Flags::PollProcess);
-        self.flags.remove(Flags::PollMachport);
+        self.remove_flags(
+            Flags::NeedsRearm
+                | Flags::OneShot
+                | Flags::PollReadable
+                | Flags::PollWritable
+                | Flags::PollProcess
+                | Flags::PollMachport
+                | Flags::PollMemoryPressure,
+        );
 
         sys::Result::Ok(())
     }
 }
 
-#[cfg(not(windows))]
 impl fmt::Display for FilePoll {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -1195,7 +828,7 @@ impl fmt::Display for FilePoll {
             "FilePoll(fd={}, generation_number={}) = {}",
             self.fd,
             self.generation_number,
-            FlagsFormatter(self.flags)
+            FlagsFormatter(self.flags.get())
         )
     }
 }
@@ -1216,6 +849,8 @@ pub enum Flags {
     PollProcess,
     /// Poll for machport events
     PollMachport,
+    /// Poll for memory-pressure events (Darwin `EVFILT_MEMORYSTATUS`, Linux PSI `EPOLLPRI`)
+    PollMemoryPressure,
 
     // What did the event loop tell us?
     Readable,
@@ -1224,17 +859,16 @@ pub enum Flags {
     Eof,
     Hup,
     Machport,
+    MemoryPressure,
 
     // What is the type of file descriptor?
     Fifo,
-    Tty,
 
     OneShot,
     NeedsRearm,
 
     HasIncrementedPollCount,
     HasIncrementedActiveCount,
-    Closed,
 
     KeepsEventLoopAlive,
 
@@ -1243,28 +877,15 @@ pub enum Flags {
     WasEverRegistered,
     IgnoreUpdates,
 
-    /// Was O_NONBLOCK set on the file descriptor?
-    Nonblock,
-
     Socket,
+    Tty,
 }
 
 pub type FlagsSet = enumset::EnumSet<Flags>;
-pub type FlagsStruct = FlagsSet;
 
 impl Flags {
-    pub fn poll(self) -> Flags {
-        match self {
-            Flags::Readable => Flags::PollReadable,
-            Flags::Writable => Flags::PollWritable,
-            Flags::Process => Flags::PollProcess,
-            Flags::Machport => Flags::PollMachport,
-            other => other,
-        }
-    }
-
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-    pub fn from_kqueue_event(kqueue_event: &KQueueEvent) -> FlagsSet {
+    pub(crate) fn from_kqueue_event(kqueue_event: &KQueueEvent) -> FlagsSet {
         #[cfg(target_os = "macos")]
         use bun_sys::darwin::EVFILT;
         #[cfg(target_os = "freebsd")]
@@ -1287,12 +908,16 @@ impl Flags {
             if kqueue_event.filter == EVFILT::MACHPORT {
                 flags.insert(Flags::Machport);
             }
+            #[cfg(target_os = "macos")]
+            if kqueue_event.filter == EVFILT::MEMORYSTATUS {
+                flags.insert(Flags::MemoryPressure);
+            }
         }
         flags
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub fn from_epoll_event(epoll: &bun_sys::linux::epoll_event) -> FlagsSet {
+    pub(crate) fn from_epoll_event(epoll: &bun_sys::linux::epoll_event) -> FlagsSet {
         use bun_sys::linux::EPOLL;
         let mut flags = FlagsSet::empty();
         if epoll.events & EPOLL::IN != 0 {
@@ -1300,6 +925,9 @@ impl Flags {
         }
         if epoll.events & EPOLL::OUT != 0 {
             flags.insert(Flags::Writable);
+        }
+        if epoll.events & EPOLL::PRI != 0 {
+            flags.insert(Flags::MemoryPressure);
         }
         if epoll.events & EPOLL::ERR != 0 {
             flags.insert(Flags::Eof);
@@ -1311,7 +939,6 @@ impl Flags {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) struct FlagsFormatter(pub FlagsSet);
 
 impl fmt::Display for FlagsFormatter {
@@ -1332,110 +959,143 @@ impl fmt::Display for FlagsFormatter {
 // Store
 // ──────────────────────────────────────────────────────────────────────────
 
-// TODO(port): Zig uses `if (bun.heap_breakdown.enabled) 0 else 128` for the hive size.
-#[cfg(not(windows))]
 const HIVE_SIZE: usize = 128;
-#[cfg(not(windows))]
 type FilePollHive = bun_collections::hive_array::Fallback<FilePoll, HIVE_SIZE>;
 
 /// We defer freeing FilePoll until the end of the next event loop iteration
 /// This ensures that we don't free a FilePoll before the next callback is called
-#[cfg(not(windows))]
 pub struct Store {
     hive: FilePollHive,
-    pending_free_head: *mut FilePoll,
-    pending_free_tail: *mut FilePoll,
+    pending_free_head: Cell<*mut FilePoll>,
+    pending_free_tail: Cell<*mut FilePoll>,
 }
 
-#[cfg(not(windows))]
 impl Store {
     pub fn init() -> Store {
         Store {
             hive: FilePollHive::init(),
-            pending_free_head: ptr::null_mut(),
-            pending_free_tail: ptr::null_mut(),
+            pending_free_head: Cell::new(ptr::null_mut()),
+            pending_free_tail: Cell::new(ptr::null_mut()),
         }
     }
 
-    /// Claim a hive slot and move `value` into it. Infallible (heap fallback).
-    #[inline]
-    pub fn get_init(&mut self, value: FilePoll) -> ptr::NonNull<FilePoll> {
-        self.hive.get_init(value)
-    }
-
-    pub fn process_deferred_frees(&mut self) {
-        let mut next = self.pending_free_head;
+    /// SAFETY: no event of the current tick is still to be dispatched to a poll of this store.
+    pub unsafe fn process_deferred_frees(&self) {
+        let mut next = self.pending_free_head.replace(ptr::null_mut());
+        self.pending_free_tail.set(ptr::null_mut());
         while !next.is_null() {
             let current = next;
-            // SAFETY: intrusive list; nodes were allocated by this hive. Walk via
-            // raw-pointer reads/writes only — materializing a `&mut FilePoll`
-            // here would alias the `&mut self.hive` borrow taken by `put()`
-            // below (the slot may live inside the inline hive array).
+            // SAFETY: `put` linked these slots of the hive, and nothing else names them.
             unsafe {
-                next = (*current).next_to_free;
-                (*current).next_to_free = ptr::null_mut();
-                // FilePoll has no drop glue; `put` is a no-op drop + recycle.
+                next = (*current).next_to_free.get();
                 self.hive.put(current);
             }
         }
-        self.pending_free_head = ptr::null_mut();
-        self.pending_free_tail = ptr::null_mut();
     }
 
-    /// `poll` is a live, fully-initialized slot in `self.hive`. It may point
-    /// *inside* `self.hive`'s inline `[FilePoll; 128]` buffer, so accepting it
-    /// as `&mut FilePoll` while `&mut self` is live would retag overlapping
-    /// storage under Stacked Borrows (UB). Mirror Zig's alias-tolerant
-    /// `poll: *FilePoll` and touch fields only through raw pointer ops — same
-    /// rationale as `process_deferred_frees` above.
-    pub fn put(&mut self, poll: ptr::NonNull<FilePoll>, vm: EventLoopCtx, ever_registered: bool) {
+    /// Counts fired one-shot polls awaiting rearm. They're still in the JS loop's `num_polls` but can't fire.
+    pub fn disarmed_count(&self) -> i32 {
+        let mut count = 0;
+        let mut used = self.hive.hive.used.iter_set();
+        while let Some(index) = used.next() {
+            // SAFETY: slots are only claimed through `get_init`, so a used slot is initialized.
+            let poll = unsafe { &*self.hive.hive.ptr_at(index) };
+            count += i32::from(
+                poll.event_loop.is(EventLoopCtxKind::Js)
+                    && poll.has_flag(Flags::HasIncrementedPollCount)
+                    && poll.has_flag(Flags::NeedsRearm)
+                    && !poll.has_flag(Flags::HasIncrementedActiveCount),
+            );
+        }
+        count
+    }
+
+    /// # Safety
+    /// `poll` is a slot of `self.hive` that the caller gives up, `vm` is the loop that has this store.
+    unsafe fn put(&self, poll: ptr::NonNull<FilePoll>, vm: EventLoopCtx, ever_registered: bool) {
         let poll = poll.as_ptr();
         if !ever_registered {
-            // SAFETY: `poll` is a fully-initialized hive slot; FilePoll has no
-            // drop glue, so `put` is a no-op drop + recycle.
+            // SAFETY: caller contract, and the kernel was never told of it.
             unsafe { self.hive.put(poll) };
             return;
         }
 
-        // SAFETY: `poll` is a live hive slot (see fn-level comment); raw read of a POD field.
-        debug_assert!(unsafe { (*poll).next_to_free }.is_null());
-
-        if !self.pending_free_tail.is_null() {
-            debug_assert!(!self.pending_free_head.is_null());
-            // SAFETY: tail is non-null and points into the hive.
-            unsafe {
-                debug_assert!((*self.pending_free_tail).next_to_free.is_null());
-                (*self.pending_free_tail).next_to_free = poll;
-            }
+        let tail = self.pending_free_tail.replace(poll);
+        if tail.is_null() {
+            debug_assert!(self.pending_free_head.get().is_null());
+            self.pending_free_head.set(poll);
+        } else {
+            // SAFETY: a slot on the list is live until `process_deferred_frees`.
+            unsafe { (*tail).next_to_free.set(poll) };
         }
 
-        if self.pending_free_head.is_null() {
-            self.pending_free_head = poll;
-            debug_assert!(self.pending_free_tail.is_null());
-        }
+        // SAFETY: caller contract.
+        unsafe { (*poll).set_flag(Flags::IgnoreUpdates) };
 
-        // SAFETY: see fn-level comment — raw-pointer field access only.
-        unsafe { (*poll).flags.insert(Flags::IgnoreUpdates) };
-        self.pending_free_tail = poll;
-
-        let callback: OpaqueCallback = Self::process_deferred_frees_thunk;
-        debug_assert!(
-            vm.after_event_loop_callback().is_none()
-                || vm.after_event_loop_callback().map(|f| f as usize) == Some(callback as usize)
-        );
-        vm.set_after_event_loop_callback(
-            Some(callback),
-            core::ptr::NonNull::new(std::ptr::from_mut::<Store>(self).cast::<c_void>()),
-        );
+        vm.free_file_polls_after_tick();
     }
+}
 
-    // Safe fn item: module-private thunk, only coerced to the C-ABI
-    // `OpaqueCallback` fn-pointer type — never callable by name outside
-    // `Store`. Body wraps its raw-ptr op explicitly.
-    extern "C" fn process_deferred_frees_thunk(ctx: *mut c_void) {
-        // SAFETY: ctx was set to `self as *mut Store` in `put` above.
-        let this = unsafe { bun_ptr::callback_ctx::<Store>(ctx) };
-        this.process_deferred_frees();
+/// Polls whose free is still deferred may be heap slots of the hive's fallback,
+/// which only the pending list names.
+impl Drop for Store {
+    fn drop(&mut self) {
+        // SAFETY: the loop dispatches no more events.
+        unsafe { self.process_deferred_frees() };
+    }
+}
+
+/// A slot of the event loop's `Store`. Dropping it unregisters the poll and puts the slot back.
+pub struct OwnedFilePoll<const FORCE_UNREGISTER: bool = false>(ptr::NonNull<FilePoll>);
+
+impl<const FORCE_UNREGISTER: bool> OwnedFilePoll<FORCE_UNREGISTER> {
+    /// # Safety
+    /// `owner.ptr` points to a live value of the type `__bun_run_io` casts `owner.tag` to, until the poll
+    /// is dropped or has another owner.
+    pub unsafe fn new(event_loop: EventLoopCtx, fd: Fd, owner: Owner) -> Self {
+        let poll = FilePoll {
+            fd,
+            flags: Cell::new(FlagsSet::empty()),
+            owner: Cell::new(owner),
+            next_to_free: Cell::new(ptr::null_mut()),
+            event_loop,
+            #[cfg(all(target_os = "macos", debug_assertions))]
+            // Single-threaded event loop so `Relaxed` ordering is sufficient.
+            generation_number: MAX_GENERATION_NUMBER
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+                .wrapping_add(1),
+            #[cfg(not(all(target_os = "macos", debug_assertions)))]
+            generation_number: 0,
+        };
+        let this = Self(event_loop.file_polls().hive.get_init(poll));
+        syslog!(
+            "FilePoll.init(0x{:x}, generation_number={}, fd={})",
+            this.0.addr(),
+            this.generation_number,
+            fd
+        );
+        this
+    }
+}
+
+impl<const FORCE_UNREGISTER: bool> core::ops::Deref for OwnedFilePoll<FORCE_UNREGISTER> {
+    type Target = FilePoll;
+    fn deref(&self) -> &FilePoll {
+        // SAFETY: the slot is this value's until it drops, and nothing borrows it mutably.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl<const FORCE_UNREGISTER: bool> Drop for OwnedFilePoll<FORCE_UNREGISTER> {
+    fn drop(&mut self) {
+        let was_ever_registered = self.reset(FORCE_UNREGISTER);
+        let event_loop = self.event_loop;
+        // SAFETY: `new` took the slot from this store.
+        unsafe {
+            event_loop
+                .file_polls()
+                .put(self.0, event_loop, was_ever_registered)
+        };
     }
 }
 
@@ -1443,101 +1103,79 @@ impl Store {
 // onTick (exported)
 // ──────────────────────────────────────────────────────────────────────────
 
-// `Pollable` mirrors Zig `bun.TaggedPointerUnion(.{FilePoll})`.
+// `Pollable` is a single-variant tagged-pointer union over `FilePoll`.
 //
-// PORT NOTE: `bun_collections::TaggedPtrUnion<(FilePoll,)>` cannot be
+// Note: `bun_collections::TaggedPtrUnion<(FilePoll,)>` cannot be
 // instantiated here — `impl_tagged_ptr_union!` would generate
 // `impl TypeList for (FilePoll,)`, which trips the orphan rule (foreign trait
 // on a tuple). Since the union has exactly one variant, wrap the raw
 // `TaggedPtr` directly with the same tag scheme (`1024 - index`).
 #[derive(Copy, Clone)]
-#[allow(dead_code)]
 pub(crate) struct Pollable {
-    repr: bun_collections::TaggedPointer,
+    repr: bun_collections::TaggedPtr,
 }
 
 impl Pollable {
-    /// Tag value for `FilePoll` (index 0 in the Zig type tuple → `1024 - 0`).
-    #[allow(dead_code)]
+    /// Tag value for `FilePoll` (index 0 → `1024 - 0`).
     pub(crate) const FILE_POLL_TAG: u16 = 1024;
 
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn init(ptr: *const crate::FilePoll) -> Self {
         Self {
-            repr: bun_collections::TaggedPointer::init(ptr, Self::FILE_POLL_TAG),
+            repr: bun_collections::TaggedPtr::init(ptr, Self::FILE_POLL_TAG),
         }
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn from(val: *mut c_void) -> Self {
         Self {
-            repr: bun_collections::TaggedPointer::from(val),
+            repr: bun_collections::TaggedPtr::from(val),
         }
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn tag(self) -> u16 {
         self.repr.data()
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn as_file_poll(self) -> *mut crate::FilePoll {
         self.repr.get::<crate::FilePoll>()
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn ptr(self) -> *mut c_void {
         self.repr.to()
     }
 }
 
-// `current_ready_poll`/`ready_polls` only exist on the POSIX uws loop layout;
-// on Windows the libuv loop drives readiness, so this entry point is never
-// linked there. Restrict to the platforms where the fields are present.
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "freebsd"
-))]
 #[unsafe(no_mangle)]
 /// # Safety
 /// uWS C callback: `loop_` is the live per-thread `us_loop_t`; `tagged_pointer`
-/// was registered via `Pollable::init` in `register_with_fd`.
-pub(crate) unsafe extern "C" fn Bun__internal_dispatch_ready_poll(
-    loop_: *mut Loop,
-    tagged_pointer: *mut c_void,
-) {
+/// was registered via `Pollable::init` in `register_impl`.
+unsafe extern "C" fn Bun__internal_dispatch_ready_poll(loop_: &Loop, tagged_pointer: *mut c_void) {
     let tag = Pollable::from(tagged_pointer);
 
     if tag.tag() != Pollable::FILE_POLL_TAG {
         return;
     }
 
-    // SAFETY: tag matched FilePoll; pointer was set via Pollable::init in register_with_fd.
-    let file_poll: &mut FilePoll = unsafe { &mut *tag.as_file_poll() };
-    if file_poll.flags.contains(Flags::IgnoreUpdates) {
+    // SAFETY: tag matched FilePoll; pointer was set via Pollable::init in register_impl.
+    // Not used once the owner runs, which may free the slot.
+    let file_poll = unsafe { &*tag.as_file_poll() };
+    if file_poll.has_flag(Flags::IgnoreUpdates) {
         return;
     }
 
-    // SAFETY: `loop_` is the live uws loop. Do *not* materialize `&mut *loop_`
-    // here — `on_update` (via `__bun_run_file_poll`) re-enters the loop and conjures
-    // a fresh `&mut Loop` through `EventLoopCtx::platform_event_loop()`; a
-    // protected `&mut Loop` spanning that call would be SB-UB. Take a short-lived
-    // `&*loop_` only to copy the POD event onto the stack (the `BackRef`-style
-    // accessor returns by value), then drop the borrow before dispatching so the
-    // handler is free to form its own `&mut Loop`.
-    let ev = unsafe { &*loop_ }.current_ready_event();
+    let ev = loop_.current_ready_event();
 
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-    file_poll.on_kqueue_event(&ev);
+    let event = file_poll.on_kqueue_event(&ev);
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    file_poll.on_epoll_event(&ev);
+    let event = file_poll.on_epoll_event(&ev);
+
+    // SAFETY: the contract of `OwnedFilePoll::new` and `FilePoll::set_owner`.
+    unsafe { __bun_run_io(file_poll.owner.get(), event) };
 }
 
 #[cfg(target_os = "macos")]
@@ -1548,29 +1186,13 @@ static TIMEOUT: bun_sys::posix::timespec = bun_sys::posix::timespec {
 
 #[repr(u8)]
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub enum OneShotFlag {
+pub(crate) enum OneShotFlag {
     Dispatch,
     OneShot,
     None,
 }
 
-#[cfg(not(windows))]
 const INVALID_FD: Fd = Fd::INVALID;
-
-// ──────────────────────────────────────────────────────────────────────────
-// Waker / Closer — canonical impls live in this crate's `mod waker` /
-// `mod closer` (lib.rs). Before the bun_io→bun_io merge each crate had its
-// own copy (this file was bun_io's, lib.rs was bun_io's, kept apart so
-// `Loop::load` had no aio→io edge). With the merge there is one definition;
-// re-export here so `posix_event_loop::Waker` / `::Closer` (and therefore
-// the `bun_io::*` shim) keep resolving for downstream callers.
-// ──────────────────────────────────────────────────────────────────────────
-
-pub use crate::closer::Closer;
-#[cfg(target_os = "macos")]
-pub use crate::waker::KEventWaker;
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
-pub use crate::waker::Waker;
 
 #[cfg(test)]
 mod tests {
@@ -1582,7 +1204,6 @@ mod tests {
     /// every real errno — panicking at the `.unwrap()` call sites whenever an
     /// `EV_DELETE` failed (e.g. EBADF/ENOENT from a pipe fd closed while its
     /// `FilePoll` was still registered).
-    #[cfg(not(windows))]
     #[test]
     fn kevent_change_error_decodes_errno_value_not_return_code() {
         let err = kevent_change_error(sys::E::EBADF as i64).unwrap_err();
@@ -1597,5 +1218,3 @@ mod tests {
         assert_eq!(err.get_errno(), sys::E::EINVAL);
     }
 }
-
-// ported from: src/aio/posix_event_loop.zig

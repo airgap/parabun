@@ -1,19 +1,18 @@
 // CoreGraphics / ImageIO backend for Bun.Image — implemented entirely in C++.
 //
-// Calling dlsym'd CG/ImageIO functions through Zig function pointers crashed
-// on x86_64 macOS (arm64 was fine). Rather than thunking call-by-call, this
-// file owns every framework call: clang generates the SysV/AAPCS64 prologues
-// natively, and the Zig boundary is two extern-C entry points with only
-// scalar/pointer args.
+// This file owns every framework call: clang generates the SysV/AAPCS64
+// prologues natively, and the FFI boundary is two extern-C entry points with
+// only scalar/pointer args.
 //
 // Decode renders to RGBA via vImage rather than CGBitmapContext+DrawImage:
 // CGBitmapContext refuses non-premultiplied alpha, so the old draw-then-
 // unpremultiply path lost ±1 LSB on RGB wherever α<255 — and worse, the
 // default source-over blend composited the image *over* whatever the caller's
-// uninitialised buffer held (0xAA in Zig debug). vImageBuffer_InitWithCGImage
+// uninitialised buffer held. vImageBuffer_InitWithCGImage
 // converts to a caller-chosen pixel format directly — including straight
 // alpha — so PNG round-trip stays byte-exact and we drop the manual unpremul
-// loop. Encode likewise wraps the straight-alpha buffer in a CGImage via
+// loop; the bitmap context survives only as a fallback for layouts vImage
+// rejects. Encode likewise wraps the straight-alpha buffer in a CGImage via
 // CGImageCreate(kCGImageAlphaLast) instead of bouncing through a premultiplied
 // bitmap context, dropping the per-pixel premultiply scratch copy.
 //
@@ -26,6 +25,8 @@
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
+#include <memory>
+#include <mimalloc.h>
 #include <mutex>
 
 namespace {
@@ -49,6 +50,10 @@ struct VFmt {
     const double* decode;
     int32_t renderingIntent;
 };
+// Same layout/ABI as CGRect (four doubles); the SDK typedef is avoided for the same reason as above.
+struct BunRect {
+    double x, y, w, h;
+};
 
 // One field per dlsym; declared as a struct so the loader is a 5-line for-each
 // over an offset/name table. Ordering doesn't matter.
@@ -66,6 +71,7 @@ struct Syms {
     void* objc_msgSend; // cast at use site
     // CoreFoundation
     void (*CFRelease)(CFRef);
+    CFRef (*CFAllocatorCreate)(CFRef, const void*);
     CFRef (*CFDataCreateWithBytesNoCopy)(CFRef, const uint8_t*, long, CFRef);
     CFRef (*CFDataCreateMutable)(CFRef, long);
     long (*CFDataGetLength)(CFRef);
@@ -75,13 +81,15 @@ struct Syms {
     CFRef (*CFDictionaryCreate)(CFRef, const void**, const void**, long, const void*, const void*);
     // CoreGraphics
     CFRef (*CGColorSpaceCreateDeviceRGB)();
-    void (*CGColorSpaceRelease)(CFRef);
     CFRef (*CGImageCreate)(size_t, size_t, size_t, size_t, size_t, CFRef, uint32_t, CFRef, const double*, bool, int32_t);
     size_t (*CGImageGetWidth)(CFRef);
     size_t (*CGImageGetHeight)(CFRef);
-    void (*CGImageRelease)(CFRef);
+    uint32_t (*CGImageGetAlphaInfo)(CFRef);
+    CFRef (*CGImageGetDataProvider)(CFRef);
     CFRef (*CGDataProviderCreateWithData)(void*, const void*, size_t, void*);
-    void (*CGDataProviderRelease)(CFRef);
+    CFRef (*CGDataProviderCopyData)(CFRef);
+    CFRef (*CGBitmapContextCreate)(void*, size_t, size_t, size_t, size_t, CFRef, uint32_t);
+    void (*CGContextDrawImage)(CFRef, BunRect, CFRef);
     // ImageIO
     CFRef (*CGImageSourceCreateWithData)(CFRef, CFRef);
     CFRef (*CGImageSourceCreateImageAtIndex)(CFRef, size_t, CFRef);
@@ -90,6 +98,7 @@ struct Syms {
     bool (*CGImageDestinationFinalize)(CFRef);
     // Accelerate / vImage
     long (*vImageBuffer_InitWithCGImage)(VBuf*, VFmt*, const double*, CFRef, uint32_t);
+    long (*vImageUnpremultiplyData_RGBA8888)(const VBuf*, const VBuf*, uint32_t);
     long (*vImageScale_ARGB8888)(const VBuf*, const VBuf*, void*, uint32_t);
     long (*vImageRotate90_ARGB8888)(const VBuf*, const VBuf*, uint8_t, const uint8_t*, uint32_t);
     long (*vImageHorizontalReflect_ARGB8888)(const VBuf*, const VBuf*, uint32_t);
@@ -100,6 +109,21 @@ struct Syms {
     CFRef* kCGImageDestinationLossyCompressionQuality;
     const void* kCFTypeDictionaryKeyCallBacks;
     const void* kCFTypeDictionaryValueCallBacks;
+    // Not a dlsym: a CFAllocator over mimalloc, made once by load().
+    CFRef mimallocAllocator;
+};
+
+// Same layout as CFAllocatorContext.
+struct AllocatorContext {
+    long version;
+    void* info;
+    const void* (*retain)(const void*);
+    void (*release)(const void*);
+    CFRef (*copyDescription)(const void*);
+    void* (*allocate)(long size, unsigned long hint, void* info);
+    void* (*reallocate)(void* block, long size, unsigned long hint, void* info);
+    void (*deallocate)(void* block, void* info);
+    long (*preferredSize)(long size, unsigned long hint, void* info);
 };
 
 #define SYM(x) { offsetof(Syms, x), #x }
@@ -113,6 +137,7 @@ constexpr struct {
     SYM(sel_registerName),
     SYM(objc_msgSend),
     SYM(CFRelease),
+    SYM(CFAllocatorCreate),
     SYM(CFDataCreateWithBytesNoCopy),
     SYM(CFDataCreateMutable),
     SYM(CFDataGetLength),
@@ -121,19 +146,22 @@ constexpr struct {
     SYM(CFNumberCreate),
     SYM(CFDictionaryCreate),
     SYM(CGColorSpaceCreateDeviceRGB),
-    SYM(CGColorSpaceRelease),
     SYM(CGImageCreate),
     SYM(CGImageGetWidth),
     SYM(CGImageGetHeight),
-    SYM(CGImageRelease),
+    SYM(CGImageGetAlphaInfo),
+    SYM(CGImageGetDataProvider),
     SYM(CGDataProviderCreateWithData),
-    SYM(CGDataProviderRelease),
+    SYM(CGDataProviderCopyData),
+    SYM(CGBitmapContextCreate),
+    SYM(CGContextDrawImage),
     SYM(CGImageSourceCreateWithData),
     SYM(CGImageSourceCreateImageAtIndex),
     SYM(CGImageDestinationCreateWithData),
     SYM(CGImageDestinationAddImage),
     SYM(CGImageDestinationFinalize),
     SYM(vImageBuffer_InitWithCGImage),
+    SYM(vImageUnpremultiplyData_RGBA8888),
     SYM(vImageScale_ARGB8888),
     SYM(vImageRotate90_ARGB8888),
     SYM(vImageHorizontalReflect_ARGB8888),
@@ -169,6 +197,12 @@ const Syms* load()
             if (!p) return nullptr;
             *reinterpret_cast<void**>(base + f.off) = p;
         }
+        AllocatorContext context {};
+        context.allocate = [](long size, unsigned long, void*) { return mi_malloc(static_cast<size_t>(size)); };
+        context.reallocate = [](void* block, long size, unsigned long, void*) { return mi_realloc(block, static_cast<size_t>(size)); };
+        context.deallocate = [](void* block, void*) { mi_free(block); };
+        s.mimallocAllocator = s.CFAllocatorCreate(nullptr, &context);
+        if (!s.mimallocAllocator) return nullptr;
         return &s;
     }();
     return table;
@@ -178,13 +212,17 @@ const Syms* load()
 // `kCGImageAlphaLast`/`kCFStringEncodingUTF8` are in scope and an
 // anonymous-namespace shadow is ambiguous at the use site.
 constexpr uint32_t kBunCGImageAlphaLast = 3; // straight RGBA, A in byte 3
+constexpr uint32_t kBunCGImageAlphaPremultipliedLast = 1;
+constexpr uint32_t kBunCGImageAlphaNone = 0;
+constexpr uint32_t kBunCGImageAlphaNoneSkipLast = 5;
+constexpr uint32_t kBunCGImageAlphaNoneSkipFirst = 6;
 constexpr uint32_t kBunCFStringEncodingUTF8 = 0x08000100;
 constexpr int kBunCFNumberDoubleType = 13;
 // vImage_Flags — values copied verbatim from <Accelerate/vImage_Types.h>;
-// keep them in sync, the kvImageNoAllocate one used to be wrong (4 vs 512)
-// and silently turned every CG decode into 0xAA garbage in debug builds.
+// keep them in sync, a wrong constant silently turns every CG decode into garbage.
 constexpr uint32_t kBunVImageEdgeExtend = 8;
 constexpr uint32_t kBunVImageDoNotTile = 16;
+constexpr uint32_t kBunVImageGetTempBufferSize = 128;
 // (kvImageHighQualityResampling = 32 — unused; default kernel is already
 // Lanczos-3, which is what we route here.)
 constexpr uint32_t kBunVImageNoAllocate = 512;
@@ -202,6 +240,10 @@ struct Pool {
     }
     ~Pool() { s->objc_autoreleasePoolPop(p); }
 };
+
+// For the CoreGraphics types too: their own release functions only add a null check.
+using CFPtr = std::unique_ptr<void, void (*)(CFRef)>;
+inline CFPtr adopt(const Syms* s, CFRef ref) { return { ref, s->CFRelease }; }
 
 // `id`/`SEL` are already typedef'd via the PCH's objc headers; we erase to
 // CFRef everywhere else, so cast objc_msgSend per-site through this template.
@@ -256,12 +298,20 @@ enum : int32_t { CG_OK = 0,
     CG_UNAVAILABLE = 1,
     CG_DECODE_FAILED = 2,
     CG_ENCODE_FAILED = 3,
-    CG_TOO_MANY_PIXELS = 4 };
+    CG_TOO_MANY_PIXELS = 4,
+    CG_NO_IMAGE = 5 };
+
+// backend_coregraphics.rs. `data` goes back to bun_coregraphics_release().
+struct OwnedData {
+    CFRef data;
+    const uint8_t* bytes;
+    size_t length;
+};
 
 // Decode `bytes[0..len)` into a caller-allocated RGBA8 buffer.
 // Two-phase: pass `out=nullptr` to get dimensions; then call again with a
-// buffer of `w*h*4` to fill it. Avoids allocating in C++ so the Zig side owns
-// the buffer in `bun.default_allocator` like every other decode path.
+// buffer of `w*h*4` to fill it. Avoids allocating in C++ so the caller owns
+// the buffer like every other decode path.
 int32_t bun_coregraphics_decode(const uint8_t* bytes, size_t len, uint64_t max_pixels,
     uint32_t* out_w, uint32_t* out_h, uint8_t* out)
 {
@@ -269,27 +319,15 @@ int32_t bun_coregraphics_decode(const uint8_t* bytes, size_t len, uint64_t max_p
     if (!s) return CG_UNAVAILABLE;
     Pool pool(s);
 
-    CFRef data = s->CFDataCreateWithBytesNoCopy(nullptr, bytes, static_cast<long>(len), *s->kCFAllocatorNull);
+    auto data = adopt(s, s->CFDataCreateWithBytesNoCopy(nullptr, bytes, static_cast<long>(len), *s->kCFAllocatorNull));
     if (!data) return CG_DECODE_FAILED;
-    struct R {
-        const Syms* s;
-        CFRef d, src, img, cs;
-        ~R()
-        {
-            if (cs) s->CGColorSpaceRelease(cs);
-            if (img) s->CGImageRelease(img);
-            if (src) s->CFRelease(src);
-            if (d) s->CFRelease(d);
-        }
-    } r { s, data, nullptr, nullptr, nullptr };
+    auto src = adopt(s, s->CGImageSourceCreateWithData(data.get(), nullptr));
+    if (!src) return CG_DECODE_FAILED;
+    auto img = adopt(s, s->CGImageSourceCreateImageAtIndex(src.get(), 0, nullptr));
+    if (!img) return CG_DECODE_FAILED;
 
-    r.src = s->CGImageSourceCreateWithData(data, nullptr);
-    if (!r.src) return CG_DECODE_FAILED;
-    r.img = s->CGImageSourceCreateImageAtIndex(r.src, 0, nullptr);
-    if (!r.img) return CG_DECODE_FAILED;
-
-    size_t w = s->CGImageGetWidth(r.img);
-    size_t h = s->CGImageGetHeight(r.img);
+    size_t w = s->CGImageGetWidth(img.get());
+    size_t h = s->CGImageGetHeight(img.get());
     if (w == 0 || h == 0) return CG_DECODE_FAILED;
     if (static_cast<uint64_t>(w) * h > max_pixels) return CG_TOO_MANY_PIXELS;
     if (!out) {
@@ -303,51 +341,46 @@ int32_t bun_coregraphics_decode(const uint8_t* bytes, size_t len, uint64_t max_p
     // *out_w × *out_h from phase 1; refuse to draw past it.
     if (w != *out_w || h != *out_h) return CG_DECODE_FAILED;
 
-    r.cs = s->CGColorSpaceCreateDeviceRGB();
-    if (!r.cs) return CG_UNAVAILABLE;
+    auto cs = adopt(s, s->CGColorSpaceCreateDeviceRGB());
+    if (!cs) return CG_UNAVAILABLE;
     // vImage converts directly to the requested format — including
     // non-premultiplied alpha, which CGBitmapContext refuses — so the result
     // is straight RGBA with no premul→unpremul quantisation. kvImageNoAllocate
     // makes it write into the caller's bun.default_allocator buffer.
     VBuf buf { out, h, w, w * 4 };
-    VFmt fmt { 8, 32, r.cs, kBunCGImageAlphaLast, 0, nullptr, 0 };
-    auto rc = s->vImageBuffer_InitWithCGImage(&buf, &fmt, nullptr, r.img, kBunVImageNoAllocate);
-    // The contract is that kvImageNoAllocate honours buf.data exactly, but be
-    // defensive: an OS that ignored the flag would set buf.data to its own
-    // malloc and leave `out` uninitialised, which on a Zig debug build is
-    // 0xAA — that's the garbage we shipped before the constant was fixed.
-    if (rc != 0 || buf.data != out) return CG_DECODE_FAILED;
-    return CG_OK;
+    VFmt fmt { 8, 32, cs.get(), kBunCGImageAlphaLast, 0, nullptr, 0 };
+    auto rc = s->vImageBuffer_InitWithCGImage(&buf, &fmt, nullptr, img.get(), kBunVImageNoAllocate);
+    if (rc == 0 && buf.data != out) return CG_DECODE_FAILED;
+    if (rc != 0) {
+        // vImage rejects the packed 10-bit layout ImageIO returns for 10-bit HEVC; CoreGraphics still draws it.
+        std::memset(out, 0, w * h * 4);
+        auto ctx = adopt(s, s->CGBitmapContextCreate(out, w, h, 8, w * 4, cs.get(), kBunCGImageAlphaPremultipliedLast));
+        if (!ctx) return CG_DECODE_FAILED;
+        s->CGContextDrawImage(ctx.get(), BunRect { 0, 0, static_cast<double>(w), static_cast<double>(h) }, img.get());
+        if (s->vImageUnpremultiplyData_RGBA8888(&buf, &buf, kBunVImageDoNotTile) != 0) return CG_DECODE_FAILED;
+    }
+    // ImageIO decodes lazily and a codec failure (eg HEVC) draws every byte as 0 without an error.
+    uint32_t alpha = s->CGImageGetAlphaInfo(img.get());
+    bool opaque = alpha == kBunCGImageAlphaNone || alpha == kBunCGImageAlphaNoneSkipLast || alpha == kBunCGImageAlphaNoneSkipFirst;
+    uint8_t all = 0xFF, any = 0;
+    for (size_t i = 3, n = w * h * 4; i < n; i += 4) {
+        all &= out[i];
+        any |= out[i];
+    }
+    if (opaque) return all == 0xFF ? CG_OK : CG_DECODE_FAILED;
+    if (any) return CG_OK;
+    // Fully transparent output from an alpha source: only the provider copy tells "all clear" from "failed".
+    return adopt(s, s->CGDataProviderCopyData(s->CGImageGetDataProvider(img.get()))) ? CG_OK : CG_DECODE_FAILED;
 }
 
 // Encode RGBA8 → format. format: 0=jpeg, 1=png, 2=webp, 3=heic, 4=avif.
-// Quality 1-100. Two-phase like decode: pass `out=nullptr` to get the encoded
-// size into `*out_len`; the encoded bytes are held in a static-thread-local
-// CFData until the next call so the second call can copy them out without
-// re-encoding. (One encode, one memcpy — same allocation count as the static
-// codecs after the recent Encoded refactor.)
+// Quality 1-100.
 int32_t bun_coregraphics_encode(const uint8_t* rgba, uint32_t width, uint32_t height,
-    int32_t format, int32_t quality, uint8_t* out, size_t* out_len)
+    int32_t format, int32_t quality, OwnedData* out)
 {
     auto s = load();
     if (!s) return CG_UNAVAILABLE;
     Pool pool(s);
-    // Thread-local pending result so the size-probe and the copy-out share one
-    // encode. Safe: each WorkPool thread runs at most one PipelineTask at a
-    // time, and the two calls are back-to-back in codecs.zig.
-    thread_local CFRef pending = nullptr;
-    if (out && pending) {
-        long n = s->CFDataGetLength(pending);
-        std::memcpy(out, s->CFDataGetBytePtr(pending), static_cast<size_t>(n));
-        *out_len = static_cast<size_t>(n);
-        s->CFRelease(pending);
-        pending = nullptr;
-        return CG_OK;
-    }
-    if (pending) {
-        s->CFRelease(pending);
-        pending = nullptr;
-    }
 
     static const char* kUti[] = {
         "public.jpeg", "public.png", "org.webmproject.webp",
@@ -356,85 +389,68 @@ int32_t bun_coregraphics_encode(const uint8_t* rgba, uint32_t width, uint32_t he
     if (static_cast<unsigned>(format) >= sizeof(kUti) / sizeof(kUti[0])) return CG_UNAVAILABLE;
     const char* uti = kUti[format];
 
-    struct R {
-        const Syms* s;
-        CFRef cs, prov, img, ustr, sink, dest, num, props;
-        ~R()
-        {
-            if (props) s->CFRelease(props);
-            if (num) s->CFRelease(num);
-            if (dest) s->CFRelease(dest);
-            // sink is NOT released here on success — it becomes `pending`.
-            if (ustr) s->CFRelease(ustr);
-            if (img) s->CGImageRelease(img);
-            if (prov) s->CGDataProviderRelease(prov);
-            if (cs) s->CGColorSpaceRelease(cs);
-        }
-    } r {};
-    r.s = s;
-
-    r.cs = s->CGColorSpaceCreateDeviceRGB();
-    if (!r.cs) return CG_UNAVAILABLE;
+    auto cs = adopt(s, s->CGColorSpaceCreateDeviceRGB());
+    if (!cs) return CG_UNAVAILABLE;
 
     // Wrap the pipeline's straight-alpha RGBA directly — CGImageCreate (unlike
     // CGBitmapContext) accepts kCGImageAlphaLast, so no premultiply scratch
     // copy and no ±1 quantisation. The provider has a NULL release callback
     // since `rgba` outlives this call.
     size_t n = static_cast<size_t>(width) * height * 4;
-    r.prov = s->CGDataProviderCreateWithData(nullptr, rgba, n, nullptr);
-    if (!r.prov) return CG_UNAVAILABLE;
-    r.img = s->CGImageCreate(width, height, 8, 32, static_cast<size_t>(width) * 4,
-        r.cs, kBunCGImageAlphaLast, r.prov, nullptr, false, 0);
-    if (!r.img) return CG_ENCODE_FAILED;
+    auto prov = adopt(s, s->CGDataProviderCreateWithData(nullptr, rgba, n, nullptr));
+    if (!prov) return CG_UNAVAILABLE;
+    auto img = adopt(s, s->CGImageCreate(width, height, 8, 32, static_cast<size_t>(width) * 4, cs.get(), kBunCGImageAlphaLast, prov.get(), nullptr, false, 0));
+    if (!img) return CG_ENCODE_FAILED;
 
-    r.ustr = s->CFStringCreateWithCString(nullptr, uti, kBunCFStringEncodingUTF8);
-    if (!r.ustr) return CG_UNAVAILABLE;
-    r.sink = s->CFDataCreateMutable(nullptr, 0);
-    if (!r.sink) return CG_UNAVAILABLE;
-    r.dest = s->CGImageDestinationCreateWithData(r.sink, r.ustr, 1, nullptr);
-    if (!r.dest) {
-        s->CFRelease(r.sink);
-        return CG_UNAVAILABLE; // format not supported by this ImageIO (eg WebP on old macOS)
-    }
+    auto ustr = adopt(s, s->CFStringCreateWithCString(nullptr, uti, kBunCFStringEncodingUTF8));
+    if (!ustr) return CG_UNAVAILABLE;
+    auto sink = adopt(s, s->CFDataCreateMutable(s->mimallocAllocator, 0));
+    if (!sink) return CG_UNAVAILABLE;
+    auto dest = adopt(s, s->CGImageDestinationCreateWithData(sink.get(), ustr.get(), 1, nullptr));
+    if (!dest) return CG_UNAVAILABLE; // format not supported by this ImageIO (eg WebP on old macOS)
 
-    CFRef props = nullptr;
+    auto props = adopt(s, nullptr);
     if (format != 1) { // quality only for lossy
         double q = static_cast<double>(quality < 1 ? 1 : quality > 100 ? 100
                                                                        : quality)
             / 100.0;
-        r.num = s->CFNumberCreate(nullptr, kBunCFNumberDoubleType, &q);
+        auto num = adopt(s, s->CFNumberCreate(nullptr, kBunCFNumberDoubleType, &q));
         const void* k = *s->kCGImageDestinationLossyCompressionQuality;
-        const void* v = r.num;
+        const void* v = num.get();
         // CFType callbacks (NOT null) so CF retains/hashes the CFString key
         // properly — null callbacks mean raw-pointer semantics and ImageIO's
         // lookup would miss.
-        r.props = s->CFDictionaryCreate(nullptr, &k, &v, 1, s->kCFTypeDictionaryKeyCallBacks, s->kCFTypeDictionaryValueCallBacks);
-        props = r.props;
+        props.reset(s->CFDictionaryCreate(nullptr, &k, &v, 1, s->kCFTypeDictionaryKeyCallBacks, s->kCFTypeDictionaryValueCallBacks));
     }
 
-    s->CGImageDestinationAddImage(r.dest, r.img, props);
-    if (!s->CGImageDestinationFinalize(r.dest)) {
-        s->CFRelease(r.sink);
-        return CG_ENCODE_FAILED;
-    }
+    s->CGImageDestinationAddImage(dest.get(), img.get(), props.get());
+    if (!s->CGImageDestinationFinalize(dest.get())) return CG_ENCODE_FAILED;
 
-    *out_len = static_cast<size_t>(s->CFDataGetLength(r.sink));
-    pending = r.sink; // released on the copy-out call
+    out->bytes = s->CFDataGetBytePtr(sink.get());
+    out->length = static_cast<size_t>(s->CFDataGetLength(sink.get()));
+    out->data = sink.release();
     return CG_OK;
+}
+
+void bun_coregraphics_release(CFRef data)
+{
+    auto s = load();
+    Pool pool(s);
+    s->CFRelease(data);
 }
 
 // ── Geometry via vImage ────────────────────────────────────────────────────
 //
-// These take packed RGBA8 (rowBytes = w*4) on both ends so the Zig side can
-// keep allocating with `bun.default_allocator`. The ARGB8888 kernels are
+// These take packed RGBA8 (rowBytes = w*4) on both ends so the caller can
+// keep using its own allocator. The ARGB8888 kernels are
 // channel-order agnostic for 4×u8, so RGBA works without a permute. They run
 // on Apple's AMX units on M-series — typically 2-4× the Highway path — and we
 // already have Accelerate dlopened for decode, so the only cost is four more
 // dlsyms. kvImageDoNotTile: this is already a WorkPool thread, and the
 // pipeline stages run back-to-back in one task, so vImage's internal
 // libdispatch fan-out would oversubscribe (and dominates wall-clock for the
-// tiny images the test suite uses). tempBuffer = nullptr lets vImage manage
-// its own scratch.
+// tiny images the test suite uses). The scratch buffer is ours, like the
+// pixels; it is about the size of the image.
 
 int32_t bun_coregraphics_scale(const uint8_t* src, uint32_t sw, uint32_t sh,
     uint8_t* dst, uint32_t dw, uint32_t dh)
@@ -445,11 +461,12 @@ int32_t bun_coregraphics_scale(const uint8_t* src, uint32_t sw, uint32_t sh,
     VBuf out { dst, dh, dw, static_cast<size_t>(dw) * 4 };
     // Apple's default vImageScale kernel is Lanczos-3; the high-quality flag
     // widens to Lanczos-5. We only route `.lanczos3` here, so HQ stays off.
-    return s->vImageScale_ARGB8888(&in, &out, nullptr,
-               kBunVImageEdgeExtend | kBunVImageDoNotTile)
-            == 0
-        ? CG_OK
-        : CG_UNAVAILABLE;
+    constexpr uint32_t flags = kBunVImageEdgeExtend | kBunVImageDoNotTile;
+    long scratchSize = s->vImageScale_ARGB8888(&in, &out, nullptr, flags | kBunVImageGetTempBufferSize);
+    if (scratchSize < 0) return CG_UNAVAILABLE;
+    std::unique_ptr<void, decltype([](void* block) { mi_free(block); })> scratch { scratchSize ? mi_malloc(static_cast<size_t>(scratchSize)) : nullptr };
+    if (scratchSize && !scratch) return CG_UNAVAILABLE;
+    return s->vImageScale_ARGB8888(&in, &out, scratch.get(), flags) == 0 ? CG_OK : CG_UNAVAILABLE;
 }
 
 // `quarters` is in CW quarter-turns (matching Sharp/CSS); vImage's constant is
@@ -491,52 +508,33 @@ int32_t bun_coregraphics_reflect(const uint8_t* src, uint32_t w, uint32_t h,
 // safe to *read*; we still call it on the JS thread (via the static
 // `fromClipboard` accessor), not the WorkPool.
 //
-// Two-phase like encode: `out=nullptr` → probe (returns length, 0 = no image),
-// stashes the matched NSData in a thread-local; second call copies and
-// releases it. `probe_only` skips the data fetch entirely for the cheap
-// `hasClipboardImage()` check.
+// `out=nullptr` only asks whether there is an image.
 
-int32_t bun_coregraphics_clipboard(uint8_t* out, size_t* out_len, int32_t probe_only)
+int32_t bun_coregraphics_clipboard(OwnedData* out)
 {
     auto s = load();
     if (!s) return CG_UNAVAILABLE;
     Pool pool(s);
-    thread_local CFRef pending = nullptr;
-
-    if (out && pending) {
-        long n = s->CFDataGetLength(pending);
-        std::memcpy(out, s->CFDataGetBytePtr(pending), static_cast<size_t>(n));
-        *out_len = static_cast<size_t>(n);
-        s->CFRelease(pending);
-        pending = nullptr;
-        return CG_OK;
-    }
-    if (pending) {
-        s->CFRelease(pending);
-        pending = nullptr;
-    }
 
     CFRef pb = generalPasteboard(s);
     if (!pb) return CG_UNAVAILABLE;
     CFRef dataForType = s->sel_registerName("dataForType:");
 
     for (auto uti : kImageUti) {
-        CFRef ustr = s->CFStringCreateWithCString(nullptr, uti, kBunCFStringEncodingUTF8);
+        auto ustr = adopt(s, s->CFStringCreateWithCString(nullptr, uti, kBunCFStringEncodingUTF8));
         if (!ustr) continue;
-        CFRef nsdata = msg<CFRef>(s, pb, dataForType, ustr);
-        s->CFRelease(ustr);
+        CFRef nsdata = msg<CFRef>(s, pb, dataForType, ustr.get());
         if (!nsdata) continue;
         long n = s->CFDataGetLength(nsdata); // NSData is toll-free bridged
         if (n <= 0) continue;
-        *out_len = static_cast<size_t>(n);
-        if (probe_only) return CG_OK;
-        // dataForType: returns autoreleased; retain so it survives the pool
-        // drain between the two calls.
-        pending = msg<CFRef>(s, nsdata, s->sel_registerName("retain"));
+        if (!out) return CG_OK;
+        out->bytes = s->CFDataGetBytePtr(nsdata);
+        out->length = static_cast<size_t>(n);
+        // dataForType: returns autoreleased; retain so it survives the pool drain.
+        out->data = msg<CFRef>(s, nsdata, s->sel_registerName("retain"));
         return CG_OK;
     }
-    *out_len = 0;
-    return CG_OK; // no image present — not an error
+    return CG_NO_IMAGE;
 }
 
 // `[[NSPasteboard generalPasteboard] changeCount]` — increments on every
@@ -555,13 +553,14 @@ int64_t bun_coregraphics_clipboard_change_count()
 } // extern "C"
 
 #else
-// Non-Apple: stubs so the link succeeds; Zig only references these under
-// Environment.isMac so they're dead code, but LTO needs the definitions.
+// Non-Apple: stubs so the link succeeds; callers only reference these on
+// macOS so they're dead code, but LTO needs the definitions.
 extern "C" int bun_coregraphics_decode(const void*, unsigned long, unsigned long long, void*, void*, void*) { return 1; }
-extern "C" int bun_coregraphics_encode(const void*, unsigned, unsigned, int, int, void*, void*) { return 1; }
+extern "C" int bun_coregraphics_encode(const void*, unsigned, unsigned, int, int, void*) { return 1; }
+extern "C" void bun_coregraphics_release(void*) {}
 extern "C" int bun_coregraphics_scale(const void*, unsigned, unsigned, void*, unsigned, unsigned) { return 1; }
 extern "C" int bun_coregraphics_rotate90(const void*, unsigned, unsigned, void*, unsigned) { return 1; }
 extern "C" int bun_coregraphics_reflect(const void*, unsigned, unsigned, void*, int) { return 1; }
-extern "C" int bun_coregraphics_clipboard(void*, void*, int) { return 1; }
+extern "C" int bun_coregraphics_clipboard(void*) { return 1; }
 extern "C" long long bun_coregraphics_clipboard_change_count() { return -1; }
 #endif

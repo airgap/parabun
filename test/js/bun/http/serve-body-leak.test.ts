@@ -1,197 +1,232 @@
-import { expect, it } from "bun:test";
-import { bunEnv, bunExe, isCI, isDebug, isFlaky, isLinux, isWindows } from "harness";
+import type { Subprocess } from "bun";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { bunEnv, bunExe, isASAN, isDebug, tls } from "harness";
 import { join } from "path";
 
 const payload = Buffer.alloc(512 * 1024, "1").toString("utf-8"); // decent size payload to test memory leak
-const batchSize = 40;
-const totalCount = 10_000;
 const zeroCopyPayload = new Blob([payload]);
 const zeroCopyJSONPayload = new Blob([JSON.stringify({ bun: payload })]);
 
-// let HARDCODED_URL = "http://localhost:52666/";
-let HARDCODED_URL = null;
+const concurrency = 40;
+// Each scenario samples the fixture's RSS at `checkpoints` evenly spaced points and measures growth
+// from the first one, so growth covers the last 3/4 of the requests. The count decides how small a
+// leak shows: over HTTP/1, 4 KB per request on release and 15 KB on ASAN.
+const requestCount = isASAN || isDebug ? 3_000 : 10_000;
+const checkpoints = 4;
+// Per route. Enough to JIT the handlers and grow the heap to its steady state.
+const warmupCount = 80;
+// Leak-free samples stay within a few MB. A debug build without ASAN links JSC against libpas, so
+// Bun.shrink() can't purge mimalloc's freed pages and a sample can include a batch of freed bodies.
+const maxGrowthMB = isDebug && !isASAN ? 64 : 32;
+// The release fixture sits near 50 MB, the debug one near 110 MB, the ASAN one near 400 MB
+// and the debug ASAN one near 550 MB.
+const maxRssMB = isASAN ? (isDebug ? 640 : 512) : 256;
 
-async function getURL() {
-  if (HARDCODED_URL) {
-    const url = new URL(HARDCODED_URL);
-    await warmup(url);
-    return {
-      url,
-      process: {
-        [Symbol.asyncDispose]() {
-          return Promise.resolve();
-        },
-      },
-    };
-  }
-  let defer = Promise.withResolvers<string>();
-  const process = Bun.spawn([bunExe(), "--smol", join(import.meta.dirname, "body-leak-test-fixture.ts")], {
-    env: bunEnv,
-    stdout: "inherit",
-    stderr: "inherit",
-    stdin: "ignore",
-    ipc(message) {
-      defer.resolve(message);
-    },
-  });
-  const url: URL = new URL(await defer.promise);
-  process.unref();
-  await warmup(url);
-  return { url, process };
+type Scenario = { name: string; path: string; body: Blob; expected: string };
+const scenarios: Scenario[] = [
+  { name: "#10265 should not leak memory when ignoring the body", path: "/", body: zeroCopyPayload, expected: "Ok" },
+  { name: "should not leak memory when buffering the body", path: "/buffering", body: zeroCopyPayload, expected: "Ok" },
+  {
+    name: "should not leak memory when buffering a JSON body",
+    path: "/json-buffering",
+    body: zeroCopyJSONPayload,
+    expected: "Ok",
+  },
+  {
+    name: "should not leak memory when buffering the body and accessing req.body",
+    path: "/buffering+body-getter",
+    body: zeroCopyPayload,
+    expected: "Ok",
+  },
+  { name: "should not leak memory when streaming the body", path: "/streaming", body: zeroCopyPayload, expected: "Ok" },
+  {
+    name: "should not leak memory when streaming the body incompletely",
+    path: "/incomplete-streaming",
+    body: zeroCopyPayload,
+    expected: "Ok",
+  },
+  {
+    name: "should not leak memory when streaming the body and echoing it back",
+    path: "/streaming-echo",
+    body: zeroCopyPayload,
+    expected: payload,
+  },
+];
+
+type Target = { url: URL; fetchInit: BunFetchRequestInit };
+
+async function getMemoryUsage({ url, fetchInit }: Target): Promise<number> {
+  const res = await fetch(new URL("/report", url), fetchInit);
+  expect(res.status).toBe(200);
+  return (await res.json()) as number;
 }
 
-async function getMemoryUsage(url: URL): Promise<number> {
-  return (await fetch(`${url.origin}/report`).then(res => res.json())) as number;
-}
-
-async function warmup(url: URL) {
-  var remaining = totalCount;
-
-  while (remaining > 0) {
-    const batch = new Array(batchSize);
-    for (let j = 0; j < batchSize; j++) {
-      // warmup the server with streaming requests, because is the most memory intensive
-      batch[j] = fetch(`${url.origin}/streaming`, {
-        method: "POST",
-        body: zeroCopyPayload,
+async function sendRequests({ url, fetchInit }: Target, { path, body, expected }: Scenario, count: number) {
+  for (let remaining = count; remaining > 0; remaining -= concurrency) {
+    const batch = new Array(Math.min(concurrency, remaining));
+    for (let i = 0; i < batch.length; i++) {
+      batch[i] = fetch(new URL(path, url), { ...fetchInit, method: "POST", body }).then(async res => {
+        const text = await res.text();
+        expect(res.status).toBe(200);
+        expect(text.length).toBe(expected.length);
+        expect(text).toBe(expected);
       });
     }
     await Promise.all(batch);
-    remaining -= batchSize;
   }
-  // clean up memory before first test
-  await getMemoryUsage(url);
 }
 
-async function callBuffering(url: URL) {
-  const result = await fetch(`${url.origin}/buffering`, {
-    method: "POST",
-    body: zeroCopyPayload,
-  }).then(res => res.text());
-  expect(result).toBe("Ok");
-}
-async function callJSONBuffering(url: URL) {
-  const result = await fetch(`${url.origin}/json-buffering`, {
-    method: "POST",
-    body: zeroCopyJSONPayload,
-  }).then(res => res.text());
-  expect(result).toBe("Ok");
+const toMB = (bytes: number) => Math.round(bytes / 1024 / 1024);
+
+async function measureMemoryGrowth(target: Target, scenario: Scenario, count: number) {
+  const startMB = toMB(await getMemoryUsage(target));
+  const samplesMB: number[] = [];
+  for (let i = 0; i < checkpoints; i++) {
+    await sendRequests(target, scenario, count / checkpoints);
+    samplesMB.push(toMB(await getMemoryUsage(target)));
+  }
+  // Using the first checkpoint as the baseline ignores one-time growth while the scenario ramps up.
+  const growthMB = Math.max(...samplesMB.slice(1)) - samplesMB[0];
+  return { growthMB, startMB, endMB: samplesMB[samplesMB.length - 1], samplesMB };
 }
 
-async function callBufferingBodyGetter(url: URL) {
-  const result = await fetch(`${url.origin}/buffering+body-getter`, {
-    method: "POST",
-    body: zeroCopyPayload,
-  }).then(res => res.text());
-  expect(result).toBe("Ok");
-}
-async function callStreaming(url: URL) {
-  const result = await fetch(`${url.origin}/streaming`, {
-    method: "POST",
-    body: zeroCopyPayload,
-  }).then(res => res.text());
-  expect(result).toBe("Ok");
-}
-async function callIncompleteStreaming(url: URL) {
-  const result = await fetch(`${url.origin}/incomplete-streaming`, {
-    method: "POST",
-    body: zeroCopyPayload,
-  }).then(res => res.text());
-  expect(result).toBe("Ok");
-}
-async function callStreamingEcho(url: URL) {
-  const result = await fetch(`${url.origin}/streaming-echo`, {
-    method: "POST",
-    body: zeroCopyPayload,
-  }).then(res => res.text());
-  expect(result).toBe(payload);
-}
-async function callIgnore(url: URL) {
-  const result = await fetch(url, {
-    method: "POST",
-    body: zeroCopyPayload,
-  }).then(res => res.text());
-  expect(result).toBe("Ok");
-}
+// One fixture subprocess serves every scenario: a real body leak compounds across them
+// instead of being hidden by a restart, and the warmup runs once.
+describe.each([false, true])("request body leak (http2: %p)", http2 => {
+  let fixture: Subprocess;
+  let target: Target;
 
-async function calculateMemoryLeak(fn: (url: URL) => Promise<void>, url: URL) {
-  const start_memory = await getMemoryUsage(url);
-  const memory_examples: Array<number> = [];
-  let peak_memory = start_memory;
-
-  var remaining = totalCount;
-  while (remaining > 0) {
-    const batch = new Array(batchSize);
-    for (let j = 0; j < batchSize; j++) {
-      batch[j] = fn(url);
+  beforeAll(async () => {
+    const defer = Promise.withResolvers<string>();
+    fixture = Bun.spawn(
+      [bunExe(), "--smol", join(import.meta.dirname, "body-leak-test-fixture.ts"), ...(http2 ? ["--http2"] : [])],
+      {
+        env: {
+          ...bunEnv,
+          // ASAN keeps up to 256 MB of freed blocks in quarantine and returns free pages to the OS at
+          // most every 5 s. Free eagerly so RSS tracks live memory.
+          ASAN_OPTIONS: [
+            bunEnv.ASAN_OPTIONS,
+            "quarantine_size_mb=0",
+            "thread_local_quarantine_size_kb=0",
+            "allocator_release_to_os_interval_ms=0",
+          ]
+            .filter(Boolean)
+            .join(":"),
+        },
+        stdout: "inherit",
+        stderr: "inherit",
+        stdin: "ignore",
+        ipc(message) {
+          defer.resolve(message);
+        },
+      },
+    );
+    fixture.exited.then(code => defer.reject(new Error(`body-leak fixture exited (${code}) before sending its URL`)));
+    target = {
+      url: new URL(await defer.promise),
+      fetchInit: http2 ? { protocol: "http2", tls: { ca: tls.cert } } : {},
+    };
+    for (const scenario of scenarios) {
+      await sendRequests(target, scenario, warmupCount);
     }
-    await Promise.all(batch);
-    remaining -= batchSize;
+  }, 60_000);
 
-    // garbage collect and check memory usage every 1000 requests
-    if (remaining > 0 && remaining % 1000 === 0) {
-      const report = await getMemoryUsage(url);
-      if (report > peak_memory) {
-        peak_memory = report;
-      }
-      memory_examples.push(report);
-    }
+  afterAll(async () => {
+    fixture?.kill();
+    await fixture?.exited;
+  });
+
+  for (const scenario of scenarios) {
+    it(
+      scenario.name,
+      async () => {
+        // fail fast with the exit code instead of a ConnectionRefused cascade if a prior scenario crashed the fixture
+        expect(fixture.exitCode ?? fixture.signalCode).toBeNull();
+        // 40% keeps the file inside its CI budget.
+        const report = await measureMemoryGrowth(target, scenario, http2 ? requestCount * 0.4 : requestCount);
+        console.log(scenario.path, report);
+        expect(report.growthMB).toBeLessThanOrEqual(maxGrowthMB);
+        expect(report.endMB).toBeLessThanOrEqual(maxRssMB);
+      },
+      isDebug || isASAN ? 60_000 : 40_000,
+    );
   }
 
-  // wait for the last memory usage to be stable
-  const end_memory = await getMemoryUsage(url);
-  if (end_memory > peak_memory) {
-    peak_memory = end_memory;
-  }
-  // use first example as a reference if is a memory leak this should keep increasing and not be stable
-  const consumption = end_memory - memory_examples[0];
-  // memory leak in MB
-  const leak = Math.floor(consumption > 0 ? consumption / 1024 / 1024 : 0);
-  return { leak, start_memory, peak_memory, end_memory, memory_examples };
-}
-
-// Since the payload size is 512 KB
-// If it was leaking the body, the memory usage would be at least 512 KB * 10_000 = 5 GB
-// If it ends up around 280 MB, it's probably not leaking the body.
-for (const test_info of [
-  ["#10265 should not leak memory when ignoring the body", callIgnore, false, 64],
-  ["should not leak memory when buffering the body", callBuffering, false, 64],
-  ["should not leak memory when buffering a JSON body", callJSONBuffering, false, 64],
-  ["should not leak memory when buffering the body and accessing req.body", callBufferingBodyGetter, false, 64],
-  ["should not leak memory when streaming the body", callStreaming, isFlaky && isLinux, 64],
-  ["should not leak memory when streaming the body incompletely", callIncompleteStreaming, false, 64],
-  ["should not leak memory when streaming the body and echoing it back", callStreamingEcho, false, 64],
-] as const) {
-  const [testName, fn, skip, maxMemoryGrowth] = test_info;
-  it.todoIf(skip || (isFlaky && isWindows))(
-    testName,
+  // Positive control. /retain keeps every body, so the same measurement has to flag it. macOS doesn't count
+  // pages that the allocator gave back and took again, so this keeps more (640 MB) than the scenarios above
+  // peak at (450 MB). Runs last because the bodies stay resident until the fixture exits.
+  it(
+    "detects a retained body",
     async () => {
-      const { url, process } = await getURL();
-      try {
-        const report = await calculateMemoryLeak(fn, url);
-        console.log(report);
-        // peak memory is too high
-        expect(report.peak_memory).not.toBeGreaterThan(report.start_memory * 2.5);
-
-        // acceptable memory leak
-        expect(report.leak).toBeLessThanOrEqual(maxMemoryGrowth);
-
-        expect(report.end_memory).toBeLessThanOrEqual(512 * 1024 * 1024);
-      } catch (e) {
-        if (!isCI && process.platform !== "win32") {
-          try {
-            await fetch(`${url.origin}/heap-snapshot`);
-            await Bun.sleep(10);
-          } catch (e) {
-            console.error(e);
-          }
-        }
-
-        throw e;
-      } finally {
-        process.kill?.();
-      }
+      expect(fixture.exitCode ?? fixture.signalCode).toBeNull();
+      const scenario = { name: "retain", path: "/retain", body: zeroCopyPayload, expected: "Ok" };
+      const report = await measureMemoryGrowth(target, scenario, 1280);
+      console.log(scenario.path, report);
+      expect(report.growthMB).toBeGreaterThan(maxGrowthMB);
     },
-    isDebug ? 60_000 : 40_000,
+    isDebug || isASAN ? 60_000 : 30_000,
   );
-}
+});
+
+// A client disconnecting while a direct response stream is suspended inside pull() must not
+// leak the native response sink (nothing else can ever free it once the request context is
+// recycled). On ASAN builds LeakSanitizer reports it as a direct leak at exit; the assertion
+// compares leaked bytes between a small and a large run so unrelated one-time at-exit
+// allocations cannot mask or fake the signal. https://github.com/oven-sh/bun/pull/33193
+it("aborting direct-stream responses parked in pull() does not leak the native sink", async () => {
+  const runAborts = async (count: number) => {
+    const script = `
+      const parked = [];
+      const server = Bun.serve({
+        port: 0,
+        idleTimeout: 0,
+        async fetch() {
+          return new Response(
+            new ReadableStream({
+              type: "direct",
+              async pull(c) {
+                c.write("part1");
+                await c.flush();
+                await new Promise(resolve => parked.push(resolve));
+              },
+            }),
+            { headers: { "Content-Length": "100000" } },
+          );
+        },
+      });
+      for (let i = 0; i < ${count}; i++) {
+        const ac = new AbortController();
+        const res = await fetch(server.url, { signal: ac.signal });
+        const reader = res.body.getReader();
+        await reader.read();
+        ac.abort();
+        await reader.closed.catch(() => {});
+      }
+      // The aborted requests' pull() calls stay suspended: nothing may rely on them resuming.
+      server.stop(true);
+      Bun.gc(true);
+      await Bun.sleep(20);
+      Bun.gc(true);
+      console.log("done");
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: {
+        ...bunEnv,
+        // On ASAN builds, make the subprocess report leaks at exit (inert elsewhere).
+        ASAN_OPTIONS: "detect_leaks=1",
+        LSAN_OPTIONS: `suppressions=${join(import.meta.dirname, "../../../leaksan.supp")}`,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout.trim()).toBe("done");
+    const leaked = /SUMMARY: AddressSanitizer: (\d+) byte\(s\) leaked/.exec(stderr);
+    return leaked ? Number(leaked[1]) : 0;
+  };
+  const [small, large] = await Promise.all([runAborts(2), runAborts(22)]);
+  // 20 extra aborted requests leaked ~176 bytes each before the fix.
+  expect(large - small).toBeLessThan(1000);
+}, 30_000);

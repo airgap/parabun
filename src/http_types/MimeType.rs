@@ -1,36 +1,22 @@
 use std::borrow::Cow;
 
+use bun_collections::CaseInsensitiveAsciiStringArrayHashMap;
 use bun_core::strings;
 
-// PORT NOTE (cyclebreak): `by_loader` needs `bun_ast::Loader`, but
-// adding that dep creates a cargo cycle
-// (http_types → options_types → zlib → io → uws_sys → http_types). The Loader
-// enum is `#[repr(u8)]` with stable discriminants (pinned by
-// `bun-native-bundler-plugin-api/bundler_plugin.h`), so we mirror the handful
-// of variants `by_loader` actually inspects as local `u8` constants and accept
-// the raw discriminant. Callers pass `loader as u8`.
-mod loader_disc {
-    pub(super) const JSX: u8 = 0;
-    pub(super) const JS: u8 = 1;
-    pub(super) const TS: u8 = 2;
-    pub(super) const TSX: u8 = 3;
-    pub(super) const CSS: u8 = 4;
-    pub(super) const JSON: u8 = 6;
-}
+use crate::is_token;
 
 // ───────────────────────────────────────────────────────────────────────────
-// `Table` (= generated `mime_type_list_enum::MimeTypeList`). The Rust side is a
-// hand-rolled stand-in (`&'static str` newtype) until
-// `src/codegen/generate-compact-string-table.ts` emits `.rs`. See PERF(port)
-// note at the top of `mime_type_list_enum.rs`.
+// `Table` (= `mime_type_list_enum::MimeTypeList`). Hand-maintained `&'static
+// str` newtype derived from `mime_type_list.txt`; see the note at the top of
+// `mime_type_list_enum.rs`.
 // ───────────────────────────────────────────────────────────────────────────
 pub use super::mime_type_list_enum::MimeTypeList as Table;
-use bun_collections::StringHashMap;
 
-// PORT NOTE: `Table` variant names in Zig are raw MIME-type strings
-// (e.g. `@"application/json"`), which are not valid Rust identifiers.
-// `mime_type_list_enum.rs` exposes `const fn from_mime_literal(&'static str)`;
-// `t!("...")` resolves to the corresponding `Table` value at compile time.
+// `mime_type_list_enum.rs` exposes `const fn from_mime_literal(&'static str)`,
+// an UNCHECKED literal wrapper: a typo'd literal still compiles and simply
+// never matches anything at runtime (comparison is string equality, not an
+// enum compare). A checked, packed-enum form is not implemented; see the
+// PERF note at the top of `mime_type_list_enum.rs`.
 macro_rules! t {
     ($s:literal) => {
         Table::from_mime_literal($s)
@@ -39,17 +25,14 @@ macro_rules! t {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct MimeType {
-    // Zig `deinit` frees `value` via allocator → owning type per §Type-map.
     // `Cow` so the `pub const` items below stay `Borrowed` and const-constructible.
     pub value: Cow<'static, [u8]>,
     pub category: Category,
 }
 
-pub type Map = StringHashMap<Table>;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Compact {
-    pub value: Table,
+    pub(crate) value: Table,
 }
 
 impl Compact {
@@ -68,8 +51,8 @@ impl Compact {
             <&'static str>::from(self.value),
         );
 
-        // TODO(port): Zig matches on `Table` enum variants directly; we compare against
-        // `t!` placeholders because variant idents are not yet defined (see top-of-file note).
+        // `t!` wraps an unchecked `&'static str` literal and the compares are
+        // runtime string equality (see the macro definition above for the caveats).
         let v = self.value;
         if v == t!("application/webassembly") {
             return WASM;
@@ -111,23 +94,38 @@ impl Compact {
     }
 }
 
-#[cold]
-pub fn create_hash_table() -> Result<Map, bun_alloc::AllocError> {
-    let mut map = Map::default();
-    map.reserve(Table::ALL.len() as u32 as usize);
-    // PERF(port): was put_assume_capacity_no_clobber + borrowed-key map — Rust
-    // `StringHashMap` boxes the key.
-    for entry in Table::ALL {
-        assert!(
-            strings::eql(entry.slice(), <&'static str>::from(*entry).as_bytes()),
-            "{} != {}. Code generation is broken.",
-            bstr::BStr::new(entry.slice()),
-            <&'static str>::from(*entry),
-        );
-        map.put(entry.slice(), *entry)?;
-    }
+/// Case-sensitive lookup of a full MIME string against the interned set
+/// (`mime_type_list.txt`). A hit hands back the static spelling — and, for a
+/// few, the canonical constant, see `Compact::to_mime_type` — so `Blob` can
+/// hold it as `BlobContentType::Static`; anything else takes the copy path.
+pub fn interned_name(name: &[u8]) -> Option<&'static [u8]> {
+    use super::mime_type_list_sorted::{BUCKETS, NAMES};
+    bun_core::comptime_string_map::sorted_key_slice(name, NAMES, &BUCKETS)
+}
 
-    Ok(map)
+pub fn by_name_static(name: &[u8]) -> Option<MimeType> {
+    use super::mime_type_list_sorted::{BUCKETS, NAMES};
+    let interned = bun_core::comptime_string_map::sorted_key_slice(name, NAMES, &BUCKETS)?;
+    Some(match interned {
+        b"application/webassembly" => WASM,
+        b"application/javascript" | b"text/javascript" | b"text/jsx" => JAVASCRIPT,
+        b"application/json" => JSON,
+        b"application/x-www-form-urlencoded" => {
+            const VALUE: &[u8] = b"application/x-www-form-urlencoded;charset=UTF-8";
+            MimeType {
+                value: Cow::Borrowed(VALUE),
+                category: Category::from_interned(VALUE),
+            }
+        }
+        b"image/vnd.microsoft.icon" => ICO,
+        b"text/css" => CSS,
+        b"text/html" => HTML,
+        b"text/plain" => TEXT,
+        _ => MimeType {
+            value: Cow::Borrowed(interned),
+            category: Category::from_interned(interned),
+        },
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, strum::IntoStaticStr)]
@@ -157,44 +155,42 @@ pub enum Category {
 }
 
 impl Category {
-    pub fn from_table(entry: Table) -> Category {
-        // TODO(port): see top-of-file note re: Table variant idents.
-        if entry == t!("text/javascript")
-            || entry == t!("application/javascript")
-            || entry == t!("application/javascript; charset=utf-8")
-        {
-            return Category::Javascript;
+    pub(crate) fn from_table(entry: Table) -> Category {
+        Self::from_interned(entry.slice())
+    }
+
+    fn from_interned(name: &[u8]) -> Category {
+        bun_core::comptime_string_map! {
+            static CATEGORY_OVERRIDES: Category = {
+                b"text/javascript" => Category::Javascript,
+                b"application/javascript" => Category::Javascript,
+                b"application/javascript; charset=utf-8" => Category::Javascript,
+                b"text/css" => Category::Css,
+                b"text/css;charset=utf-8" => Category::Css,
+                b"text/css; charset=utf-8" => Category::Css,
+                b"text/css; charset=utf8" => Category::Css,
+                b"text/css;charset=utf8" => Category::Css,
+                b"text/html" => Category::Html,
+                b"text/html;charset=utf-8" => Category::Html,
+                b"text/html; charset=utf-8" => Category::Html,
+                b"text/html; charset=utf8" => Category::Html,
+                b"text/html;charset=utf8" => Category::Html,
+                b"application/json" => Category::Json,
+                b"application/json;charset=utf-8" => Category::Json,
+                b"application/json; charset=utf-8" => Category::Json,
+                b"application/json; charset=utf8" => Category::Json,
+                b"application/json;charset=utf8" => Category::Json,
+            };
         }
-        if entry == t!("text/css")
-            || entry == t!("text/css;charset=utf-8")
-            || entry == t!("text/css; charset=utf-8")
-            || entry == t!("text/css; charset=utf8")
-            || entry == t!("text/css;charset=utf8")
-        {
-            return Category::Css;
+        if let Some(&category) = CATEGORY_OVERRIDES.get(name) {
+            return category;
         }
-        if entry == t!("text/html")
-            || entry == t!("text/html;charset=utf-8")
-            || entry == t!("text/html; charset=utf-8")
-            || entry == t!("text/html; charset=utf8")
-            || entry == t!("text/html;charset=utf8")
-        {
-            return Category::Html;
-        }
-        if entry == t!("application/json")
-            || entry == t!("application/json;charset=utf-8")
-            || entry == t!("application/json; charset=utf-8")
-            || entry == t!("application/json; charset=utf8")
-            || entry == t!("application/json;charset=utf8")
-        {
-            return Category::Json;
-        }
-        Category::init(entry.slice())
+        Category::init(name)
     }
 }
 
 impl Category {
-    pub fn init(str: &[u8]) -> Category {
+    pub(crate) fn init(str: &[u8]) -> Category {
         if let Some(slash) = strings::index_of_char(str, b'/') {
             let category = &str[0..slash as usize];
             let mut after_slash: &[u8] = if str.len() > slash as usize + 1 {
@@ -247,55 +243,26 @@ impl Category {
                 return Category::Application;
             }
 
-            if category == b"image" {
-                return Category::Image;
+            bun_core::comptime_string_map! {
+                static CATEGORY_BY_NAME: Category = {
+                    b"image" => Category::Image,
+                    b"video" => Category::Video,
+                    b"audio" => Category::Audio,
+                    b"font" => Category::Font,
+                    b"multipart" => Category::Multipart,
+                    b"model" => Category::Model,
+                    b"message" => Category::Message,
+                    b"x-conference" => Category::XConference,
+                    b"x-shader" => Category::XShader,
+                    b"chemical" => Category::Chemical,
+                };
             }
-
-            if category == b"video" {
-                return Category::Video;
-            }
-
-            if category == b"audio" {
-                return Category::Audio;
-            }
-
-            if category == b"font" {
-                return Category::Font;
-            }
-
-            if category == b"multipart" {
-                return Category::Multipart;
-            }
-
-            if category == b"model" {
-                return Category::Model;
-            }
-
-            if category == b"message" {
-                return Category::Message;
-            }
-
-            if category == b"x-conference" {
-                return Category::XConference;
-            }
-
-            if category == b"x-shader" {
-                return Category::XShader;
-            }
-
-            if category == b"chemical" {
-                return Category::Chemical;
+            if let Some(&matched) = CATEGORY_BY_NAME.get(category) {
+                return matched;
             }
         }
 
         Category::Other
-    }
-
-    pub fn is_text_like(self) -> bool {
-        matches!(
-            self,
-            Category::Javascript | Category::Html | Category::Text | Category::Css | Category::Json
-        )
     }
 
     pub fn autoset_filename(self) -> bool {
@@ -320,8 +287,7 @@ pub const OTHER: MimeType = MimeType::init_comptime(b"application/octet-stream",
 pub const CSS: MimeType = MimeType::init_comptime(b"text/css;charset=utf-8", Category::Css);
 pub const JAVASCRIPT: MimeType =
     MimeType::init_comptime(b"text/javascript;charset=utf-8", Category::Javascript);
-pub(crate) const ICO: MimeType =
-    MimeType::init_comptime(b"image/vnd.microsoft.icon", Category::Image);
+const ICO: MimeType = MimeType::init_comptime(b"image/vnd.microsoft.icon", Category::Image);
 pub const HTML: MimeType = MimeType::init_comptime(b"text/html;charset=utf-8", Category::Html);
 // we transpile json to javascript so that it is importable without import assertions.
 pub const JSON: MimeType =
@@ -337,11 +303,9 @@ impl MimeType {
         }
     }
 
-    pub fn init(str_: &[u8], dupe: bool, allocated: Option<&mut bool>) -> MimeType {
-        // PORT NOTE: Zig signature is `(str_, ?Allocator param, allocated: ?*bool)`.
-        // Allocator presence == "dupe the input"; replaced with `dupe: bool` (see §Allocators).
+    pub fn init(str_: &[u8]) -> MimeType {
         let mut str = str_;
-        if let Some(slash) = str.iter().position(|&b| b == b'/') {
+        if let Some(slash) = strings::index_of_char_usize(str, b'/') {
             let category_ = &str[0..slash];
 
             if category_.is_empty() || category_[0] == b'*' || str.len() <= slash + 1 {
@@ -350,13 +314,13 @@ impl MimeType {
 
             str = &str[slash + 1..];
 
-            if let Some(semicolon) = str.iter().position(|&b| b == b';') {
+            if let Some(semicolon) = strings::index_of_char_usize(str, b';') {
                 str = &str[0..semicolon];
             }
 
             match category_.len() {
                 len if len == b"application".len() => {
-                    if strings::eql_comptime_ignore_len(category_, b"application") {
+                    if category_ == b"application" {
                         if str == b"json" || str == b"geo+json" {
                             return JSON;
                         }
@@ -370,30 +334,20 @@ impl MimeType {
                         return WASM;
                     }
 
-                    if let Some(a) = allocated {
-                        if dupe {
-                            *a = true;
-                        }
-                    }
                     return MimeType {
-                        value: Self::maybe_dupe(str_, dupe),
+                        value: Cow::Owned(str_.to_vec()),
                         category: Category::Application,
                     };
                 }
                 len if len == b"font".len() => {
-                    if strings::eql_comptime_ignore_len(category_, b"font") {
-                        if let Some(a) = allocated {
-                            if dupe {
-                                *a = true;
-                            }
-                        }
+                    if category_ == b"font" {
                         return MimeType {
-                            value: Self::maybe_dupe(str_, dupe),
+                            value: Cow::Owned(str_.to_vec()),
                             category: Category::Font,
                         };
                     }
 
-                    if strings::eql_comptime_ignore_len(category_, b"text") {
+                    if category_ == b"text" {
                         if str == b"css" {
                             return CSS;
                         }
@@ -410,50 +364,30 @@ impl MimeType {
                             return TEXT;
                         }
 
-                        if let Some(a) = allocated {
-                            if dupe {
-                                *a = true;
-                            }
-                        }
                         return MimeType {
-                            value: Self::maybe_dupe(str_, dupe),
+                            value: Cow::Owned(str_.to_vec()),
                             category: Category::Text,
                         };
                     }
                 }
                 len if len == b"image".len() => {
-                    if strings::eql_comptime_ignore_len(category_, b"image") {
-                        if let Some(a) = allocated {
-                            if dupe {
-                                *a = true;
-                            }
-                        }
+                    if category_ == b"image" {
                         return MimeType {
-                            value: Self::maybe_dupe(str_, dupe),
+                            value: Cow::Owned(str_.to_vec()),
                             category: Category::Image,
                         };
                     }
 
-                    if strings::eql_comptime_ignore_len(category_, b"audio") {
-                        if let Some(a) = allocated {
-                            if dupe {
-                                *a = true;
-                            }
-                        }
+                    if category_ == b"audio" {
                         return MimeType {
-                            value: Self::maybe_dupe(str_, dupe),
+                            value: Cow::Owned(str_.to_vec()),
                             category: Category::Audio,
                         };
                     }
 
-                    if strings::eql_comptime_ignore_len(category_, b"video") {
-                        if let Some(a) = allocated {
-                            if dupe {
-                                *a = true;
-                            }
-                        }
+                    if category_ == b"video" {
                         return MimeType {
-                            value: Self::maybe_dupe(str_, dupe),
+                            value: Cow::Owned(str_.to_vec()),
                             category: Category::Video,
                         };
                     }
@@ -462,40 +396,10 @@ impl MimeType {
             }
         }
 
-        if let Some(a) = allocated {
-            if dupe {
-                *a = true;
-            }
-        }
         MimeType {
-            value: Self::maybe_dupe(str_, dupe),
+            value: Cow::Owned(str_.to_vec()),
             category: Category::Other,
         }
-    }
-
-    #[inline]
-    fn maybe_dupe(s: &[u8], dupe: bool) -> Cow<'static, [u8]> {
-        if dupe {
-            Cow::Owned(s.to_vec())
-        } else {
-            // TODO(port): Zig borrows the input slice here (zero-copy). A non-'static
-            // borrow would need a struct lifetime param — copying for now.
-            // PERF(port): was zero-copy borrow
-            Cow::Owned(s.to_vec())
-        }
-    }
-}
-
-// TODO: improve this
-// PORT NOTE (cyclebreak): takes the `#[repr(u8)]` discriminant of
-// `bun_ast::Loader` to avoid a same-tier cargo cycle (see
-// `loader_disc` at top of file). Callers: `by_loader(loader as u8, ext)`.
-pub fn by_loader(loader: u8, ext: &[u8]) -> MimeType {
-    use loader_disc as L;
-    match loader {
-        L::TSX | L::TS | L::JS | L::JSX | L::JSON => JAVASCRIPT,
-        L::CSS => CSS,
-        _ => by_extension(ext),
     }
 }
 
@@ -504,25 +408,17 @@ pub fn by_extension(ext_without_leading_dot: &[u8]) -> MimeType {
 }
 
 pub fn by_extension_no_default(ext_without_leading_dot: &[u8]) -> Option<MimeType> {
-    if let Some(entry) = EXTENSIONS.get(ext_without_leading_dot) {
+    if let Some(entry) = EXTENSIONS.get_ascii_case_insensitive(ext_without_leading_dot) {
         return Some(Compact::from(*entry).to_mime_type());
     }
     None
 }
 
-// this is partially auto-generated
-pub use super::mime_type_list_enum::ALL;
-
-// TODO: do a comptime static hash map for this
-// its too many branches to use ComptimeStringMap
-pub fn by_name(name: &[u8]) -> MimeType {
-    MimeType::init(name, false, None)
-}
-
-// PORT NOTE: phf_map! rejects duplicate keys at compile time. The Zig source
-// contained duplicate entries for "tsx", "yaml", "yml" (Zig ComptimeStringMap
-// silently kept the first occurrence) — later duplicates dropped below.
-pub(crate) static EXTENSIONS: phf::Map<&'static [u8], Table> = phf::phf_map! {
+// Duplicate keys are rejected at compile time. The original table
+// contained duplicate entries for "tsx", "yaml", "yml" — only the first
+// occurrence is kept; later duplicates dropped below.
+bun_core::comptime_string_map! {
+    pub(crate) static EXTENSIONS: Table = {
     b"123" => t!("application/vnd.lotus-1-2-3"),
     b"1km" => t!("application/vnd.1000minds.decision-model+xml"),
     b"3dml" => t!("text/vnd.in3d.3dml"),
@@ -1492,7 +1388,7 @@ pub(crate) static EXTENSIONS: phf::Map<&'static [u8], Table> = phf::phf_map! {
     b"tsx" => t!("application/javascript"),
     b"tsd" => t!("application/timestamped-data"),
     b"tsv" => t!("text/tab-separated-values"),
-    // (dup "tsx" dropped — phf rejects, Zig kept first occurrence above)
+    // (dup "tsx" dropped — duplicate keys rejected; first occurrence above wins)
     b"ttc" => t!("font/collection"),
     b"ttf" => t!("font/ttf"),
     b"ttl" => t!("text/turtle"),
@@ -1692,10 +1588,10 @@ pub(crate) static EXTENSIONS: phf::Map<&'static [u8], Table> = phf::phf_map! {
     b"xwd" => t!("image/x-xwindowdump"),
     b"xyz" => t!("chemical/x-xyz"),
     b"xz" => t!("application/x-xz"),
-    // (dup "yaml" dropped — phf rejects, Zig kept first occurrence above)
+    // (dup "yaml" dropped — duplicate keys rejected; first occurrence above wins)
     b"yang" => t!("application/yang"),
     b"yin" => t!("application/yin+xml"),
-    // (dup "yml" dropped — phf rejects, Zig kept first occurrence above)
+    // (dup "yml" dropped — duplicate keys rejected; first occurrence above wins)
     b"ymp" => t!("text/x-suse-ymp"),
     b"z1" => t!("application/x-zmachine"),
     b"z2" => t!("application/x-zmachine"),
@@ -1710,7 +1606,8 @@ pub(crate) static EXTENSIONS: phf::Map<&'static [u8], Table> = phf::phf_map! {
     b"zir" => t!("application/vnd.zul"),
     b"zirz" => t!("application/vnd.zul"),
     b"zmm" => t!("application/vnd.handheld-entertainment+xml"),
-};
+    };
+}
 
 const IMAGES_HEADERS: &[(&[u8], Table)] = &[
     (&[0x42, 0x4d], t!("image/bmp")),
@@ -1729,7 +1626,6 @@ pub fn sniff(bytes: &[u8]) -> Option<MimeType> {
         return None;
     }
 
-    // PERF(port): was `inline for` over heterogeneous-length tuples
     for (header, table) in IMAGES_HEADERS {
         if bytes.len() >= header.len() && &bytes[0..header.len()] == *header {
             return Some(Compact::from(*table).to_mime_type());
@@ -1738,4 +1634,119 @@ pub fn sniff(bytes: &[u8]) -> Option<MimeType> {
     None
 }
 
-// ported from: src/http_types/MimeType.zig
+/// https://fetch.spec.whatwg.org/#http-whitespace
+const HTTP_WHITESPACE: &[u8] = b"\t\n\r ";
+
+/// https://mimesniff.spec.whatwg.org/#http-quoted-string-token-code-point
+fn is_http_quoted_string_token(c: u8) -> bool {
+    c == b'\t' || (0x20..=0x7E).contains(&c) || c >= 0x80
+}
+
+/// https://fetch.spec.whatwg.org/#collect-an-http-quoted-string with extract-value, after the opening `"`.
+fn collect_quoted_string_value(input: &[u8], pos: &mut usize) -> Vec<u8> {
+    let mut value = Vec::new();
+    while *pos < input.len() {
+        let c = input[*pos];
+        *pos += 1;
+        match c {
+            b'"' => return value,
+            b'\\' => {
+                if *pos < input.len() {
+                    value.push(input[*pos]);
+                    *pos += 1;
+                } else {
+                    value.push(b'\\');
+                }
+            }
+            _ => value.push(c),
+        }
+    }
+    value
+}
+
+/// https://mimesniff.spec.whatwg.org/#parse-a-mime-type then serialize; `None` for an invalid `type/subtype`.
+pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
+    let input = strings::trim(input, HTTP_WHITESPACE);
+    let slash = strings::index_of_char_usize(input, b'/')?;
+    let type_ = &input[..slash];
+    if !is_token(type_) {
+        return None;
+    }
+
+    let mut pos = slash + 1;
+    let subtype_start = pos;
+    while pos < input.len() && input[pos] != b';' {
+        pos += 1;
+    }
+    let subtype = strings::trim_right(&input[subtype_start..pos], HTTP_WHITESPACE);
+    if !is_token(subtype) {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(input.len());
+    out.extend(type_.iter().map(u8::to_ascii_lowercase));
+    out.push(b'/');
+    out.extend(subtype.iter().map(u8::to_ascii_lowercase));
+
+    let mut seen = CaseInsensitiveAsciiStringArrayHashMap::<()>::new();
+    while pos < input.len() {
+        pos += 1; // consume ';'
+        while pos < input.len() && HTTP_WHITESPACE.contains(&input[pos]) {
+            pos += 1;
+        }
+        let name_start = pos;
+        while pos < input.len() && input[pos] != b';' && input[pos] != b'=' {
+            pos += 1;
+        }
+        let name = &input[name_start..pos];
+
+        if pos >= input.len() || input[pos] == b';' {
+            continue;
+        }
+        pos += 1; // consume '='
+
+        let value: Cow<'_, [u8]> = if pos < input.len() && input[pos] == b'"' {
+            pos += 1;
+            let v = collect_quoted_string_value(input, &mut pos);
+            while pos < input.len() && input[pos] != b';' {
+                pos += 1;
+            }
+            Cow::Owned(v)
+        } else {
+            let value_start = pos;
+            while pos < input.len() && input[pos] != b';' {
+                pos += 1;
+            }
+            let v = strings::trim_right(&input[value_start..pos], HTTP_WHITESPACE);
+            if v.is_empty() {
+                continue;
+            }
+            Cow::Borrowed(v)
+        };
+
+        if !is_token(name)
+            || !value.iter().all(|&c| is_http_quoted_string_token(c))
+            || bun_core::handle_oom(seen.get_or_put(name)).found_existing
+        {
+            continue;
+        }
+
+        out.push(b';');
+        out.extend(name.iter().map(u8::to_ascii_lowercase));
+        out.push(b'=');
+        if is_token(&value) {
+            out.extend_from_slice(&value);
+        } else {
+            out.push(b'"');
+            for &c in value.iter() {
+                if c == b'"' || c == b'\\' {
+                    out.push(b'\\');
+                }
+                out.push(c);
+            }
+            out.push(b'"');
+        }
+    }
+
+    Some(out)
+}

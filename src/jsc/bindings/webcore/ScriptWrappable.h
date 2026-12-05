@@ -42,11 +42,8 @@ class ScriptWrappable {
 
 public:
     JSDOMObject* wrapper() const;
-    void setWrapper(JSDOMObject*, JSC::WeakHandleOwner*, void*);
+    void setWrapper(JSDOMObject*, JSC::WeakHandleOwner*);
     void clearWrapper(JSDOMObject*);
-
-    template<typename Derived>
-    static ptrdiff_t offsetOfWrapper() { return CAST_OFFSET(Derived*, ScriptWrappable*) + OBJECT_OFFSETOF(ScriptWrappable, m_wrapper); }
 
 protected:
     ~ScriptWrappable() = default;

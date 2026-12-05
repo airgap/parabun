@@ -1,7 +1,5 @@
-//! JSON serialization for the shell AST, matching Zig `std.json.fmt(v, .{})`.
+//! JSON serialization for the shell AST.
 //!
-//! Port of the implicit serialization the Zig side gets for free via
-//! `std.json.Stringify.write` reflection (vendor/zig/lib/std/json/Stringify.zig).
 //! Only the testing APIs (`shellInternals.lex` / `.parse`) consume this, so the
 //! shape is dictated by `test/js/bun/shell/{lex,parse}.test.ts`:
 //!   - struct           → `{"field":value,...}` in field-declaration order
@@ -16,7 +14,6 @@
 
 use core::fmt::{self, Write};
 
-use super::parse::SmolList;
 use super::parse::ast::{
     Assign, Atom, Binary, BinaryOp, Cmd, CmdSubst, CompoundAtom, CondExpr, Expr, If, JSBuf,
     Pipeline, PipelineItem, Redirect, RedirectFlags, Script, SimpleAtom, Stmt, Subshell,
@@ -48,7 +45,7 @@ fn write_array<W: Write, T>(
 }
 
 // ───────────────────────────── RedirectFlags ──────────────────────────
-// Zig: `packed struct(u8)` → struct serialization in field-declaration order.
+// Struct serialization in field-declaration order.
 
 pub fn write_redirect_flags(w: &mut impl Write, r: RedirectFlags) -> fmt::Result {
     w.write_str("{\"stdin\":")?;
@@ -77,10 +74,6 @@ fn write_stmt(w: &mut impl Write, s: &Stmt<'_>) -> fmt::Result {
     w.write_str("{\"exprs\":")?;
     write_array(w, s.exprs, write_expr)?;
     w.write_char('}')
-}
-
-fn write_stmt_smol<const N: usize>(w: &mut impl Write, s: &SmolList<Stmt<'_>, N>) -> fmt::Result {
-    write_array(w, s.slice(), write_stmt)
 }
 
 fn write_expr(w: &mut impl Write, e: &Expr<'_>) -> fmt::Result {
@@ -185,11 +178,11 @@ fn write_subshell(w: &mut impl Write, s: &Subshell<'_>) -> fmt::Result {
 
 fn write_if(w: &mut impl Write, i: &If<'_>) -> fmt::Result {
     w.write_str("{\"cond\":")?;
-    write_stmt_smol(w, &i.cond)?;
+    write_array(w, &i.cond, write_stmt)?;
     w.write_str(",\"then\":")?;
-    write_stmt_smol(w, &i.then)?;
+    write_array(w, &i.then, write_stmt)?;
     w.write_str(",\"else_parts\":")?;
-    write_array(w, i.else_parts.slice(), |w, part| write_stmt_smol(w, part))?;
+    write_array(w, &i.else_parts, |w, part| write_array(w, part, write_stmt))?;
     w.write_char('}')
 }
 
@@ -305,7 +298,7 @@ fn write_compound_atom(w: &mut impl Write, c: &CompoundAtom<'_>) -> fmt::Result 
 
 // ───────────────────────────── Display adapters ──────────────────────────
 
-/// `Display` adapter mirroring Zig's `std.json.fmt(script_ast, .{})`.
+/// `Display` adapter that JSON-serializes a `Script` AST.
 pub fn script_json_fmt<'a, 'b>(script: &'b Script<'a>) -> impl fmt::Display + 'b {
     ScriptJsonFmt(script)
 }

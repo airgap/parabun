@@ -1,9 +1,11 @@
 ---
 name: implementing-jsc-classes-cpp
-description: Implements JavaScript classes in C++ using JavaScriptCore. Use when creating new JS classes with C++ bindings, prototypes, or constructors.
+description: How the JavaScript classes that are written by hand in C++ are built. Use when changing one of them. For a new class use implementing-jsc-classes-rust.
 ---
 
 # Implementing JavaScript Classes in C++
+
+A new class is written in Rust, with the bindings generator: see the `implementing-jsc-classes-rust` skill. This is for the classes that are still C++.
 
 ## Class Structure
 
@@ -14,6 +16,8 @@ For publicly accessible Constructor and Prototype, create 3 classes:
 3. **`class FooConstructor : public JSC::InternalFunction`**
 
 No public constructor? Only Prototype and class needed.
+
+A wrapper around a ref-counted C++ object derives from `JSDOMInterface` and uses `JSDOMPrototype` and `JSDOMConstructor` instead (see `src/jsc/bindings/webcore/JSAbortController.{h,cpp}`).
 
 ## Iso Subspaces
 
@@ -28,13 +32,11 @@ static JSC::GCClient::IsoSubspace* subspaceFor(JSC::VM& vm) {
     if constexpr (mode == JSC::SubspaceAccess::Concurrently)
         return nullptr;
     return WebCore::subspaceForImpl<MyClassT, WebCore::UseCustomHeapCellType::No>(
-        vm,
-        [](auto& spaces) { return spaces.m_clientSubspaceForMyClassT.get(); },
-        [](auto& spaces, auto&& space) { spaces.m_clientSubspaceForMyClassT = std::forward<decltype(space)>(space); },
-        [](auto& spaces) { return spaces.m_subspaceForMyClassT.get(); },
-        [](auto& spaces, auto&& space) { spaces.m_subspaceForMyClassT = std::forward<decltype(space)>(space); });
+        vm, BUN_SUBSPACE_SLOTS(m_clientSubspaceForMyClassT, m_subspaceForMyClassT));
 }
 ```
+
+`subspaceForImpl` only reads the slots inline. The subspaces themselves are created by `subspaceForImplSlow` in `src/jsc/bindings/BunClientData.cpp`, which is the only place that constructs an `IsoSubspace` (`test/internal/source-lints/iso-subspace-creation.test.ts` checks this).
 
 ## Property Definitions
 

@@ -1,13 +1,7 @@
 use crate::css_parser as css;
 use bun_alloc::Arena as Bump;
-use bun_alloc::ArenaVecExt as _;
-pub use css::Error;
 use css::{CssResult as Result, PrintErr, Printer};
 
-// PORT NOTE: every leaf property module is currently a `handler_stub!` ZST in
-// properties/mod.rs (no-op `handle_property`/`finalize`). The real handler
-// bodies un-gate per-module as the values/ calc lattice lands; this file
-// composes over whichever surface is live.
 use crate::css_properties::align::AlignHandler;
 use crate::css_properties::background::BackgroundHandler;
 use crate::css_properties::border::BorderHandler;
@@ -24,9 +18,8 @@ use crate::css_properties::text::Direction;
 use crate::css_properties::transform::TransformHandler;
 use crate::css_properties::transition::TransitionHandler;
 use crate::css_properties::ui::ColorSchemeHandler;
-// const GridHandler = css.css_properties.g
 
-pub type DeclarationList<'bump> = bun_alloc::ArenaVec<'bump, css::Property>;
+pub type DeclarationList<'bump> = bun_alloc::ArenaVec<'bump, css::Property<'bump>>;
 
 /// A CSS declaration block.
 ///
@@ -38,83 +31,47 @@ pub type DeclarationList<'bump> = bun_alloc::ArenaVec<'bump, css::Property>;
 /// instead of two.
 pub struct DeclarationBlock<'bump> {
     /// A list of `!important` declarations in the block.
-    pub important_declarations: DeclarationList<'bump>,
+    pub(crate) important_declarations: DeclarationList<'bump>,
     /// A list of normal declarations in the block.
-    pub declarations: DeclarationList<'bump>,
-}
-
-pub struct DebugFmt<'a, 'bump>(&'a DeclarationBlock<'bump>);
-
-// blocked_on: Printer::new signature (Zig passes arena + Managed(u8) +
-// writer + options + null + null + &symbols; the Rust ctor shape is unsettled).
-
-impl<'a, 'bump> core::fmt::Display for DebugFmt<'a, 'bump> {
-    fn fmt(&self, writer: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        // PORT NOTE: debug formatter — uses a throwaway local arena for the
-        // printer's scratch buffers (Zig threaded the parser arena).
-        let bump = Bump::new();
-        let mut arraylist: Vec<u8> = Vec::new();
-        let symbols = bun_ast::symbol::Map::init_list(Default::default());
-        let mut printer = css::Printer::new(
-            &bump,
-            bun_alloc::ArenaVec::<u8>::new_in(&bump),
-            &mut arraylist,
-            &css::PrinterOptions::default(),
-            None,
-            None,
-            &symbols,
-        );
-        let res = self.0.to_css(&mut printer);
-        // Release the printer's `&mut arraylist` borrow before reading it back.
-        drop(printer);
-        match res {
-            Ok(()) => {}
-            Err(e) => {
-                return writeln!(writer, "<error writing declaration block: {}>", e.name());
-            }
-        }
-        write!(writer, "{}", bstr::BStr::new(&arraylist))
-    }
+    pub(crate) declarations: DeclarationList<'bump>,
 }
 
 impl<'bump> DeclarationBlock<'bump> {
-    pub fn debug(&self) -> DebugFmt<'_, 'bump> {
-        DebugFmt(self)
-    }
-
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.declarations.is_empty() && self.important_declarations.is_empty()
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.declarations.len() + self.important_declarations.len()
     }
 
-    pub fn new_in(bump: &'bump Bump) -> Self {
+    pub(crate) fn append(&mut self, other: &mut Self) {
+        self.declarations.append(&mut other.declarations);
+        self.important_declarations
+            .append(&mut other.important_declarations);
+    }
+
+    pub(crate) fn new_in(bump: &'bump Bump) -> Self {
         Self {
             important_declarations: DeclarationList::new_in(bump),
             declarations: DeclarationList::new_in(bump),
         }
     }
 
-    pub fn minify(
+    pub(crate) fn minify(
         &mut self,
         handler: &mut DeclarationHandler<'bump>,
         important_handler: &mut DeclarationHandler<'bump>,
-        context: &mut css::PropertyHandlerContext,
+        context: &mut css::PropertyHandlerContext<'_, 'bump>,
     ) {
-        // PORT NOTE: Zig threaded `context.arena` through every append; the
-        // Rust `PropertyHandlerContext` dropped that field, so we recover the
-        // arena from the handler's own bump-backed accumulator instead.
-        let bump: &'bump Bump = handler.decls.bump();
+        let bump = context.arena;
 
-        // PORT NOTE: Zig used a local generic `handle` fn with comptime field
-        // name + bool. Unrolled to two calls over a shared inner fn; reshaped
-        // for borrowck (iterate via &mut, move prop out and overwrite slot).
+        // Two calls over a shared inner fn; iterate via &mut, move prop out
+        // and overwrite the slot.
         #[inline]
         fn handle<'bump>(
             decls: &mut DeclarationList<'bump>,
-            ctx: &mut css::PropertyHandlerContext,
+            ctx: &mut css::PropertyHandlerContext<'_, 'bump>,
             hndlr: &mut DeclarationHandler<'bump>,
             important: bool,
         ) {
@@ -124,8 +81,7 @@ impl<'bump> DeclarationBlock<'bump> {
                 let handled = hndlr.handle_property(prop, ctx);
 
                 if !handled {
-                    // Zig: `hndlr.decls.append(prop.*); prop.* = .{ .all = .@"revert-layer" }`
-                    // — move the value out and overwrite the slot with a
+                    // Move the value out and overwrite the slot with a
                     // non-allocating placeholder so the source list's drop is a
                     // no-op.
                     hndlr
@@ -144,10 +100,11 @@ impl<'bump> DeclarationBlock<'bump> {
         handle(&mut self.declarations, context, handler, false);
 
         handler.finalize(context);
+        // A flush stages rules too.
+        context.is_important = true;
         important_handler.finalize(context);
-        // PORT NOTE: Zig swapped old lists out, deferred their deinit, then
-        // assigned the handler accumulators. In Rust the old bumpalo Vecs drop
-        // implicitly on overwrite (arena reclaims on reset).
+        // The old bumpalo Vecs drop implicitly on overwrite (arena reclaims
+        // on reset).
         self.important_declarations =
             core::mem::replace(&mut important_handler.decls, DeclarationList::new_in(bump));
         self.declarations = core::mem::replace(&mut handler.decls, DeclarationList::new_in(bump));
@@ -155,9 +112,8 @@ impl<'bump> DeclarationBlock<'bump> {
 }
 
 /// Non-allocating placeholder used by `minify()` to overwrite moved-out slots.
-/// Zig: `css.Property{ .all = .@"revert-layer" }`.
 #[inline(always)]
-fn placeholder_property() -> css::Property {
+fn placeholder_property<'bump>() -> css::Property<'bump> {
     css::Property::All(crate::css_properties::CSSWideKeyword::RevertLayer)
 }
 
@@ -168,7 +124,6 @@ impl<'bump> DeclarationBlock<'bump> {
         let length = self.len();
         let mut i: usize = 0;
 
-        // PORT NOTE: Zig used `inline for` over field names with @field; unrolled to 2 arms.
         for decl in self.declarations.iter() {
             decl.to_css(dest, false)?;
             if i != length - 1 {
@@ -188,59 +143,16 @@ impl<'bump> DeclarationBlock<'bump> {
 
         Ok(())
     }
-
-    /// Writes the declarations to a CSS block, including starting and ending braces.
-    pub fn to_css_block(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        dest.whitespace()?;
-        dest.write_char(b'{')?;
-        dest.indent();
-
-        let mut i: usize = 0;
-        let length = self.len();
-
-        // PORT NOTE: Zig used `inline for` over field names with @field; unrolled to 2 arms.
-        for decl in self.declarations.iter() {
-            dest.newline()?;
-            decl.to_css(dest, false)?;
-            if i != length - 1 || !dest.minify {
-                dest.write_char(b';')?;
-            }
-            i += 1;
-        }
-        for decl in self.important_declarations.iter() {
-            dest.newline()?;
-            decl.to_css(dest, true)?;
-            if i != length - 1 || !dest.minify {
-                dest.write_char(b';')?;
-            }
-            i += 1;
-        }
-
-        dest.dedent();
-        dest.newline()?;
-        dest.write_char(b'}')
-    }
 }
 
 // ─── parse ────────────────────────────────────────────────────────────────
-//
-// PORT NOTE: every consumer (`StyleRule`, `Keyframe`, `PageRule`,
-// `StyleAttribute`, `NestedRuleParser`) stores `DeclarationBlock<'static>` —
-// the crate-wide `'bump`-erasure placeholder until `'bump` threads through
-// `CssRule`. `parse()` therefore lives on the `'static` instantiation and
-// erases the parser arena's lifetime at the boundary; this collapses together
-// with the lifetime cast in `rules/style.rs::minify` when `CssRule<'bump, R>`
-// lands.
 
-impl DeclarationBlock<'static> {
+impl<'bump> DeclarationBlock<'bump> {
     pub fn parse(
-        input: &mut css::Parser,
+        input: &mut css::Parser<'_, 'bump>,
         options: &css::ParserOptions,
-    ) -> Result<DeclarationBlock<'static>> {
-        // SAFETY: `Tokenizer<'a>` owns `arena: &'a Bump`; the arena outlives
-        // every `DeclarationBlock` produced from this parser. `'static` here is
-        // the crate-wide erasure (see note above), not a real static borrow.
-        let bump: &'static Bump = unsafe { bun_ptr::detach_lifetime_ref(input.arena()) };
+    ) -> Result<'bump, DeclarationBlock<'bump>> {
+        let bump = input.arena();
         let mut important_declarations = DeclarationList::new_in(bump);
         let mut declarations = DeclarationList::new_in(bump);
         let mut decl_parser = PropertyDeclarationParser {
@@ -256,10 +168,8 @@ impl DeclarationBlock<'static> {
                     options.warn(&e);
                     continue;
                 }
-                // errdefer doesn't fire on `return .{ .err = ... }` — Result(T) is a tagged
-                // union, not an error union. Free any declarations accumulated so far.
-                // PORT NOTE: in Rust, `declarations`/`important_declarations` are bumpalo
-                // Vec<Property> and drop on early return; deepDeinit is implicit via Drop.
+                // `declarations`/`important_declarations` are bumpalo Vec<Property> and
+                // drop on this early return; freeing them is implicit via Drop.
                 return Err(e);
             }
         }
@@ -271,24 +181,9 @@ impl DeclarationBlock<'static> {
     }
 }
 
-// ─── hash / eql / deep_clone (gated) ──────────────────────────────────────
-// blocked_on: properties_generated — `Property` lacks `DeepClone`/`CssEql`
-// derives and `PropertyId` lacks a `hash(&mut Wyhash)` method. The bodies
-// below are the real manual unrolls of Zig's comptime-reflection helpers
-// (`implementEql`/`implementDeepClone`); they un-gate the moment the
-// per-variant trait impls land in `properties_generated.rs`.
+// ─── hash / eql / deep_clone ──────────────────────────────────────────────
 
 impl<'bump> DeclarationBlock<'bump> {
-    pub fn hash_property_ids(&self, hasher: &mut bun_wyhash::Wyhash) {
-        use std::hash::Hash;
-        for decl in self.declarations.iter() {
-            decl.property_id().hash(hasher);
-        }
-        for decl in self.important_declarations.iter() {
-            decl.property_id().hash(hasher);
-        }
-    }
-
     pub fn eql(&self, other: &Self) -> bool {
         if self.declarations.len() != other.declarations.len()
             || self.important_declarations.len() != other.important_declarations.len()
@@ -305,24 +200,6 @@ impl<'bump> DeclarationBlock<'bump> {
                 .zip(other.important_declarations.iter())
                 .all(|(a, b)| a.eql(b))
     }
-
-    pub fn deep_clone(&self, bump: &'bump Bump) -> Self {
-        // PORT NOTE: `css.implementDeepClone` is comptime field reflection;
-        // for a struct it deep-clones each field. `Property::deep_clone` is
-        // the inherent per-variant impl in properties_generated.rs.
-        Self {
-            important_declarations: bun_alloc::vec_from_iter_in(
-                self.important_declarations
-                    .iter()
-                    .map(|p| p.deep_clone(bump)),
-                bump,
-            ),
-            declarations: bun_alloc::vec_from_iter_in(
-                self.declarations.iter().map(|p| p.deep_clone(bump)),
-                bump,
-            ),
-        }
-    }
 }
 
 // ─── PropertyDeclarationParser ────────────────────────────────────────────
@@ -333,66 +210,24 @@ pub(crate) struct PropertyDeclarationParser<'a, 'bump> {
     pub options: &'a css::ParserOptions<'a>,
 }
 
-// PORT NOTE: Zig's nested AtRuleParser/QualifiedRuleParser/DeclarationParser/
-// RuleBodyItemParser are structural duck-typing namespaces consumed by
-// RuleBodyParser(T) at comptime. In Rust these are trait impls.
-
-impl<'a, 'bump> css::AtRuleParser for PropertyDeclarationParser<'a, 'bump> {
+impl<'a, 'bump> css::AtRuleParser<'bump> for PropertyDeclarationParser<'a, 'bump> {
     type Prelude = ();
     type AtRule = ();
-
-    fn parse_prelude(
-        _this: &mut Self,
-        name: &[u8],
-        input: &mut css::Parser,
-    ) -> Result<Self::Prelude> {
-        Err(input.new_error(css::BasicParseErrorKind::at_rule_invalid(name)))
-    }
-
-    fn parse_block(
-        _this: &mut Self,
-        _: Self::Prelude,
-        _: &css::ParserState,
-        input: &mut css::Parser,
-    ) -> Result<Self::AtRule> {
-        Err(input.new_error(css::BasicParseErrorKind::at_rule_body_invalid))
-    }
-
-    fn rule_without_block(
-        _this: &mut Self,
-        _: Self::Prelude,
-        _: &css::ParserState,
-    ) -> css::Maybe<Self::AtRule, ()> {
-        Err(())
-    }
 }
 
-impl<'a, 'bump> css::QualifiedRuleParser for PropertyDeclarationParser<'a, 'bump> {
+impl<'a, 'bump> css::QualifiedRuleParser<'bump> for PropertyDeclarationParser<'a, 'bump> {
     type Prelude = ();
     type QualifiedRule = ();
-
-    fn parse_prelude(_this: &mut Self, input: &mut css::Parser) -> Result<Self::Prelude> {
-        Err(input.new_error(css::BasicParseErrorKind::qualified_rule_invalid))
-    }
-
-    fn parse_block(
-        _this: &mut Self,
-        _prelude: Self::Prelude,
-        _start: &css::ParserState,
-        input: &mut css::Parser,
-    ) -> Result<Self::QualifiedRule> {
-        Err(input.new_error(css::BasicParseErrorKind::qualified_rule_invalid))
-    }
 }
 
-impl<'a, 'bump> css::DeclarationParser for PropertyDeclarationParser<'a, 'bump> {
+impl<'a, 'bump> css::DeclarationParser<'bump> for PropertyDeclarationParser<'a, 'bump> {
     type Declaration = ();
 
     fn parse_value(
         this: &mut Self,
-        name: &[u8],
-        input: &mut css::Parser,
-    ) -> Result<Self::Declaration> {
+        name: &'bump [u8],
+        input: &mut css::Parser<'_, 'bump>,
+    ) -> Result<'bump, Self::Declaration> {
         parse_declaration(
             name,
             input,
@@ -403,7 +238,7 @@ impl<'a, 'bump> css::DeclarationParser for PropertyDeclarationParser<'a, 'bump> 
     }
 }
 
-impl<'a, 'bump> css::RuleBodyItemParser for PropertyDeclarationParser<'a, 'bump> {
+impl<'a, 'bump> css::RuleBodyItemParser<'bump> for PropertyDeclarationParser<'a, 'bump> {
     fn parse_qualified(_this: &Self) -> bool {
         false
     }
@@ -415,13 +250,13 @@ impl<'a, 'bump> css::RuleBodyItemParser for PropertyDeclarationParser<'a, 'bump>
 
 // ─── parse_declaration ────────────────────────────────────────────────────
 
-pub fn parse_declaration<'bump>(
-    name: &[u8],
-    input: &mut css::Parser,
+pub(crate) fn parse_declaration<'bump>(
+    name: &'bump [u8],
+    input: &mut css::Parser<'_, 'bump>,
     declarations: &mut DeclarationList<'bump>,
     important_declarations: &mut DeclarationList<'bump>,
     options: &css::ParserOptions,
-) -> Result<()> {
+) -> Result<'bump, ()> {
     parse_declaration_impl(
         name,
         input,
@@ -432,37 +267,73 @@ pub fn parse_declaration<'bump>(
     )
 }
 
-// PORT NOTE: Zig `composes_ctx: anytype` — branches on
-// `comptime @TypeOf(composes_ctx) != void`. The Rust shape is a `ComposesCtx`
-// trait (defined in `css_parser.rs`); `NoComposesCtx` returns
-// `DisallowEntirely` so the `void` fast-path collapses into the match's
-// no-op arm.
-pub fn parse_declaration_impl<'bump, C>(
-    name: &[u8],
-    input: &mut css::Parser,
+/// The class a `composes` declaration composes into. Warns and returns `None` where it is not allowed.
+fn composing_class_or_warn(
+    state: css::ComposesState,
+    source_location: css::SourceLocation,
+    options: &css::ParserOptions,
+) -> Option<bun_ast::Ref> {
+    match state {
+        css::ComposesState::Allow { class, .. } => return Some(class),
+        css::ComposesState::DisallowEntirely => options.warn_fmt(
+            format_args!("\"composes\" is not valid here"),
+            source_location.line,
+            source_location.column,
+        ),
+        css::ComposesState::DisallowNested(info) => options.warn_fmt(
+            format_args!("\"composes\" is not allowed inside nested selectors"),
+            info.line,
+            info.column,
+        ),
+        css::ComposesState::DisallowNotSingleClass(info) => options.warn_fmt_with_notes(
+            format_args!("\"composes\" only works inside single class selectors"),
+            source_location.line,
+            source_location.column,
+            Box::new([bun_ast::Data {
+                text: b"The parent selector is not a single class selector because of the syntax here:"
+                    .as_slice()
+                    .into(),
+                location: Some(info.to_logger_location(options.filename)),
+            }]),
+        ),
+    }
+    None
+}
+
+pub(crate) fn parse_declaration_impl<'bump, C>(
+    name: &'bump [u8],
+    input: &mut css::Parser<'_, 'bump>,
     declarations: &mut DeclarationList<'bump>,
     important_declarations: &mut DeclarationList<'bump>,
     options: &css::ParserOptions,
     composes_ctx: &mut C,
-) -> Result<()>
+) -> Result<'bump, ()>
 where
-    C: css::ComposesCtx + ?Sized,
+    C: css::ComposesCtx<'bump> + ?Sized,
 {
     let property_id = css::PropertyId::from_string(name);
     let mut delimiters = css::Delimiters::BANG;
-    // Zig: `if (property_id != .custom or property_id.custom != .custom)` —
-    // i.e. NOT (tag == .custom AND payload tag == .custom).
+    // NOT (tag == custom AND payload tag == custom).
     if !matches!(
         property_id,
         css::PropertyId::Custom(CustomPropertyName::Custom(_))
     ) {
         delimiters |= css::Delimiters::CURLY_BRACKET;
     }
-    let source_location = input.current_source_location();
-    // PORT NOTE: Zig threaded `&closure` + fn through `parseUntilBefore`; the
-    // Rust method takes a single `FnOnce(&mut Parser)`, so capture by move
-    // (`PropertyId` is `Copy`, `options` is a borrow).
-    let mut property = input.parse_until_before(delimiters, |input2: &mut css::Parser| {
+    let mut composing_class = None;
+    if input.flags.css_modules() && matches!(property_id, css::PropertyId::Composes) {
+        composing_class = composing_class_or_warn(
+            composes_ctx.composes_state(),
+            input.current_source_location(),
+            options,
+        );
+        if composing_class.is_none() {
+            // Dropped unread: its `from "<file>"` must not import the file.
+            while input.next().is_ok() {}
+            return Ok(());
+        }
+    }
+    let property = input.parse_until_before(delimiters, |input2: &mut css::Parser| {
         css::Property::parse(property_id, input2, options)
     })?;
     let important = input
@@ -473,38 +344,8 @@ where
         .is_ok();
     input.expect_exhausted()?;
 
-    if input.flags.css_modules() {
-        if let css::Property::Composes(composes) = &mut property {
-            match composes_ctx.composes_state() {
-                css::ComposesState::DisallowEntirely => {}
-                css::ComposesState::Allow(_) => {
-                    composes_ctx.record_composes(composes);
-                }
-                css::ComposesState::DisallowNested(info) => {
-                    // PORT NOTE: Zig passed an empty notes slice; `warn_fmt`
-                    // is the no-notes path.
-                    options.warn_fmt(
-                        format_args!("\"composes\" is not allowed inside nested selectors"),
-                        info.line,
-                        info.column,
-                    );
-                }
-                css::ComposesState::DisallowNotSingleClass(info) => {
-                    // blocked_on: ParserOptions::warn_fmt_with_notes
-                    // (`bun_ast::Log` notes-ownership API). Until that
-                    // lands the note ("The parent selector is not a single
-                    // class selector because of the syntax here:" at
-                    // `info.to_logger_location(options.filename)`) is dropped;
-                    // the primary warning still fires at the right location.
-                    let _ = info;
-                    options.warn_fmt(
-                        format_args!("\"composes\" only works inside single class selectors"),
-                        source_location.line,
-                        source_location.column,
-                    );
-                }
-            }
-        }
+    if let (Some(class), css::Property::Composes(composes)) = (composing_class, &property) {
+        composes_ctx.record_composes(class, composes);
     }
     if important {
         important_declarations.push(property);
@@ -516,39 +357,31 @@ where
 }
 
 /// Per-shorthand-group handler state used by `DeclarationBlock::minify`.
-///
-/// PORT NOTE: each `*Handler` is a `handler_stub!` ZST until its leaf module
-/// un-gates; `Direction` is the data-only `properties::text` enum. The struct
-/// shape is the real Zig layout — only the handler *bodies* are deferred.
 pub struct DeclarationHandler<'bump> {
-    pub background: BackgroundHandler,
-    pub border: BorderHandler,
-    pub flex: FlexHandler,
-    pub align: AlignHandler,
-    pub size: SizeHandler,
-    pub margin: MarginHandler,
-    pub padding: PaddingHandler,
-    pub scroll_margin: ScrollMarginHandler,
-    pub transition: TransitionHandler,
-    pub font: FontHandler,
-    pub inset: InsetHandler,
-    pub transform: TransformHandler,
-    pub box_shadow: BoxShadowHandler,
-    pub color_scheme: ColorSchemeHandler,
+    pub(crate) background: BackgroundHandler<'bump>,
+    pub(crate) border: BorderHandler<'bump>,
+    pub(crate) flex: FlexHandler,
+    pub(crate) align: AlignHandler,
+    pub(crate) size: SizeHandler,
+    pub(crate) margin: MarginHandler<'bump>,
+    pub(crate) padding: PaddingHandler<'bump>,
+    pub(crate) scroll_margin: ScrollMarginHandler<'bump>,
+    pub(crate) transition: TransitionHandler<'bump>,
+    pub(crate) font: FontHandler<'bump>,
+    pub(crate) inset: InsetHandler<'bump>,
+    pub(crate) transform: TransformHandler,
+    pub(crate) box_shadow: BoxShadowHandler,
+    pub(crate) color_scheme: ColorSchemeHandler,
     pub fallback: FallbackHandler,
-    pub direction: Option<Direction>,
-    pub decls: DeclarationList<'bump>,
+    pub(crate) direction: Option<Direction>,
+    pub(crate) decls: DeclarationList<'bump>,
 }
 
 impl<'bump> DeclarationHandler<'bump> {
-    pub fn finalize(&mut self, context: &mut css::PropertyHandlerContext) {
+    pub(crate) fn finalize(&mut self, context: &mut css::PropertyHandlerContext<'_, 'bump>) {
         if let Some(direction) = self.direction.take() {
             self.decls.push(css::Property::Direction(direction));
         }
-        // if (this.unicode_bidi) |unicode_bidi| {
-        //     this.unicode_bidi = null;
-        //     this.decls.append(context.arena, css.Property{ .unicode_bidi = unicode_bidi }) catch |err| bun.handleOom(err);
-        // }
 
         self.background.finalize(&mut self.decls, context);
         self.border.finalize(&mut self.decls, context);
@@ -567,10 +400,10 @@ impl<'bump> DeclarationHandler<'bump> {
         self.fallback.finalize(&mut self.decls, context);
     }
 
-    pub fn handle_property(
+    pub(crate) fn handle_property(
         &mut self,
-        property: &css::Property,
-        context: &mut css::PropertyHandlerContext,
+        property: &css::Property<'bump>,
+        context: &mut css::PropertyHandlerContext<'_, 'bump>,
     ) -> bool {
         // return this.background.handleProperty(property, &this.decls, context);
         self.background
@@ -619,7 +452,7 @@ impl<'bump> DeclarationHandler<'bump> {
                 .handle_property(property, &mut self.decls, context)
     }
 
-    pub fn new(bump: &'bump Bump) -> Self {
+    pub(crate) fn new(bump: &'bump Bump) -> Self {
         Self {
             background: Default::default(),
             border: Default::default(),
@@ -641,5 +474,3 @@ impl<'bump> DeclarationHandler<'bump> {
         }
     }
 }
-
-// ported from: src/css/declaration.zig

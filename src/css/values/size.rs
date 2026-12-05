@@ -6,38 +6,30 @@ use bun_alloc::Arena;
 ///
 /// When serialized, only a single component will be written if both are equal.
 pub struct Size2D<T> {
-    pub a: T,
-    pub b: T,
+    pub(crate) a: T,
+    pub(crate) b: T,
 }
 
-// PORT NOTE: Zig's `switch (T) { f32 => ..., LengthPercentage => ..., else => T.parse }`
-// is comptime type dispatch. In Rust this is expressed via trait bounds — `f32` and
-// `LengthPercentage` must impl the same `Parse`/`ToCss`/`Eql` traits as other CSS value
-// types (the `f32` impls delegate to `CSSNumberFns`). The per-type `switch` arms are
-// therefore collapsed into trait method calls below.
-// TODO(port): confirm trait names match the crate API once `generics::
-// parse_tocss_numeric_gated` un-gates; for now bound on `values::protocol`.
+// Per-type dispatch is expressed via trait bounds — `f32` and
+// `LengthPercentage` impl the same `Parse`/`ToCss` traits as other CSS value
+// types (the `f32` impls delegate to `CSSNumberFns`).
 impl<T> Size2D<T>
 where
     T: Clone + PartialEq,
 {
-    fn parse_val(input: &mut Parser) -> Result<T>
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> Result<'bump, Size2D<T>>
     where
-        T: Parse,
+        T: Parse<'bump>,
     {
-        // PORT NOTE: f32 → CSSNumberFns::parse, LengthPercentage → LengthPercentage::parse,
-        // else → T::parse — all unified under the `Parse` trait in Rust.
-        T::parse(input)
+        Self::parse_with(input, T::parse)
     }
 
-    pub(crate) fn parse(input: &mut Parser) -> Result<Size2D<T>>
-    where
-        T: Parse,
-    {
-        let first = Self::parse_val(input)?;
-        let second = input
-            .try_parse(Self::parse_val)
-            .unwrap_or_else(|_| first.clone());
+    pub(crate) fn parse_with<'bump>(
+        input: &mut Parser<'_, 'bump>,
+        parse_fn: fn(&mut Parser<'_, 'bump>) -> Result<'bump, T>,
+    ) -> Result<'bump, Size2D<T>> {
+        let first = parse_fn(input)?;
+        let second = input.try_parse(parse_fn).unwrap_or_else(|_| first.clone());
         Ok(Size2D {
             a: first,
             b: second,
@@ -56,18 +48,16 @@ where
         Ok(())
     }
 
-    pub(crate) fn val_to_css(val: &T, dest: &mut Printer) -> core::result::Result<(), PrintErr>
+    fn val_to_css(val: &T, dest: &mut Printer) -> core::result::Result<(), PrintErr>
     where
         T: ToCss,
     {
-        // PORT NOTE: f32 → CSSNumberFns::to_css, else → val.to_css — unified under `ToCss` trait.
+        // f32 → CSSNumberFns::to_css, else → val.to_css — unified under `ToCss` trait.
         val.to_css(dest)
     }
 
     pub(crate) fn deep_clone(&self, _bump: &Arena) -> Self {
-        // TODO(port): css::implement_deep_clone is @typeInfo-based reflection in Zig;
-        // replace with #[derive(DeepClone)] or arena-aware deep_clone.
-        // For now `T: Clone` covers it (Box payloads deep-clone via their Clone impls).
+        // `T: Clone` covers this (Box payloads deep-clone via their Clone impls).
         Size2D {
             a: self.a.clone(),
             b: self.b.clone(),
@@ -75,20 +65,16 @@ where
     }
 
     #[inline]
-    pub(crate) fn val_eql(lhs: &T, rhs: &T) -> bool {
-        // PORT NOTE: f32 → `lhs.* == rhs.*`, else → `lhs.eql(rhs)` — unified under PartialEq.
+    fn val_eql(lhs: &T, rhs: &T) -> bool {
+        // f32 → `lhs.* == rhs.*`, else → `lhs.eql(rhs)` — unified under PartialEq.
         lhs == rhs
     }
 
     #[inline]
     pub(crate) fn eql(lhs: &Self, rhs: &Self) -> bool {
-        // PORT NOTE: preserved verbatim from Zig — compares lhs.a against rhs.b only
-        // (not a/a && b/b). Suspect upstream bug, but ported faithfully.
-        lhs.a == rhs.b
+        lhs.a == rhs.a && lhs.b == rhs.b
     }
 }
 
 // Keep references to the f32/LengthPercentage special-case helpers so trait
 // impls can be wired up later if they don't already exist.
-
-// ported from: src/css/values/size.zig

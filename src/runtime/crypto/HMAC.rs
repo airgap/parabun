@@ -3,76 +3,73 @@ use core::mem::MaybeUninit;
 use core::ptr;
 
 use bun_boringssl_sys as boringssl;
-use bun_core::{self, err};
 
 use super::evp;
 
-pub struct HMAC {
+pub(crate) struct HMAC {
     ctx: boringssl::HMAC_CTX,
-    pub algorithm: evp::Algorithm,
+    pub(crate) algorithm: evp::Algorithm,
 }
 
 impl HMAC {
-    pub fn init(algorithm: evp::Algorithm, key: &[u8]) -> Option<Box<HMAC>> {
-        let md = algorithm.md()?;
+    fn empty(algorithm: evp::Algorithm) -> HMAC {
         let mut ctx = MaybeUninit::<boringssl::HMAC_CTX>::uninit();
-        // SAFETY: HMAC_CTX_init writes the entire struct; ctx is valid uninit memory.
-        unsafe { boringssl::HMAC_CTX_init(ctx.as_mut_ptr()) };
-        // SAFETY: ctx was initialized by HMAC_CTX_init above.
-        let mut ctx = unsafe { ctx.assume_init() };
+        boringssl::HMAC_CTX_init(&mut ctx);
+        HMAC {
+            // SAFETY: ctx was initialized by HMAC_CTX_init above.
+            ctx: unsafe { ctx.assume_init() },
+            algorithm,
+        }
+    }
+
+    pub(crate) fn init(algorithm: evp::Algorithm, key: &[u8]) -> Option<Box<HMAC>> {
+        // The caller reads the error queue to learn why this failed. Clearing an empty one costs six times a peek.
+        if boringssl::ERR_peek_last_error() != 0 {
+            boringssl::ERR_clear_error();
+        }
+        let md = algorithm.md()?;
+        let mut hmac = HMAC::empty(algorithm);
         // SAFETY: ctx is initialized; key.ptr/len are a valid readable region; md is non-null.
-        // `Algorithm::md()` lives in `bun_sha_hmac` and returns that
-        // crate's opaque `EVP_MD`; both name the same C struct so the pointer cast is sound.
-        if unsafe {
+        let rc = unsafe {
             boringssl::HMAC_Init_ex(
-                &raw mut ctx,
+                &raw mut hmac.ctx,
                 key.as_ptr().cast(),
                 key.len(),
-                md.cast::<boringssl::EVP_MD>(),
+                md,
                 ptr::null_mut(),
             )
-        } != 1
-        {
-            // SAFETY: ctx was initialized by HMAC_CTX_init.
-            unsafe { boringssl::HMAC_CTX_cleanup(&raw mut ctx) };
+        };
+        if rc != 1 {
             return None;
         }
-        Some(Box::new(HMAC { ctx, algorithm }))
+        Some(Box::new(hmac))
     }
 
-    pub fn update(&mut self, data: &[u8]) {
+    #[must_use]
+    pub(crate) fn update(&mut self, data: &[u8]) -> bool {
         // SAFETY: self.ctx is initialized; data is a valid readable slice.
-        let _ = unsafe { boringssl::HMAC_Update(&raw mut self.ctx, data.as_ptr(), data.len()) };
+        unsafe { boringssl::HMAC_Update(&raw mut self.ctx, data.as_ptr(), data.len()) == 1 }
     }
 
-    pub fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         // SAFETY: self.ctx is initialized.
         unsafe { boringssl::HMAC_size(&raw const self.ctx) }
     }
 
-    pub fn copy(&mut self) -> Result<Box<HMAC>, bun_core::Error> {
-        // TODO(port): narrow error set
-        let mut ctx = MaybeUninit::<boringssl::HMAC_CTX>::uninit();
-        // SAFETY: HMAC_CTX_init writes the entire struct; ctx is valid uninit memory.
-        unsafe { boringssl::HMAC_CTX_init(ctx.as_mut_ptr()) };
-        // SAFETY: ctx was initialized by HMAC_CTX_init above.
-        let mut ctx = unsafe { ctx.assume_init() };
-        // SAFETY: both ctx and self.ctx are initialized HMAC_CTX values.
-        if unsafe { boringssl::HMAC_CTX_copy(&raw mut ctx, &raw const self.ctx) } != 1 {
-            // SAFETY: ctx was initialized by HMAC_CTX_init.
-            unsafe { boringssl::HMAC_CTX_cleanup(&raw mut ctx) };
-            return Err(err!("BoringSSLError"));
+    pub(crate) fn copy(&self) -> crate::Result<Box<HMAC>> {
+        boringssl::ERR_clear_error();
+        let mut hmac = HMAC::empty(self.algorithm);
+        // SAFETY: both are initialized HMAC_CTX values.
+        if unsafe { boringssl::HMAC_CTX_copy(&raw mut hmac.ctx, &raw const self.ctx) } != 1 {
+            return Err(crate::Error::BoringSSLError);
         }
-        Ok(Box::new(HMAC {
-            ctx,
-            algorithm: self.algorithm,
-        }))
+        Ok(Box::new(hmac))
     }
 
-    pub fn r#final<'a>(&mut self, out: &'a mut [u8]) -> &'a mut [u8] {
+    pub(crate) fn r#final<'a>(&mut self, out: &'a mut [u8]) -> &'a mut [u8] {
         let mut outlen: c_uint = 0;
         // SAFETY: self.ctx is initialized; out is a valid writable buffer of at least
-        // HMAC_size(&self.ctx) bytes (caller invariant, same as Zig).
+        // HMAC_size(&self.ctx) bytes (caller invariant).
         let _ =
             unsafe { boringssl::HMAC_Final(&raw mut self.ctx, out.as_mut_ptr(), &raw mut outlen) };
         &mut out[..outlen as usize]
@@ -81,10 +78,7 @@ impl HMAC {
 
 impl Drop for HMAC {
     fn drop(&mut self) {
-        // SAFETY: self.ctx was initialized by HMAC_CTX_init in `init`/`copy`.
+        // SAFETY: self.ctx was initialized by HMAC_CTX_init in `empty`.
         unsafe { boringssl::HMAC_CTX_cleanup(&raw mut self.ctx) };
-        // bun.destroy(this) is handled by Box<HMAC>'s own Drop.
     }
 }
-
-// ported from: src/runtime/crypto/HMAC.zig

@@ -51,18 +51,18 @@ pub(crate) type Border = GenericBorder<LineStyle, 10>;
 #[derive(Clone)]
 pub struct GenericBorder<S, const P: u8> {
     /// The width of the border.
-    pub width: BorderSideWidth,
+    pub(crate) width: BorderSideWidth,
     /// The border style.
-    pub style: S,
+    pub(crate) style: S,
     /// The border color.
-    pub color: CssColor,
+    pub(crate) color: CssColor,
 }
 
 impl<S, const P: u8> super::GenericBorderImpl for GenericBorder<S, P>
 where
-    S: css::generic::Parse + css::generic::ToCss + Default + PartialEq,
+    S: for<'bump> css::generic::Parse<'bump> + css::generic::ToCss + Default + PartialEq,
 {
-    fn parse(input: &mut Parser) -> CssResult<Self> {
+    fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         // Order doesn't matter
         let mut color: Option<CssColor> = None;
         let mut style: Option<S> = None;
@@ -139,8 +139,7 @@ where
 
 impl<S, const P: u8> GenericBorder<S, P>
 where
-    S: css::generic::Parse
-        + css::generic::ToCss
+    S: css::generic::ToCss
         + Default
         + PartialEq
         + for<'b> css::generics::DeepClone<'b>
@@ -148,7 +147,6 @@ where
 {
     fn get_fallbacks(&mut self, arena: &Bump, targets: &Targets) -> SmallList<Self, 2> {
         let fallbacks = self.color.get_fallbacks(arena, targets);
-        // PERF(port): was arena bulk-free (fallbacks.deinit) — profile if it shows up on a hot path
         let mut out: SmallList<Self, 2> = SmallList::init_capacity(fallbacks.len());
         for color in fallbacks.slice() {
             out.append_assume_capacity(Self {
@@ -161,17 +159,15 @@ where
         out
     }
 
-    pub(crate) fn deep_clone(&self, arena: &Bump) -> Self {
+    fn deep_clone(&self, arena: &Bump) -> Self {
         css::implement_deep_clone(self, arena)
     }
 
     /// Deep-clone into a `GenericBorder` with a different const-generic
-    /// discriminant `Q`. The fields are identical regardless of `P`; this is
-    /// the Rust equivalent of Zig coercing one anonymous struct literal into
-    /// multiple `Border*` aliases. Needed when one logical value must be
-    /// emitted as two distinct physical `Property` variants (e.g.
-    /// inline-start → BorderLeft + BorderRight).
-    pub(crate) fn clone_as<const Q: u8>(&self, arena: &Bump) -> GenericBorder<S, Q> {
+    /// discriminant `Q`. The fields are identical regardless of `P`. Needed
+    /// when one logical value must be emitted as two distinct physical
+    /// `Property` variants (e.g. inline-start → BorderLeft + BorderRight).
+    fn clone_as<const Q: u8>(&self, arena: &Bump) -> GenericBorder<S, Q> {
         let cloned = self.deep_clone(arena);
         GenericBorder {
             width: cloned.width,
@@ -212,7 +208,7 @@ pub enum LineStyle {
 }
 
 impl LineStyle {
-    pub fn is_compatible(self, _: &Browsers) -> bool {
+    pub(crate) fn is_compatible(self, _: &Browsers) -> bool {
         true
     }
 }
@@ -236,26 +232,24 @@ pub enum BorderSideWidth {
 }
 
 impl BorderSideWidth {
-    // blocked_on: Length::is_compatible
-    pub fn is_compatible(&self, browsers: &Browsers) -> bool {
+    pub(crate) fn is_compatible(&self, browsers: &Browsers) -> bool {
         match self {
             BorderSideWidth::Length(len) => len.is_compatible(browsers),
             _ => true,
         }
     }
 
-    pub fn deep_clone(&self, _arena: &Bump) -> Self {
-        // PORT NOTE: css.implementDeepClone — Length is value-type; Clone suffices.
+    pub(crate) fn deep_clone(&self, _arena: &Bump) -> Self {
+        // css.implementDeepClone — Length is value-type; Clone suffices.
         self.clone()
     }
 }
 crate::css_eql_partialeq!(BorderSideWidth);
 
 // ──────────────────────────────────────────────────────────────────────────
-// ImplFallbacks (Zig: `pub fn ImplFallbacks(comptime T: type) type`)
+// impl_fallbacks
 // ──────────────────────────────────────────────────────────────────────────
-// TODO(port): Zig used `inline for (std.meta.fields(T))` reflection. We expand
-// the field list at macro invocation. All fields are `CssColor`.
+// The field list is expanded at macro invocation. All fields are `CssColor`.
 // Hoisted here because `macro_rules!` is order-sensitive.
 macro_rules! impl_fallbacks {
     ($T:ty; $($field:ident),+) => {
@@ -265,7 +259,6 @@ macro_rules! impl_fallbacks {
                 arena: &Bump,
                 targets: &Targets,
             ) -> SmallList<$T, 2> {
-                let _ = arena;
                 let mut fallbacks = ColorFallbackKind::empty();
                 $(
                     fallbacks.insert(self.$field.get_necessary_fallbacks(targets));
@@ -356,16 +349,7 @@ macro_rules! define_size_shorthand {
             pub end: $inner,
         }
 
-        impl $name {
-            // TODO(port): bring this back
-            // (old using name space) css::DefineShorthand(@This(), PropertyIdTag::$shorthand_id);
-
-            pub const PROPERTY_FIELD_MAP: &[(&str, PropertyIdTag)] = &[
-                ("start", PropertyIdTag::$start_id),
-                ("end", PropertyIdTag::$end_id),
-            ];
-        }
-        // Zig `css.DefineSizeShorthand(@This(), V)` — parse/to_css via `Size2D<V>`.
+        // parse/to_css via `Size2D<V>`.
         // Shared impl macro lives in `properties/mod.rs`.
         impl_size_shorthand!($name, $inner, start, end);
     };
@@ -431,25 +415,23 @@ struct BorderShorthand {
 }
 
 impl BorderShorthand {
-    pub(crate) fn eql(&self, rhs: &Self) -> bool {
+    fn eql(&self, rhs: &Self) -> bool {
         css::generic::eql(&self.width, &rhs.width)
             && css::generic::eql(&self.style, &rhs.style)
             && css::generic::eql(&self.color, &rhs.color)
     }
 
     // `border: anytype` — any GenericBorder<S, P>
-    pub(crate) fn set_border<S, const P: u8>(&mut self, arena: &Bump, border: &GenericBorder<S, P>)
+    fn set_border<S, const P: u8>(&mut self, arena: &Bump, border: &GenericBorder<S, P>)
     where
         S: for<'a> css::DeepClone<'a> + Into<LineStyle>,
     {
-        // TODO(port): Zig accepted `anytype`; all callers pass GenericBorder<LineStyle, _>.
         self.width = Some(border.width.deep_clone(arena));
         self.style = Some(border.style.deep_clone(arena).into());
         self.color = Some(border.color.deep_clone(arena));
     }
 
     fn reset(&mut self, _arena: &Bump) {
-        // PERF(port): was arena bulk-free via bun.clear — profile if it shows up on a hot path
         self.width = None;
         self.style = None;
         self.color = None;
@@ -460,8 +442,7 @@ impl BorderShorthand {
     }
 
     /// Generic over the `P` const param so the same `BorderShorthand` data
-    /// can populate any of `BorderTop`/`BorderLeft`/.../`Border` (Zig used a
-    /// single anonymous struct literal that coerced to each alias).
+    /// can populate any of `BorderTop`/`BorderLeft`/.../`Border`.
     fn to_border<const P: u8>(&self, arena: &Bump) -> GenericBorder<LineStyle, P> {
         GenericBorder {
             width: css::generic::deep_clone(&self.width, arena).unwrap(),
@@ -472,7 +453,7 @@ impl BorderShorthand {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// BorderProperty bitflags (Zig: `packed struct(u32)` of all-bool fields)
+// BorderProperty bitflags
 // ──────────────────────────────────────────────────────────────────────────
 
 bitflags::bitflags! {
@@ -552,12 +533,11 @@ bitflags::bitflags! {
     }
 }
 
-// blocked_on: PropertyIdTag variant name verification (PascalCase mapping)
 impl BorderProperty {
-    pub(crate) fn try_from_property_id(property_id: PropertyIdTag) -> Option<Self> {
-        // TODO(port): Zig used `inline for` over PropertyIdTag fields + @hasDecl.
-        // Expanded to an explicit match over every PropertyIdTag whose name
-        // starts with "border" and has a matching const above.
+    fn try_from_property_id(property_id: PropertyIdTag) -> Option<Self> {
+        // An explicit match over every PropertyIdTag whose name starts
+        // with "border" and has a matching const above — keep in sync when new
+        // Border* PropertyIdTag variants are added.
         use PropertyIdTag as P;
         Some(match property_id {
             P::BorderTopColor => Self::BORDER_TOP_COLOR,
@@ -614,7 +594,7 @@ impl BorderProperty {
 // ──────────────────────────────────────────────────────────────────────────
 
 #[derive(Default)]
-pub struct BorderHandler {
+pub struct BorderHandler<'bump> {
     border_top: BorderShorthand,
     border_bottom: BorderShorthand,
     border_left: BorderShorthand,
@@ -624,9 +604,11 @@ pub struct BorderHandler {
     border_inline_start: BorderShorthand,
     border_inline_end: BorderShorthand,
     category: PropertyCategory,
-    border_image_handler: BorderImageHandler,
-    border_radius_handler: BorderRadiusHandler,
+    border_image_handler: BorderImageHandler<'bump>,
+    border_radius_handler: BorderRadiusHandler<'bump>,
     flushed_properties: BorderProperty,
+    /// `border` also resets `border-image`, so `flush` writes one only if the rule did.
+    has_border_shorthand: bool,
     has_any: bool,
 }
 
@@ -635,46 +617,49 @@ mod border_handler_body {
     use super::*;
     use crate::generics::{CssEql, DeepClone};
     // ──────────────────────────────────────────────────────────────────────────
-    // FlushContext + flush_category! (Zig: nested struct with inline fns and
-    // extensive comptime string-dispatch)
+    // FlushContext + flush_category!
     // ──────────────────────────────────────────────────────────────────────────
-    // PORT NOTE: hoisted above `impl BorderHandler` — macro_rules! is order-
+    // hoisted above `impl BorderHandler` — macro_rules! is order-
     // sensitive and the flush_category!() callsites in `flush()` need these.
 
     // Route the large `Property` enum construction through a non-inlined
     // callee so each temporary lives in the helper's frame, not in
-    // `flush_logical`'s 146 KB monolith (clippy::large_stack_frames).
+    // `flush_logical`'s 146 KB monolith (clippy::large_unopt_stack_frames).
     #[inline(never)]
-    fn dest_push_with(dest: &mut DeclarationList, mk: impl FnOnce() -> Property) {
+    fn dest_push_with<'bump>(
+        dest: &mut DeclarationList<'bump>,
+        mk: impl FnOnce() -> Property<'bump>,
+    ) {
         dest.push(mk());
     }
     #[inline(never)]
-    fn ctx_add_logical_with(
-        ctx: &mut PropertyHandlerContext,
-        mk: impl FnOnce() -> (Property, Property),
+    fn ctx_add_logical_with<'bump>(
+        ctx: &mut PropertyHandlerContext<'_, 'bump>,
+        mk: impl FnOnce() -> (Property<'bump>, Property<'bump>),
     ) {
         let (a, b) = mk();
         ctx.add_logical_rule(a, b);
     }
 
     struct FlushContext<'a, 'bump, 'ctx> {
-        // PORT NOTE: Zig stored `self: *BorderHandler`; we only need flushed_properties
-        // here because the per-side BorderShorthand pointers are passed separately.
+        // Only flushed_properties is needed here because the per-side
+        // BorderShorthand pointers are passed separately.
         flushed_properties: &'a mut BorderProperty,
         dest: &'a mut DeclarationList<'bump>,
-        ctx: &'a mut PropertyHandlerContext<'ctx>,
-        // PORT NOTE: `arena` field dropped from PropertyHandlerContext; the
+        ctx: &'a mut PropertyHandlerContext<'ctx, 'bump>,
+        // `arena` field dropped from PropertyHandlerContext; the
         // arena is recovered once via `dest.bump()` and threaded here.
         arena: &'bump Bump,
         logical_supported: bool,
         logical_shorthand_supported: bool,
+        has_border_shorthand: bool,
     }
 
     // `f.logicalProp(ltr, ltr_key, rtl, rtl_key, val)` — ltr_key/rtl_key were unused.
-    // PORT NOTE: `$val` is evaluated *before* reborrowing `$f` so callers may pass
+    // `$val` is evaluated *before* reborrowing `$f` so callers may pass
     // expressions that read `f.arena` without tripping E0502.
     macro_rules! fc_logical_prop {
-        // PORT NOTE: the `GenericBorder` shorthand pairs carry distinct const-generic
+        // the `GenericBorder` shorthand pairs carry distinct const-generic
         // discriminants per side (BorderLeft = P=3, BorderRight = P=1), so a single
         // `__val` cannot `deep_clone()` into both `Property` variants. Recast via
         // `clone_as::<Q>()` instead. Callers always pass a `to_border()` result here,
@@ -715,8 +700,7 @@ mod border_handler_body {
     }
 
     // `f.push(p, val)`
-    // PORT NOTE: Zig's `@field(BorderProperty, p)` keyed both Property and BorderProperty
-    // off one kebab string. Here `$p` is the PascalCase Property/PropertyIdTag variant;
+    // `$p` is the PascalCase Property/PropertyIdTag variant;
     // the bitflags const is derived via try_from_property_id so a single ident suffices.
     macro_rules! fc_push {
         ($f:expr, $p:ident, $val:expr) => {{
@@ -747,8 +731,7 @@ mod border_handler_body {
         }};
     }
 
-    // `f.prop(prop_name, val)` — comptime string dispatch over prop_name.
-    // In Rust we dispatch on the Property variant ident.
+    // Dispatch on the Property variant ident.
     macro_rules! fc_prop {
         // border-inline-start*
         ($f:expr, BorderInlineStart, $val:expr) => {{
@@ -915,9 +898,8 @@ mod border_handler_body {
         };
     }
 
-    // `flushCategory(...)` — was a fn with comptime string params + nested `State`
-    // struct of inline fns. In Rust we expand it as a macro so the `comptime` prop
-    // names remain compile-time idents and the nested closures become local macros.
+    // `flush_category!` is a macro so the prop names remain
+    // compile-time idents and the nested closures become local macros.
     macro_rules! flush_category {
     (
         $f:expr,
@@ -1061,11 +1043,12 @@ mod border_handler_body {
             }};
         }
 
-        if block_start.is_valid()
+        let all_valid = block_start.is_valid()
             && block_end.is_valid()
             && inline_start.is_valid()
-            && inline_end.is_valid()
-        {
+            && inline_end.is_valid();
+
+        if all_valid && f.has_border_shorthand {
             let top_eq_bottom = block_start.eql(block_end);
             let left_eq_right = inline_start.eql(inline_end);
             let top_eq_left = block_start.eql(inline_start);
@@ -1157,16 +1140,37 @@ mod border_handler_body {
                 }, true);
             } else {
                 prop_diff!(block_start, {
-                    fc_prop!(f, $block_start_prop, block_start.to_border(f.arena));
                     fc_prop!(f, $block_end_prop, block_end.to_border(f.arena));
-                    fc_prop!(f, $inline_start_prop, inline_start.to_border(f.arena));
-                    fc_prop!(f, $inline_end_prop, inline_end.to_border(f.arena));
-                }, false);
+                    if !top_eq_left {
+                        fc_prop!(f, $inline_start_prop, inline_start.to_border(f.arena));
+                    }
+                    if !top_eq_right {
+                        fc_prop!(f, $inline_end_prop, inline_end.to_border(f.arena));
+                    }
+                }, true);
             }
+        } else if all_valid
+            && !$is_logical
+            && !(is_eq!(width) || is_eq!(style) || is_eq!(color))
+            && !(block_start.eql(block_end) && inline_start.eql(inline_end))
+        {
+            // Shorter than `border-style`, `border-width` and `border-color` of several values.
+            fc_prop!(f, $block_start_prop, block_start.to_border(f.arena));
+            fc_prop!(f, $block_end_prop, block_end.to_border(f.arena));
+            fc_prop!(f, $inline_start_prop, inline_start.to_border(f.arena));
+            fc_prop!(f, $inline_end_prop, inline_end.to_border(f.arena));
         } else {
-            shorthand!(BorderStyle, BorderStyle, style);
-            shorthand!(BorderWidth, BorderWidth, width);
-            shorthand!(BorderColor, BorderColor, color);
+            // Complete logical sides that differ are shorter as `border-block` and `border-inline`.
+            if !$is_logical
+                || !all_valid
+                || (block_start.eql(block_end)
+                    && block_start.eql(inline_start)
+                    && block_start.eql(inline_end))
+            {
+                shorthand!(BorderStyle, BorderStyle, style);
+                shorthand!(BorderWidth, BorderWidth, width);
+                shorthand!(BorderColor, BorderColor, color);
+            }
 
             if $is_logical && block_start.eql(block_end) && block_start.is_valid() {
                 if f.logical_supported {
@@ -1228,18 +1232,18 @@ mod border_handler_body {
     }};
 }
 
-    impl BorderHandler {
+    impl<'bump> BorderHandler<'bump> {
         pub(crate) fn handle_property(
             &mut self,
-            property: &Property,
-            dest: &mut DeclarationList,
-            context: &mut PropertyHandlerContext,
+            property: &Property<'bump>,
+            dest: &mut DeclarationList<'bump>,
+            context: &mut PropertyHandlerContext<'_, 'bump>,
         ) -> bool {
-            // PORT NOTE: `arena` field dropped from PropertyHandlerContext; the
+            // `arena` field dropped from PropertyHandlerContext; the
             // arena is recovered via `dest.bump()` (DeclarationList = bumpalo::Vec).
             let arena = dest.bump();
 
-            // Helper macros — Zig used local comptime closures with @field string access.
+            // Helper macros.
 
             macro_rules! flush_helper {
                 ($key:ident, $prop:ident, $val:expr, $category:expr) => {{
@@ -1446,14 +1450,21 @@ mod border_handler_body {
 
                     // Setting the `border` property resets `border-image`
                     self.border_image_handler.reset();
+                    self.has_border_shorthand = true;
                     self.has_any = true;
                 }
                 Property::Unparsed(val) => {
                     if is_border_property(val.property_id.tag()) {
                         self.flush(dest, context);
+                        if val.property_id.tag() == PropertyIdTag::Border {
+                            self.border_image_handler.reset();
+                        }
                         self.flush_unparsed(val, dest, context);
                     } else {
-                        if self.border_image_handler.will_flush(property) {
+                        if self
+                            .border_image_handler
+                            .will_flush(property, &context.targets)
+                        {
                             self.flush(dest, context);
                         }
                         return self
@@ -1465,7 +1476,10 @@ mod border_handler_body {
                     }
                 }
                 _ => {
-                    if self.border_image_handler.will_flush(property) {
+                    if self
+                        .border_image_handler
+                        .will_flush(property, &context.targets)
+                    {
                         self.flush(dest, context);
                     }
                     return self
@@ -1482,8 +1496,8 @@ mod border_handler_body {
 
         pub(crate) fn finalize(
             &mut self,
-            dest: &mut DeclarationList,
-            context: &mut PropertyHandlerContext,
+            dest: &mut DeclarationList<'bump>,
+            context: &mut PropertyHandlerContext<'_, 'bump>,
         ) {
             self.flush(dest, context);
             self.flushed_properties = BorderProperty::empty();
@@ -1491,15 +1505,22 @@ mod border_handler_body {
             self.border_radius_handler.finalize(dest, context);
         }
 
-        fn flush(&mut self, dest: &mut DeclarationList, context: &mut PropertyHandlerContext) {
+        fn flush(
+            &mut self,
+            dest: &mut DeclarationList<'bump>,
+            context: &mut PropertyHandlerContext<'_, 'bump>,
+        ) {
             if !self.has_any {
                 return;
             }
 
             self.has_any = false;
 
+            // A whole `border-image` behind it undoes the reset.
+            self.has_border_shorthand |= self.border_image_handler.will_flush_shorthand();
             self.flush_physical(dest, context);
             self.flush_logical(dest, context);
+            self.has_border_shorthand = false;
 
             let arena = dest.bump();
             self.border_top.reset(arena);
@@ -1515,16 +1536,15 @@ mod border_handler_body {
         #[inline(never)]
         fn flush_physical(
             &mut self,
-            dest: &mut DeclarationList,
-            context: &mut PropertyHandlerContext,
+            dest: &mut DeclarationList<'bump>,
+            context: &mut PropertyHandlerContext<'_, 'bump>,
         ) {
             let logical_supported = !context.should_compile_logical(Feature::LogicalBorders);
             let logical_shorthand_supported =
                 !context.should_compile_logical(Feature::LogicalBorderShorthand);
 
-            // PORT NOTE: reshaped for borrowck — Zig stored `self: *BorderHandler` in
-            // FlushContext and accessed self.border_* through it. We instead take
-            // independent &mut borrows of each shorthand, plus &mut self.flushed_properties.
+            // Take independent &mut borrows of each shorthand, plus
+            // &mut self.flushed_properties, instead of one &mut self.
             let arena = dest.bump();
             let mut flctx = FlushContext {
                 flushed_properties: &mut self.flushed_properties,
@@ -1533,6 +1553,7 @@ mod border_handler_body {
                 arena,
                 logical_supported,
                 logical_shorthand_supported,
+                has_border_shorthand: self.has_border_shorthand,
             };
 
             flush_category!(
@@ -1564,8 +1585,8 @@ mod border_handler_body {
         #[inline(never)]
         fn flush_logical(
             &mut self,
-            dest: &mut DeclarationList,
-            context: &mut PropertyHandlerContext,
+            dest: &mut DeclarationList<'bump>,
+            context: &mut PropertyHandlerContext<'_, 'bump>,
         ) {
             let logical_supported = !context.should_compile_logical(Feature::LogicalBorders);
             let logical_shorthand_supported =
@@ -1579,6 +1600,7 @@ mod border_handler_body {
                 arena,
                 logical_supported,
                 logical_shorthand_supported,
+                has_border_shorthand: self.has_border_shorthand,
             };
 
             flush_category!(
@@ -1609,9 +1631,9 @@ mod border_handler_body {
 
         fn flush_unparsed(
             &mut self,
-            unparsed: &UnparsedProperty,
-            dest: &mut DeclarationList,
-            context: &mut PropertyHandlerContext,
+            unparsed: &UnparsedProperty<'bump>,
+            dest: &mut DeclarationList<'bump>,
+            context: &mut PropertyHandlerContext<'_, 'bump>,
         ) {
             let arena = dest.bump();
             let logical_supported = !context.should_compile_logical(Feature::LogicalBorders);
@@ -1625,16 +1647,14 @@ mod border_handler_body {
             }
 
             macro_rules! prop {
-            ($id:ident) => {{
-                let _ = &dest; // autofix (matches Zig: `_ = d;`)
-                let mut upppppppppp =
-                    unparsed.with_property_id(arena, PropertyId::$id);
-                context.add_unparsed_fallbacks(arena, &mut upppppppppp);
-                self.flushed_properties
-                    .insert(BorderProperty::try_from_property_id(PropertyIdTag::$id).unwrap());
-                // TODO(port): Zig did NOT push to dest here (likely a bug upstream) — preserved.
-            }};
-        }
+                ($id:ident) => {{
+                    let mut up = unparsed.with_property_id(arena, PropertyId::$id);
+                    context.add_unparsed_fallbacks(arena, &mut up);
+                    self.flushed_properties
+                        .insert(BorderProperty::try_from_property_id(PropertyIdTag::$id).unwrap());
+                    dest.push(Property::Unparsed(up));
+                }};
+            }
 
             macro_rules! logical_prop {
                 ($ltr:ident, $rtl:ident) => {{
@@ -1740,6 +1760,4 @@ mod border_handler_body {
                 | P::Border
         )
     }
-
-    // ported from: src/css/properties/border.zig
 } // mod border_handler_body

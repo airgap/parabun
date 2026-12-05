@@ -6,25 +6,26 @@ use core::sync::atomic::{AtomicI32, Ordering};
 
 #[cfg(not(windows))]
 use crate::E;
+#[cfg(not(windows))]
 use crate::Fd;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 use crate::Tag;
+#[cfg(not(windows))]
+use {bun_core::vec::BorrowedBuf, core::mem::MaybeUninit};
 
-// PORT NOTE: Zig was `const debug = bun.Output.scoped(.copy_file, .hidden)`.
 // `declare_scope!` uses the ident as both static name AND tag string, but
 // `copy_file` would shadow `pub fn copy_file()` below. Hand-expand with the
-// correct env-var tag and a non-colliding static name.
-// TODO(port): `scoped_log!` stringifies its scope ident for the `[tag]`
-// prefix, so log lines show `[debug]` instead of `[copy_file]`; fix when
-// `scoped_log!` grows a path/expr arm.
+// correct env-var tag and a non-colliding static name. (`scoped_log!` reads
+// the `[tag]` prefix from `ScopedLogger::tagname` at runtime, so log lines
+// still show `[copy_file]`.)
 static debug: bun_core::output::ScopedLogger =
     bun_core::output::ScopedLogger::new("copy_file", bun_core::output::Visibility::Hidden);
 
 #[cfg(windows)]
-pub type InputType<'a> = &'a bun_core::WStr; // bun.OSPathSliceZ == [:0]const u16
+type InputType<'a> = &'a bun_core::WStr; // bun.OSPathSliceZ == [:0]const u16
 #[cfg(not(windows))]
-pub type InputType<'a> = Fd;
-// PORT NOTE: lifetime param is unused on posix (Fd is Copy); kept so callers
+type InputType<'a> = Fd;
+// lifetime param is unused on posix (Fd is Copy); kept so callers
 // can write `InputType<'_>` uniformly across platforms.
 
 // In a `bun install` with prisma, this reduces the system call count from ~18,000 to ~12,000
@@ -47,7 +48,7 @@ pub type InputType<'a> = Fd;
 //
 // on macOS and other platforms, sendfile() only works when one of the ends is a socket
 // and in general on macOS, it doesn't seem to have much performance impact.
-// PORT NOTE: `packed struct(u8)` with all-bool fields → bitflags!; field reads/writes
+// `packed struct(u8)` with all-bool fields → bitflags!; field reads/writes
 // reshaped to `.contains()`/`.insert()` below.
 bitflags::bitflags! {
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,7 +61,9 @@ bitflags::bitflags! {
         const HAS_IOCTL_FICLONE_FAILED     = 1 << 1;
         const HAS_COPY_FILE_RANGE_FAILED   = 1 << 2;
         const HAS_SENDFILE_FAILED          = 1 << 3;
-        // _: u4 padding
+        /// Per-fd, not per-tree: cleared on entry to `copy_file_with_state`.
+        const HAS_HINTED_SEQUENTIAL        = 1 << 4;
+        // _: u3 padding
     }
 }
 impl Default for LinuxCopyFileState {
@@ -88,19 +91,9 @@ pub fn copy_file_with_state(
     let _ = copy_file_state;
     #[cfg(target_os = "macos")]
     {
-        unsafe extern "C" {
-            // safe: by-value `c_int` fds + `u32` flags; bad fd → `EBADF`/
-            // `EOPNOTSUPP`, never UB. `state` is `Option<NonNull<c_void>>`
-            // (FFI-safe via the null-pointer niche → ABI-identical to a
-            // nullable `copyfile_state_t`); we never allocate a state.
-            safe fn fcopyfile(
-                from: libc::c_int,
-                to: libc::c_int,
-                state: Option<core::ptr::NonNull<core::ffi::c_void>>,
-                flags: u32,
-            ) -> libc::c_int;
-        }
-        let rc = fcopyfile(in_.native(), out.native(), None, libc::COPYFILE_DATA);
+        let state = core::ptr::null_mut();
+        // SAFETY: a null `copyfile_state_t` is documented as "use defaults".
+        let rc = unsafe { libc::fcopyfile(in_.native(), out.native(), state, libc::COPYFILE_DATA) };
 
         match crate::get_errno(rc) {
             E::SUCCESS => return Ok(()),
@@ -113,6 +106,9 @@ pub fn copy_file_with_state(
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
+        // Per-fd bit; the other bits persist across files in a tree walk.
+        copy_file_state.remove(LinuxCopyFileState::HAS_HINTED_SEQUENTIAL);
+
         if can_use_ioctl_ficlone()
             && !copy_file_state.contains(LinuxCopyFileState::HAS_SEEN_EXDEV)
             && !copy_file_state.contains(LinuxCopyFileState::HAS_IOCTL_FICLONE_FAILED)
@@ -131,7 +127,7 @@ pub fn copy_file_with_state(
                 // Don't worry about EINTR here.
                 E::EINTR => {}
 
-                // PORT NOTE: Zig matched .OPNOTSUPP; on Linux EOPNOTSUPP == ENOTSUP.
+                // On Linux EOPNOTSUPP == ENOTSUP.
                 E::EACCES | E::EBADF | E::EINVAL | E::ENOTSUP | E::ENOSYS | E::EPERM => {
                     bun_core::scoped_log!(debug, "ioctl_ficlonerange is NOT supported");
                     CAN_USE_IOCTL_FICLONE_.store(-1, Ordering::Relaxed);
@@ -173,17 +169,14 @@ pub fn copy_file_with_state(
         // FreeBSD 13+ has copy_file_range(2). Unlike Linux, we don't need
         // kernel-version probing — our minimum is 14.0.
         loop {
-            // SAFETY: FFI call; fds are valid, offset ptrs are null (kernel uses file position)
-            let rc = unsafe {
-                libc::copy_file_range(
-                    in_.native(),
-                    core::ptr::null_mut(),
-                    out.native(),
-                    core::ptr::null_mut(),
-                    (i32::MAX - 1) as usize,
-                    0,
-                )
-            };
+            let rc = crate::freebsd::copy_file_range(
+                in_.native(),
+                None,
+                out.native(),
+                None,
+                (i32::MAX - 1) as usize,
+                0,
+            );
             crate::syslog!(
                 "copy_file_range({}, {}) = {}",
                 in_.native(),
@@ -206,19 +199,16 @@ pub fn copy_file_with_state(
 
     #[cfg(windows)]
     {
-        // SAFETY: FFI call; in_/out are NUL-terminated WStr, pointers valid for duration of call
-        let rc = unsafe { crate::windows::CopyFileW(in_.as_ptr(), out.as_ptr(), 0) };
-        if rc == 0 {
-            return Err(crate::Error::from_code(
-                crate::windows::get_last_errno(),
-                Tag::copyfile,
-            ));
-        }
-        return Ok(());
+        return crate::windows::CopyFileW(in_, out, false)
+            .map_err(|err| crate::Error::from_win32(err, Tag::copyfile));
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     {
+        // macOS has no posix_fadvise; FreeBSD's matches Linux semantics.
+        #[cfg(target_os = "freebsd")]
+        let _ = crate::safe_libc::posix_fadvise(in_.native(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+
         loop {
             {
                 let amt =
@@ -266,7 +256,6 @@ pub fn can_use_copy_file_range_syscall() -> bool {
             return false;
         }
 
-        // Zig: `kernel.orderWithoutTag(.{ .major = 4, .minor = 5 }).compare(.gte)`
         if kernel_at_least(4, 5) {
             bun_core::scoped_log!(debug, "copy_file_range is supported");
             CAN_USE_COPY_FILE_RANGE.store(1, Ordering::Relaxed);
@@ -281,7 +270,7 @@ pub fn can_use_copy_file_range_syscall() -> bool {
     result == 1
 }
 
-pub static CAN_USE_IOCTL_FICLONE_: AtomicI32 = AtomicI32::new(0);
+pub(crate) static CAN_USE_IOCTL_FICLONE_: AtomicI32 = AtomicI32::new(0);
 
 #[inline]
 pub fn disable_ioctl_ficlone() {
@@ -309,7 +298,6 @@ pub fn can_use_ioctl_ficlone() -> bool {
             return false;
         }
 
-        // Zig: `kernel.orderWithoutTag(.{ .major = 4, .minor = 5 }).compare(.gte)`
         if kernel_at_least(4, 5) {
             bun_core::scoped_log!(debug, "ioctl_ficlonerange is supported");
             CAN_USE_IOCTL_FICLONE_.store(1, Ordering::Relaxed);
@@ -324,13 +312,14 @@ pub fn can_use_ioctl_ficlone() -> bool {
     result == 1
 }
 
-// TODO(port): `fd_t` is `std.posix.fd_t` (c_int on posix, HANDLE on windows). Only the
+// Only the
 // posix paths call the fns below, so c_int is sufficient here.
 #[allow(non_camel_case_types)]
+#[cfg(not(windows))]
 type fd_t = core::ffi::c_int;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn copy_file_range(
+pub(crate) fn copy_file_range(
     in_: fd_t,
     out: fd_t,
     len: usize,
@@ -342,17 +331,7 @@ pub fn copy_file_range(
         && !copy_file_state.contains(LinuxCopyFileState::HAS_COPY_FILE_RANGE_FAILED)
     {
         loop {
-            // SAFETY: raw syscall; fds valid, offset ptrs null
-            let rc = unsafe {
-                crate::linux::copy_file_range(
-                    in_,
-                    core::ptr::null_mut(),
-                    out,
-                    core::ptr::null_mut(),
-                    len,
-                    flags,
-                )
-            };
+            let rc = crate::linux::copy_file_range(in_, None, out, None, len, flags);
             crate::syslog!("copy_file_range({}, {}, {}) = {}", in_, out, len, rc);
             match crate::get_errno(rc) {
                 E::SUCCESS => return Ok(rc as usize),
@@ -367,7 +346,7 @@ pub fn copy_file_range(
                     copy_file_state.insert(LinuxCopyFileState::HAS_COPY_FILE_RANGE_FAILED);
                 }
                 // syscall added in Linux 4.5, use fallback
-                // PORT NOTE: Zig matched .OPNOTSUPP; on Linux EOPNOTSUPP == ENOTSUP.
+                // On Linux EOPNOTSUPP == ENOTSUP.
                 E::ENOTSUP | E::ENOSYS => {
                     copy_file_state.insert(LinuxCopyFileState::HAS_COPY_FILE_RANGE_FAILED);
                     bun_core::scoped_log!(debug, "copy_file_range is NOT supported");
@@ -384,8 +363,7 @@ pub fn copy_file_range(
     }
 
     while !copy_file_state.contains(LinuxCopyFileState::HAS_SENDFILE_FAILED) {
-        // SAFETY: raw syscall; fds valid, offset ptr null
-        let rc = unsafe { crate::linux::sendfile(out, in_, core::ptr::null_mut(), len) };
+        let rc = crate::linux::sendfile(out, in_, None, len);
         crate::syslog!("sendfile({}, {}, {}) = {}", in_, out, len, rc);
         match crate::get_errno(rc) {
             E::SUCCESS => return Ok(rc as usize),
@@ -400,7 +378,7 @@ pub fn copy_file_range(
                 copy_file_state.insert(LinuxCopyFileState::HAS_SENDFILE_FAILED);
             }
             // they might not support it
-            // PORT NOTE: Zig matched .OPNOTSUPP; on Linux EOPNOTSUPP == ENOTSUP.
+            // On Linux EOPNOTSUPP == ENOTSUP.
             E::ENOTSUP | E::ENOSYS => {
                 copy_file_state.insert(LinuxCopyFileState::HAS_SENDFILE_FAILED);
             }
@@ -412,50 +390,38 @@ pub fn copy_file_range(
         break;
     }
 
+    if !copy_file_state.contains(LinuxCopyFileState::HAS_HINTED_SEQUENTIAL) {
+        copy_file_state.insert(LinuxCopyFileState::HAS_HINTED_SEQUENTIAL);
+        // The read/write loop below is called once per 32 KiB chunk; hint once
+        // up front so the kernel doubles its readahead window. Best-effort.
+        let _ = crate::safe_libc::posix_fadvise(in_, 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+    }
+
     copy_file_read_write_loop(in_, out, len)
 }
 
-pub fn copy_file_read_write_loop(in_: fd_t, out: fd_t, len: usize) -> crate::Result<usize> {
-    // PERF(port): Zig used `undefined` (uninitialized) 32 KiB stack buffer — profile if it shows up on a hot path
-    let mut buf = [0u8; 8 * 4096];
-    let adjusted_count = buf.len().min(len);
-    match crate::read(Fd::from_native(in_ as _), &mut buf[0..adjusted_count]) {
-        Ok(amt_read) => {
-            let mut amt_written: usize = 0;
-            if amt_read == 0 {
-                return Ok(0);
-            }
-
-            while amt_written < amt_read {
-                {
-                    let wrote =
-                        crate::write(Fd::from_native(out as _), &buf[amt_written..amt_read])?;
-                    if wrote == 0 {
-                        return Ok(amt_written);
-                    }
-
-                    amt_written += wrote;
-                }
-            }
-            if amt_read == 0 {
-                return Ok(0);
-            }
-            Ok(amt_read)
+#[cfg(not(windows))]
+pub(crate) fn copy_file_read_write_loop(in_: fd_t, out: fd_t, len: usize) -> crate::Result<usize> {
+    let mut stack_buf = [const { MaybeUninit::uninit() }; 8 * 4096];
+    let adjusted_count = stack_buf.len().min(len);
+    let mut buf = BorrowedBuf::from(&mut stack_buf[..adjusted_count]);
+    let amt_read = crate::read_buf(Fd::from_native(in_ as _), buf.unfilled())?;
+    let mut remain = buf.filled();
+    while !remain.is_empty() {
+        match crate::write(Fd::from_native(out as _), remain)? {
+            0 => break,
+            wrote => remain = &remain[wrote..],
         }
-        Err(err) => Err(err),
     }
+    Ok(amt_read - remain.len())
 }
 
-/// `Platform.kernelVersion().orderWithoutTag(.{ major, minor }).compare(.gte)`.
-/// PORT NOTE: `bun_analytics::generate_header::Platform` (T6) is the canonical
-/// source; T1 routes through `bun_core::linux_kernel_version()` (TYPE_ONLY
-/// move-down) so this crate stays leaf. Compare matches Zig
-/// `std.SemanticVersion.orderWithoutTag` (lexicographic on major→minor→patch,
-/// patch defaults to 0 in the comparand).
+/// Same probe as `bun_analytics::generate_header::generate_platform::kernel_version()`,
+/// routed through `bun_core::linux_kernel_version()` so this crate stays leaf.
+/// Compare is lexicographic on major→minor→patch, with patch defaulting to 0
+/// in the comparand.
 #[inline]
 fn kernel_at_least(major: u32, minor: u32) -> bool {
     let v = bun_core::linux_kernel_version();
     (v.major, v.minor, v.patch) >= (major, minor, 0)
 }
-
-// ported from: src/sys/copy_file.zig

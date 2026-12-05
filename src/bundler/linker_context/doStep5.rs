@@ -1,11 +1,3 @@
-//! Port of `src/bundler/linker_context/doStep5.zig`.
-//!
-//! PORT NOTE: like `scanImportsAndExports.rs`, the Zig body holds many
-//! overlapping `&mut` column slices out of `LinkerGraph.{ast,meta}` while also
-//! calling `&self` methods. The SoA columns are physically disjoint and never
-//! reallocate during this step, so we cache raw column pointers and deref at
-//! each use site.
-
 use crate::mal_prelude::*;
 use core::mem::MaybeUninit;
 
@@ -15,7 +7,7 @@ use bun_ast::Loc;
 use bun_collections::{HashMap, VecExt};
 use bun_core::strings;
 
-use crate::bundled_ast::Flags as AstFlags;
+use crate::bundled_ast::{Flags as AstFlags, NamedImports};
 use bun_ast::symbol::Use as SymbolUse;
 use bun_ast::{
     Binding, DeclaredSymbol, DeclaredSymbolList, Dependency, E, Expr, G, Part, PartSymbolUseMap,
@@ -24,107 +16,91 @@ use bun_ast::{
 
 use crate::options::Format;
 use crate::perf;
-use crate::{BundleV2, Index, LinkerContext, RefImportData, ResolvedExports, js_meta};
+use crate::{Index, LinkerContext, RefImportData, ResolvedExports, WrapKind, js_meta};
 
 pub use crate::ThreadPool;
 
-impl LinkerContext<'_> {
+impl LinkerContext<'_, '_> {
     /// Step 5: Create namespace exports for every file. This is always necessary
     /// for CommonJS files, and is also necessary for other files if they are
     /// imported using an import star statement.
     ///
-    // CONCURRENCY: `each` callback — runs on worker threads, one task per
-    // `source_index`. Writes: `graph.{ast,meta}[source_index]` SoA cells
-    // (per-row disjoint). Reads `graph.symbols`/`options`/`ts_enums` shared.
-    // Never forms `&mut LinkerContext`; per-row writes via `split_raw()` raw
-    // pointers (root provenance). See `# Safety` for full invariant.
     /// # Safety
     ///
-    /// Runs concurrently on worker-pool threads (one task per `source_index`).
-    /// The body never materializes `&mut LinkerContext` — it derefs `this` to a
-    /// shared `&LinkerContext` for read-only access (`symbols`, `ts_enums`,
-    /// `top_level_symbols_to_parts`, options) and writes only to its own
-    /// `source_index` row of the `graph.{ast,meta}` SoA columns via raw
-    /// per-row pointers obtained from `split_raw()` (root provenance, no
-    /// `&mut [T]` intermediate). Disjoint rows ⇒ no overlapping `&mut`.
-    pub unsafe fn do_step5(this: *mut LinkerContext<'_>, source_index_: Index, _: usize) {
+    /// Until this returns, nothing else touches the rows that it takes from `split_raw()`.
+    pub(crate) unsafe fn do_step5(&self, source_index_: Index, _: usize) {
         let source_index = source_index_.get();
         let _trace = perf::trace("Bundler.CreateNamespaceExports");
 
-        // SAFETY: shared-ref view for all read-only access. Multiple worker threads may
-        // hold `&LinkerContext` simultaneously; the SoA buffers live behind raw
-        // pointers inside `MultiArrayList`, so this borrow does not assert
-        // immutability over the heap cells we write below.
-        let c: &LinkerContext<'_> = unsafe { &*this };
+        let c: &LinkerContext<'_, '_> = self;
 
         let id = source_index;
         if id as usize >= c.graph.meta.len() {
             return;
         }
 
-        // SAFETY: `this` points to `BundleV2.linker` (caller is the worker-pool
-        // dispatch from `scanImportsAndExports`); `container_of` shape.
-        // `Worker::get` only needs `&BundleV2`, so derive a shared ref — never
-        // form `&mut BundleV2` here (concurrent tasks would alias it).
-        let bundle_v2: &BundleV2<'_> = unsafe { &*LinkerContext::bundle_v2_ptr(this) };
-        let worker = ThreadPool::Worker::get(bundle_v2);
-        // Zig: `defer worker.unget()`. `Worker::get` returns the thread-local worker
-        // (not RAII), so balance explicitly via scopeguard.
-        let worker = scopeguard::guard(worker, |w| w.unget());
+        let worker = ThreadPool::Worker::get(c.bundle);
 
         // we must use this arena here
-        // SAFETY: `Worker::create` initializes `arena` to point at
-        // `worker.heap`; valid for the worker's lifetime.
         let arena: &Bump = worker.arena();
 
-        // ── raw SoA column pointers (root provenance) ─────────────────────
-        // `split_raw()` derives `*mut [T]` directly from the buffer base with
-        // no `&mut` intermediate, so per-row writes through these pointers are
-        // sound under Stacked Borrows even with N concurrent tasks. We index
-        // by raw `.add(id)` (never `(*col)[id]`, which would form a transient
-        // `&[T]` over the whole column and race with other rows' writes).
-        let ast = c.graph.ast.split_raw();
-        let meta = c.graph.meta.split_raw();
-        macro_rules! row_mut {
-            ($col:expr, $ty:ty, $i:expr) => {{
-                // SAFETY: `$col: *mut [$ty]` from `split_raw()`; `$i < len`
-                // (guarded above for `meta`, and `ast.len == meta.len`). The
-                // `.cast::<$ty>()` fat→thin cast preserves the raw provenance
-                // from `split_raw()`.
-                unsafe { &mut *($col.cast::<$ty>().add($i as usize)) }
-            }};
-        }
+        let (ast, meta) = (c.graph.ast.split_raw(), c.graph.meta.split_raw());
+        // SAFETY: `id < meta.len() == ast.len()`, and these rows are this call's alone. These five
+        // columns are never borrowed whole, and step 5 writes no other.
+        let (sorted_aliases, meta_flags, ast_flags, parts, named_imports) = unsafe {
+            (
+                &mut *meta
+                    .sorted_and_filtered_export_aliases
+                    .cast::<js_meta::SortedAndFilteredExportAliases>()
+                    .add(id as usize),
+                &mut *meta.flags.cast::<js_meta::Flags>().add(id as usize),
+                &mut *ast.flags.cast::<AstFlags>().add(id as usize),
+                &mut *ast.parts.cast::<bun_ast::PartList>().add(id as usize),
+                &mut *ast.named_imports.cast::<NamedImports>().add(id as usize),
+            )
+        };
 
-        let resolved_exports: *mut ResolvedExports = meta
-            .resolved_exports
-            .cast::<ResolvedExports>()
-            .wrapping_add(id as usize);
-        // Read-only columns (never written during step 5) — whole-column
-        // shared slices are fine here.
-        // SAFETY: `split_raw()` columns are valid for `meta.len()` elements;
-        // no task mutates `imports_to_bind` / `probably_typescript_type`.
-        let (imports_to_bind, probably_typescript_type): (
-            &[RefImportData],
-            &[js_meta::ProbablyTypescriptType],
-        ) = unsafe { (&*meta.imports_to_bind, &*meta.probably_typescript_type) };
+        let resolved_exports = &c.graph.meta.items_resolved_exports()[id as usize];
+        let lifted_setter_param = c.graph.meta.items_lifted_setter_param()[id as usize];
+        let imports_to_bind = c.graph.meta.items_imports_to_bind();
+        let probably_typescript_type = c.graph.meta.items_probably_typescript_type();
+
+        // Every importer's view of this file's exports was accounted for in
+        // step 1 (named imports, tracked `import()` / `require()` accesses):
+        // drop the exports none of them can observe so the namespace object
+        // (or the chunk's export clause when splitting) stops keeping them
+        // alive. A user-specified entry point exports everything.
+        let referenced_filter: Option<&js_meta::DynamicImportReferencedAliases> = {
+            let entry_point_kinds = c.graph.files.items_entry_point_kind();
+            let col = c.graph.meta.items_dynamic_import_referenced_aliases();
+            match &col[id as usize] {
+                js_meta::DynamicImportReferencedAliases::Partial(_)
+                    if entry_point_kinds[id as usize] != crate::EntryPoint::Kind::UserSpecified =>
+                {
+                    Some(&col[id as usize])
+                }
+                _ => None,
+            }
+        };
 
         // Now that all exports have been resolved, sort and filter them to create
         // something we can iterate over later.
-        // SAFETY: SoA column pointers stay valid for the worker step (no realloc).
-        let mut aliases = bun_alloc::ArenaVec::<&[u8]>::with_capacity_in(
-            unsafe { (*resolved_exports).count() },
-            arena,
-        );
+        let mut aliases =
+            bun_alloc::ArenaVec::<&[u8]>::with_capacity_in(resolved_exports.count(), arena);
 
         // counting in here saves us an extra pass through the array
         let mut re_exports_count: usize = 0;
 
-        {
-            // SAFETY: see above.
-            let mut alias_iter = unsafe { (*resolved_exports).iterator() };
-            'next_alias: while let Some(entry) = alias_iter.next() {
-                let export_ = entry.value_ptr;
-                let alias: &[u8] = entry.key_ptr;
+        let is_lifted_commonjs = ast_flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM);
+        // A lifted CommonJS file that is wrapped again (`require()` reaches it)
+        // prints its `exports.x = ...` assignments as written. Its namespace is
+        // the real `module.exports`, so it gets no export getters: they would
+        // read bindings the wrapped file never declares.
+        let is_wrapped_commonjs = is_lifted_commonjs && meta_flags.wrap == WrapKind::Cjs;
+
+        if !is_wrapped_commonjs {
+            'next_alias: for (alias, export_) in resolved_exports.iter() {
+                let alias: &[u8] = alias;
                 let this_id = export_.data.source_index.get();
                 let mut inner_count: usize = 0;
                 // Re-exporting multiple symbols with the same name causes an ambiguous
@@ -157,22 +133,31 @@ impl LinkerContext<'_> {
                 if probably_typescript_type[this_id as usize].contains(&export_.data.import_ref) {
                     continue;
                 }
+                if let Some(js_meta::DynamicImportReferencedAliases::Partial(set)) =
+                    referenced_filter
+                {
+                    if !set.contains(&alias) {
+                        continue;
+                    }
+                }
                 re_exports_count += inner_count;
 
                 aliases.push(alias);
-                // PERF(port): was appendAssumeCapacity
             }
         }
         // TODO: can this be u32 instead of a string?
         // if yes, we could just move all the hidden exports to the end of the array
         // and only store a count instead of an array
-        strings::sort_desc(aliases.as_mut_slice());
+        //
+        // A module namespace object lists its exports in code unit order. The
+        // namespace of a CommonJS module whose `exports.foo = ...` assignments
+        // were lifted to ES module exports stands in for `module.exports`, so
+        // it keeps the assignment order (the order of `resolved_exports`).
+        if !is_lifted_commonjs {
+            strings::sort_asc(aliases.as_mut_slice());
+        }
         let export_aliases = aliases.into_bump_slice();
-        *row_mut!(
-            meta.sorted_and_filtered_export_aliases,
-            js_meta::SortedAndFilteredExportAliases,
-            id
-        ) = bun_alloc::AstAlloc::vec_from_iter(
+        *sorted_aliases = bun_alloc::AstAlloc::vec_from_iter(
             export_aliases
                 .iter()
                 .map(|s| bun_alloc::AstAlloc::vec_from_slice(*s).into_boxed_slice()),
@@ -183,87 +168,62 @@ impl LinkerContext<'_> {
         c.create_exports_for_file(
             arena,
             id,
-            // SAFETY: `resolved_exports` points at one slot of the
-            // `meta.resolved_exports` SoA column; `imports_to_bind` is a
-            // distinct SoA column (disjoint allocation). The earlier iterator
-            // over `*resolved_exports` ended above, so this is the sole live
-            // `&mut` into that slot. `create_exports_for_file` writes only via
-            // this param + the three per-row cells below and never re-borrows
-            // those columns through `self`.
-            unsafe { &mut *resolved_exports },
+            resolved_exports,
             imports_to_bind,
             export_aliases,
             re_exports_count,
-            // Per-row mutable SoA cells (own `id` only — disjoint across tasks).
-            row_mut!(meta.flags, js_meta::Flags, id),
-            row_mut!(ast.flags, AstFlags, id),
-            row_mut!(ast.parts, bun_ast::PartList, id),
+            lifted_setter_param,
+            meta_flags,
+            ast_flags,
+            parts,
         );
 
         // Each part tracks the other parts it depends on within this file
         let mut local_dependencies: HashMap<u32, u32> = HashMap::default();
 
-        // PORT NOTE: reshaped for borrowck — multiple `&mut` into graph SoA;
-        // raw per-row pointers via `split_raw()` so concurrent tasks never
-        // hold overlapping `&mut [T]`.
-        let parts_slice: *mut [Part] = row_mut!(ast.parts, bun_ast::PartList, id).as_mut_slice();
-        let named_imports: *mut crate::bundled_ast::NamedImports = ast
-            .named_imports
-            .cast::<crate::bundled_ast::NamedImports>()
-            .wrapping_add(id as usize);
-        // SAFETY: `named_imports` is a stable column pointer (see above). We
-        // hoist the emptiness check so the per-symbol-use inner loop skips
-        // the lookup entirely for files with no imports (≈ all leaf modules).
-        let named_imports_is_empty = unsafe { (*named_imports).is_empty() };
+        // Lets the inner loop skip the lookup for files with no imports (≈ all leaf modules).
+        let named_imports_is_empty = named_imports.is_empty();
 
-        // PERF(port): hoist this file's two `top_level_symbols_to_parts`
-        // sub-maps. The Zig version reaches them through
-        // `c.topLevelSymbolsToParts(id, ref)` per symbol-use, which is fine
-        // when the underlying ArrayHashMap has its index_header (O(1) get).
-        // In the port, perf showed `find_hash` falling through to the linear
+        // PERF: hoist this file's two `top_level_symbols_to_parts`
+        // sub-maps rather than going through
+        // `c.topLevelSymbolsToParts(id, ref)` per symbol-use — that is fine
+        // when the underlying ArrayHashMap has its index_header (O(1) get),
+        // but perf showed `find_hash` falling through to the linear
         // scan branch here (≈87% of step5 self-time on three.js), so we (a)
         // hoist the per-file column pointer math out of the J×K inner loop
         // and (b) ensure the accelerator index is built on the large
         // `top_level_symbols_to_parts[id]` map before probing it J times.
-        // SAFETY: both columns are SoA rows owned by this task's `id`; the
-        // overlay row may be written by `create_exports_for_file` above (this
-        // borrow begins after it returns) and the ast row is parser-built and
-        // never reallocated during step 5. No other task touches row `id`.
-        let (tlsp_overlay, tlsp_ast): (
-            &bun_ast::ast_result::TopLevelSymbolToParts,
-            &bun_ast::ast_result::TopLevelSymbolToParts,
-        ) = unsafe {
-            (
-                &*(meta.top_level_symbol_to_parts_overlay
-                    as *const bun_ast::ast_result::TopLevelSymbolToParts)
-                    .add(id as usize),
-                &*(ast.top_level_symbols_to_parts
-                    as *const bun_ast::ast_result::TopLevelSymbolToParts)
-                    .add(id as usize),
-            )
-        };
+        let tlsp_overlay = &c.graph.meta.items_top_level_symbol_to_parts_overlay()[id as usize];
+        let tlsp_ast = &c.graph.ast.items_top_level_symbols_to_parts()[id as usize];
 
         let our_imports_to_bind: &RefImportData = &imports_to_bind[id as usize];
-        // SAFETY: see above.
-        'outer: for (part_index, part) in unsafe { (*parts_slice).iter_mut().enumerate() } {
+        for (part_index, part) in parts.as_mut_slice().iter_mut().enumerate() {
             // Now that all files have been parsed, determine which property
             // accesses off of imported symbols are inlined enum values and
             // which ones aren't
-            // PORT NOTE: reshaped for borrowck — Zig iterates keys()/values() while
-            // holding a mutable getPtr into part.symbol_uses; collect refs first.
-            // PERF(port): the property-use map is empty for the overwhelming
+            // We cannot iterate keys()/values() while
+            // holding a mutable pointer into part.symbol_uses; collect refs first.
+            // PERF: the property-use map is empty for the overwhelming
             // majority of parts (it only fills for `import * as ns`/enum
             // property accesses); skip the `to_vec()` alloc-round-trip in
             // that case.
-            let prop_use_refs: Vec<Ref> = if part.import_symbol_property_uses.is_empty() {
-                Vec::new()
-            } else {
-                part.import_symbol_property_uses.keys().to_vec()
+            let prop_use_refs: Vec<Ref> = match part.import_symbol_property_uses.as_ref() {
+                None => Vec::new(),
+                Some(m) => m.keys().to_vec(),
             };
+            let symbol_uses = &mut part.symbol_uses;
             for ref_ in &prop_use_refs {
-                // Re-fetch each iteration to avoid overlapping &mut.
-                let properties: *const _ = part.import_symbol_property_uses.get(ref_).unwrap();
-                let use_: &mut SymbolUse = part.symbol_uses.get_ptr_mut(ref_).unwrap();
+                let properties = part
+                    .import_symbol_property_uses
+                    .as_ref()
+                    .unwrap()
+                    .get(ref_)
+                    .unwrap();
+                // The parser drops the entry if a replaced macro call was the last plain use.
+                let use_: &mut SymbolUse = symbol_uses
+                    .get_or_put_value(*ref_, SymbolUse::default())
+                    .expect("OOM")
+                    .value_ptr;
 
                 // Rare path: this import is a TypeScript enum
                 if let Some(import_data) = our_imports_to_bind.get(ref_) {
@@ -273,19 +233,16 @@ impl LinkerContext<'_> {
                             if let Some(enum_data) = c.graph.ts_enums.get(&import_ref) {
                                 let mut found_non_inlined_enum = false;
 
-                                // SAFETY: `properties` points into
-                                // `part.import_symbol_property_uses` which is not
-                                // mutated for the lifetime of this borrow.
-                                for (name, prop_use) in unsafe { (*properties).iter() } {
+                                for (name, prop_use) in properties.iter() {
                                     if enum_data.get(name).is_none() {
                                         found_non_inlined_enum = true;
-                                        use_.count_estimate += prop_use.count_estimate;
+                                        use_.merge(SymbolUse::unscoped(prop_use.count_estimate));
                                     }
                                 }
 
                                 if !found_non_inlined_enum {
-                                    if use_.count_estimate == 0 {
-                                        let _ = part.symbol_uses.swap_remove(ref_);
+                                    if use_.count_estimate() == 0 {
+                                        let _ = symbol_uses.swap_remove(ref_);
                                     }
                                     continue;
                                 }
@@ -295,59 +252,22 @@ impl LinkerContext<'_> {
                 }
 
                 // Common path: this import isn't a TypeScript enum
-                // SAFETY: see above.
-                for prop_use in unsafe { (*properties).values() } {
-                    use_.count_estimate += prop_use.count_estimate;
+                for prop_use in properties.values() {
+                    use_.merge(SymbolUse::unscoped(prop_use.count_estimate));
+                }
+                // Every property read was bound straight to the namespace's
+                // export by `bind_import_property_accesses`.
+                if use_.count_estimate() == 0 {
+                    let _ = symbol_uses.swap_remove(ref_);
                 }
             }
 
             // TODO: inline function calls here
 
             // TODO: Inline cross-module constants
-            // if (c.graph.const_values.count() > 0) {
-            //     // First, find any symbol usage that points to a constant value.
-            //     // This will be pretty rare.
-            //     const first_constant_i: ?usize = brk: {
-            //         for (part.symbol_uses.keys(), 0..) |ref, j| {
-            //             if (c.graph.const_values.contains(ref)) {
-            //                 break :brk j;
-            //             }
-            //         }
-            //
-            //         break :brk null;
-            //     };
-            //     if (first_constant_i) |j| {
-            //         var end_i: usize = 0;
-            //         // symbol_uses is an array
-            //         var keys = part.symbol_uses.keys()[j..];
-            //         var values = part.symbol_uses.values()[j..];
-            //         for (keys, values) |ref, val| {
-            //             if (c.graph.const_values.contains(ref)) {
-            //                 continue;
-            //             }
-            //
-            //             keys[end_i] = ref;
-            //             values[end_i] = val;
-            //             end_i += 1;
-            //         }
-            //         part.symbol_uses.entries.len = end_i + j;
-            //
-            //         if (part.symbol_uses.entries.len == 0 and part.can_be_removed_if_unused) {
-            //             part.tag = .dead_due_to_inlining;
-            //             part.dependencies.len = 0;
-            //             continue :outer;
-            //         }
-            //
-            //         part.symbol_uses.reIndex(arena) catch unreachable;
-            //     }
-            // }
-            if false {
-                break 'outer;
-            } // this `if` is here to preserve the unused
-            //                          block label from the above commented code.
 
             // Now that we know this, we can determine cross-part dependencies
-            // PERF(port): iterate the keys slice directly (the index-based
+            // PERF: iterate the keys slice directly (the index-based
             // form re-loaded `keys.len()` and bounds-checked each access).
             let part_index_u32 = part_index as u32;
             let dependencies = &mut part.dependencies;
@@ -359,7 +279,7 @@ impl LinkerContext<'_> {
                         .iter()
                         .position(|k| *k == ref_)
                         .unwrap();
-                    part.symbol_uses.values()[j].count_estimate > 0
+                    part.symbol_uses.values()[j].count_estimate() > 0
                 });
 
                 // Inlined `c.top_level_symbols_to_parts(id, ref_)` against the
@@ -389,9 +309,7 @@ impl LinkerContext<'_> {
 
                 // Also map from imports to parts that use them
                 if !named_imports_is_empty {
-                    // SAFETY: `named_imports` is a stable column pointer; this
-                    // task owns row `id` exclusively (see split_raw note).
-                    if let Some(existing) = unsafe { (*named_imports).get_ptr_mut(&ref_) } {
+                    if let Some(existing) = named_imports.get_ptr_mut(&ref_) {
                         existing.local_parts_with_uses.push(part_index_u32);
                     }
                 }
@@ -399,37 +317,54 @@ impl LinkerContext<'_> {
         }
     }
 
-    /// Spec: `linker_context/doStep5.zig:createExportsForFile`.
-    ///
     /// WARNING: This method is run in parallel over all files. Do not mutate data
     /// for other files within this method or you will create a data race.
     ///
-    /// PORT NOTE: takes `&self` (read-only) plus the three SoA row cells it
+    /// Takes `&self` (read-only) plus the three SoA row cells it
     /// mutates as explicit `&mut` params, so the parallel `do_step5` dispatch
     /// never forms a concurrent `&mut LinkerContext` / whole-column `&mut [T]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn create_exports_for_file(
+    pub(crate) fn create_exports_for_file(
         &self,
         arena: &Bump,
         id: u32,
-        resolved_exports: &mut ResolvedExports,
+        resolved_exports: &ResolvedExports,
         imports_to_bind: &[RefImportData],
         export_aliases: &[&[u8]],
         re_exports_count: usize,
+        lifted_setter_param: Ref,
         meta_flags: &mut js_meta::Flags,
         ast_flags: &mut AstFlags,
         ast_parts: &mut bun_ast::PartList,
     ) {
-        // PORT NOTE: Zig toggled `Stmt.Disabler`/`Expr.Disabler` (debug-only
-        // re-entrancy guards around the global Store). `Disabler::scope()`
-        // calls `disable()` and re-`enable()`s on drop — currently no-op stubs
-        // until the thread-local toggle lands (`js_parser/ast/mod.rs`).
+        // `Stmt.Disabler`/`Expr.Disabler` are debug-only guards
+        // around the global thread-local block store. `Disabler::scope()`
+        // calls `disable()` and re-`enable()`s on drop. In debug builds the
+        // disabler only fires when `Store::append` falls through to that
+        // global slab — i.e. when no `ASTMemoryAllocator` scope is installed.
+        // Bundler workers always install one (`Worker::get` pushes
+        // `ast_memory_store`), so appends in this step — including
+        // `Stmt::assign` below — route to the worker allocator and bypass the
+        // check entirely. The guard
+        // exists to catch accidental global-slab use if this code ever runs
+        // without that allocator installed.
         let _stmt_guard = bun_ast::stmt::Disabler::scope();
         let _expr_guard = bun_ast::expr::Disabler::scope();
 
         // 1 property per export
         let mut properties =
             bun_alloc::ArenaVec::<G::Property>::with_capacity_in(export_aliases.len(), arena);
+        // A lifted CommonJS module's namespace stands in for `module.exports`:
+        // writes through it assign the lifted bindings, so every local export
+        // also gets a setter.
+        let mut setter_properties = bun_alloc::ArenaVec::<G::Property>::with_capacity_in(
+            if lifted_setter_param.is_valid() {
+                export_aliases.len()
+            } else {
+                0
+            },
+            arena,
+        );
 
         let mut ns_export_symbol_uses = PartSymbolUseMap::default();
         ns_export_symbol_uses
@@ -451,8 +386,8 @@ impl LinkerContext<'_> {
             // + 1 if we need to do module.exports = __toCommonJS(exports)
             force_include_exports_for_entry_point as usize;
 
-        // PORT NOTE: Zig used `Stmt.Batcher` (preallocated arena slice +
-        // cursor). `Batcher::<T>::init` requires `T: Default` which `Stmt`
+        // `Batcher::<T>::init` (preallocated arena slice + cursor) requires
+        // `T: Default` which `Stmt`
         // doesn't satisfy, so we hand-roll the same shape: one arena slab of
         // `stmts_count` `MaybeUninit<Stmt>`, sliced front-to-back. `eat1`
         // becomes a `write` + sub-slice carve. The slab is held as a safe
@@ -474,7 +409,7 @@ impl LinkerContext<'_> {
         // todo: investigate if preallocating this array is faster
         let mut ns_export_dependencies = bun_ast::DependencyList::init_capacity(re_exports_count);
         for &alias in export_aliases {
-            let exp = resolved_exports.get_mut(alias).unwrap();
+            let exp = resolved_exports.get(alias).unwrap();
             let mut exp_data = exp.data;
 
             // If this is an export of an import, reference the symbol that the import
@@ -522,10 +457,7 @@ impl LinkerContext<'_> {
                 key: Some(Expr::allocate(
                     arena,
                     // TODO: test emoji work as expected (relevant for WASM exports)
-                    // SAFETY: `alias` borrows the worker arena which outlives the
-                    // link pass; `E::String::data: &'static [u8]` is the arena
-                    // erasure used throughout the AST.
-                    E::String::init(unsafe { bun_ptr::detach_lifetime(alias) }),
+                    E::String::init(alias),
                     loc,
                 )),
                 value: Some(Expr::allocate(
@@ -539,9 +471,55 @@ impl LinkerContext<'_> {
                 )),
                 ..Default::default()
             });
-            // PERF(port): was appendAssumeCapacity
-            ns_export_symbol_uses
-                .put_assume_capacity(exp_data.import_ref, SymbolUse { count_estimate: 1 });
+            if lifted_setter_param.is_valid()
+                && exp_data.source_index.get() == id
+                && self
+                    .graph
+                    .symbols
+                    .get_const(exp_data.import_ref)
+                    .is_some_and(|symbol| symbol.kind != bun_ast::symbol::Kind::Import)
+            {
+                let body: &mut [Stmt] = arena.alloc_slice_fill_with(1, |_| {
+                    Stmt::allocate(
+                        arena,
+                        S::Return {
+                            value: Some(Expr::assign(
+                                Expr::init_identifier(exp_data.import_ref, loc),
+                                Expr::init_identifier(lifted_setter_param, loc),
+                            )),
+                        },
+                        loc,
+                    )
+                });
+                let args: &mut [G::Arg] = arena.alloc_slice_fill_with(1, |_| G::Arg {
+                    binding: Binding::alloc(
+                        arena,
+                        bun_ast::b::Identifier {
+                            r#ref: lifted_setter_param,
+                        },
+                        loc,
+                    ),
+                    ..Default::default()
+                });
+                setter_properties.push(G::Property {
+                    key: Some(Expr::allocate(arena, E::String::init(alias), loc)),
+                    value: Some(Expr::allocate(
+                        arena,
+                        E::Arrow {
+                            args: bun_ast::StoreSlice::new_mut(args),
+                            prefer_expr: true,
+                            body: G::FnBody {
+                                stmts: bun_ast::StoreSlice::new_mut(body),
+                                loc,
+                            },
+                            ..Default::default()
+                        },
+                        loc,
+                    )),
+                    ..Default::default()
+                });
+            }
+            ns_export_symbol_uses.put_assume_capacity(exp_data.import_ref, SymbolUse::unscoped(1));
 
             // Make sure the part that declares the export is included
             let parts =
@@ -562,7 +540,7 @@ impl LinkerContext<'_> {
         let all_export_stmts_len = needs_exports_variable as usize
             + (!properties.is_empty()) as usize
             + force_include_exports_for_entry_point as usize;
-        // PORT NOTE: the trailing `all_export_stmts_len` slots of `stmts_slab`
+        // The trailing `all_export_stmts_len` slots of `stmts_slab`
         // (after the per-export `eat1`s above) are filled below in the order
         // {var exports={}, __export(...), module.exports=__toCommonJS(...)}.
         let all_export_stmts_base = stmts_head;
@@ -598,15 +576,42 @@ impl LinkerContext<'_> {
                 .expect("unreachable");
         }
 
-        // "__export(exports, { foo: () => foo })"
+        // "__export(exports, { foo: () => foo })", or for a lifted CommonJS module
+        // "__exportCjs(exports, { foo: () => foo }, { foo: (value) => foo = value })"
         let mut export_ref = Ref::NONE;
         if !properties.is_empty() {
-            export_ref = self.runtime_function(b"__export");
-            // PORT NOTE: `bumpalo::Vec` → `Vec` via the global heap;
-            // `G::PropertyList` is `Vec<Property>` and currently has no
-            // arena-backed `move_from_list`, so re-own. PERF(port).
-            let mut owned_props: Vec<G::Property> = Vec::with_capacity(properties.len());
-            owned_props.extend(properties.drain(..));
+            let is_lifted = lifted_setter_param.is_valid();
+            export_ref = self.runtime_function(if is_lifted {
+                b"__exportCjs"
+            } else {
+                self.export_runtime_function()
+            });
+            let mut args = bun_ast::ExprNodeList::init_capacity(2 + usize::from(is_lifted));
+            args.push(Expr::init_identifier(exports_ref, loc));
+            args.push(Expr::allocate(
+                arena,
+                E::Object {
+                    properties: G::PropertyList::from_bump_vec(properties),
+                    ..Default::default()
+                },
+                loc,
+            ));
+            if is_lifted {
+                args.push(Expr::allocate(
+                    arena,
+                    E::Object {
+                        properties: G::PropertyList::from_bump_vec(setter_properties),
+                        ..Default::default()
+                    },
+                    loc,
+                ));
+                declared_symbols
+                    .append(DeclaredSymbol {
+                        ref_: lifted_setter_param,
+                        is_top_level: true,
+                    })
+                    .expect("unreachable");
+            }
             emit_export_stmt!(Stmt::allocate(
                 arena,
                 S::SExpr {
@@ -614,17 +619,7 @@ impl LinkerContext<'_> {
                         arena,
                         E::Call {
                             target: Expr::init_identifier(export_ref, loc),
-                            args: bun_ast::ExprNodeList::from_slice(&[
-                                Expr::init_identifier(exports_ref, loc),
-                                Expr::allocate(
-                                    arena,
-                                    E::Object {
-                                        properties: G::PropertyList::move_from_list(owned_props),
-                                        ..Default::default()
-                                    },
-                                    loc,
-                                ),
-                            ]),
+                            args,
                             ..Default::default()
                         },
                         loc,
@@ -652,6 +647,8 @@ impl LinkerContext<'_> {
         // instead of by mutating the exports object because other modules in the
         // bundle (including the entry point module) may do "import * as" to get
         // access to the exports object and should NOT see the "__esModule" flag.
+        // This stays the last statement of the part: `generate_code_for_file_in_chunk_js`
+        // drops it when another entry point's chunk prints this file.
         if force_include_exports_for_entry_point {
             let to_common_js_ref = self.runtime_function(b"__toCommonJS");
             emit_export_stmt!(Stmt::assign(
@@ -724,5 +721,3 @@ impl LinkerContext<'_> {
         }
     }
 }
-
-// ported from: src/bundler/linker_context/doStep5.zig

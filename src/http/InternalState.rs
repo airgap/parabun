@@ -1,128 +1,170 @@
-use core::ptr::NonNull;
-
+use crate::Error;
 use bun_core::MutableString;
-use bun_core::{Error, Output};
+use bun_core::Output;
+use bun_http1::{ChunkedDecoder, ResponseParser};
+use bun_zlib::inflate;
 
 use crate::{
-    CertificateInfo, Decompressor, EXTREMELY_VERBOSE, Encoding, HTTPRequestBody,
-    HTTPResponseMetadata,
+    CertificateInfo, Decompressor, Encoding, HTTPRequestBody, HTTPResponseMetadata,
+    UnfinishedStream,
 };
 
 bun_core::define_scoped_log!(log, HTTPInternalState, hidden);
+
+/// Bounds the allocation that an untrusted gzip trailer can ask for.
+pub(crate) const EXACT_SIZE_INFLATE_MAX: usize = 32 * 1024 * 1024;
+/// A gzip body that arrived whole and is shorter is inflated in one pass, however it is read.
+pub(crate) const WHOLE_INFLATE_BUDGET: usize = 512 * 1024;
+
+/// ISIZE, the last 4 bytes of a gzip stream: the decoded size of its last member, modulo 4 GB.
+fn gzip_trailer_size(buffer: &[u8]) -> Option<usize> {
+    if buffer.len() <= 16 || buffer.len() >= 1024 * 1024 * 1024 {
+        return None;
+    }
+    buffer
+        .last_chunk::<4>()
+        .map(|size| u32::from_le_bytes(*size) as usize)
+}
 
 // TODO: reduce the size of this struct
 // Many of these fields can be moved to a packed struct and use less space
 
 pub struct InternalState<'a> {
-    pub response_message_buffer: MutableString,
-    /// pending response is the temporary storage for the response headers, url and status code
-    /// this uses shared_response_headers_buf to store the headers
-    /// this will be turned None once the metadata is cloned
-    pub pending_response: Option<bun_picohttp::Response<'static>>,
-
-    /// This is the cloned metadata containing the response headers, url and status code after the .headers phase are received
+    pub(crate) response_parser: ResponseParser,
+    /// This is the metadata containing the response headers, url and status code after the .headers phase are received
     /// will be turned None once returned to the user (the ownership is transferred to the user)
     /// this can happen after await fetch(...) and the body can continue streaming when this is already None
-    /// the user will receive only chunks of the body stored in body_out_str
-    pub cloned_metadata: Option<HTTPResponseMetadata>,
-    pub flags: InternalStateFlags,
+    /// the user will receive only chunks of the body stored in decoded_body
+    pub(crate) metadata: Option<HTTPResponseMetadata>,
+    pub(crate) flags: InternalStateFlags,
 
-    pub transfer_encoding: Encoding,
-    pub encoding: Encoding,
-    pub content_encoding_i: u8,
-    pub chunked_decoder: bun_picohttp::phr_chunked_decoder,
-    pub decompressor: Decompressor,
-    pub stage: Stage,
-    /// This is owned by the user and should not be freed here
-    // TODO(port): lifetime — user-owned back-reference; no LIFETIMES.tsv row, kept as raw NonNull
-    pub body_out_str: Option<NonNull<MutableString>>,
-    pub compressed_body: MutableString,
-    pub content_length: Option<usize>,
-    pub total_body_received: usize,
+    pub(crate) transfer_encoding: Encoding,
+    pub(crate) encoding: Encoding,
+    pub(crate) chunked_decoder: ChunkedDecoder,
+    pub(crate) decompressor: Decompressor,
+    /// Decoded (post-decompression / post-chunked-decode) body bytes accumulate
+    /// here. Delivered to the progress callback as a borrowed slice and cleared
+    /// (cap-bounded) after the callback returns.
+    pub(crate) decoded_body: MutableString,
+    pub(crate) compressed_body: MutableString,
+    /// Prefix of `compressed_body` the decoder has already taken.
+    compressed_body_consumed: usize,
+    total_decompressed: usize,
+    compression_ratio: Option<f32>,
+    pub(crate) content_length: Option<usize>,
+    /// How long the connection can be reused after this response, from its `Keep-Alive: timeout=N` header.
+    pub(crate) keepalive_reuse_ms: Option<u32>,
+    pub(crate) total_body_received: usize,
     // Self-borrow into `original_request_body.bytes`; `RawSlice` carries the
     // outlives-holder invariant (the backing `original_request_body` is a
     // sibling field, so it lives exactly as long as this struct).
-    pub request_body: bun_ptr::RawSlice<u8>,
-    pub original_request_body: HTTPRequestBody<'a>,
-    pub request_sent_len: usize,
-    pub fail: Option<Error>,
-    pub request_stage: HTTPStage,
-    pub response_stage: HTTPStage,
-    pub certificate_info: Option<CertificateInfo>,
+    pub(crate) request_body: bun_ptr::RawSlice<u8>,
+    pub(crate) original_request_body: HTTPRequestBody<'a>,
+    pub(crate) request_sent_len: usize,
+    /// The serialized request head, held from its first partial write until all of it is out.
+    /// `request_sent_len` indexes these bytes.
+    pub(crate) partial_request_head: Vec<u8>,
+    pub(crate) fail: Option<Error>,
+    /// `errno` of the failed `connect(2)` when `fail` is `ConnectionRefused`.
+    pub(crate) connect_errno: Option<bun_errno::SystemErrno>,
+    /// Raw `getaddrinfo(3)` return code when `fail` is `DNSResolveFailed`;
+    /// 0 otherwise. The JS side turns it into the resolver error
+    /// (`ENOTFOUND`, ...) with `syscall`/`hostname`, matching `node:dns`.
+    pub(crate) dns_error: i32,
+    /// Owned copy of the hostname the failed lookup was for
+    /// (`connected_url.hostname`: the proxy's when one is configured, else
+    /// the post-redirect target). Captured on the HTTP thread at the failure
+    /// so the JS side never dereferences the client's borrowed URL buffers.
+    pub(crate) dns_hostname: Option<Box<[u8]>>,
+    pub(crate) request_stage: HTTPStage,
+    pub(crate) response_stage: HTTPStage,
+    pub(crate) certificate_info: Option<CertificateInfo>,
 }
 
-// PORT NOTE: was a `packed struct(u8)` in Zig. Kept as a struct-of-bools so the
+// Struct-of-bools so the
 // HTTPClient state machine in lib.rs can use field syntax (`flags.allow_keepalive
-// = true`) directly; restore packing if size ever matters.
+// = true`) directly; pack into a bitfield if size ever matters.
 #[derive(Clone, Copy)]
 pub struct InternalStateFlags {
-    pub allow_keepalive: bool,
-    pub received_last_chunk: bool,
-    pub did_set_content_encoding: bool,
-    pub is_redirect_pending: bool,
-    pub is_libdeflate_fast_path_disabled: bool,
-    pub resend_request_body_on_redirect: bool,
-    /// Cross-origin redirect: the per-request Host override must be dropped so
-    /// the follow-up connection re-derives SNI/Host from the redirect target.
-    /// The actual clear is deferred to `do_redirect`, after the old socket's
-    /// pool/close decision — that decision needs `hostname` still set to know
-    /// the handshake was verified against an override.
-    pub clear_hostname_on_redirect: bool,
+    pub(crate) allow_keepalive: bool,
+    pub(crate) received_last_chunk: bool,
+    /// The body counts as received, but the transport ended abnormally.
+    pub(crate) was_cut_short: bool,
+    pub(crate) resend_request_body_on_redirect: bool,
     /// Set when the TLS handshake completed but the user-supplied JS
     /// `checkServerIdentity` callback has not yet approved the peer
     /// certificate. While set, `on_writable` must not write any HTTP
     /// application data to the socket and `on_data` must treat incoming
     /// application data as unexpected. Cleared by
     /// `HTTPClient::resume_after_cert_check` once the JS thread reports the
-    /// check passed (and implicitly by `InternalState::reset()` on every
-    /// redirect hop / failure, so each hop re-parks independently).
-    pub is_waiting_for_cert_check: bool,
+    /// check passed (and implicitly by `InternalState::init()` on every
+    /// redirect hop, so each hop re-parks independently).
+    pub(crate) is_waiting_for_cert_check: bool,
+    pub(crate) receive_paused: bool,
+    /// Set once `HTTPClient::compress_body_for_send` has run for this attempt.
+    /// Guards header-retry re-entries from compressing again. Cleared by
+    /// `init()` so each redirect/retry hop re-compresses from the
+    /// original uncompressed `original_request_body`.
+    pub(crate) body_compressed: bool,
+    /// Held input or buffered decoder output remains for `HTTPClient::send_held_body`.
+    pub(crate) decompress_output_pending: bool,
+    /// A resume has come, so the program has chosen how it takes the body.
+    pub(crate) is_consumer_known: bool,
+    /// `decoded_body` has chunks that were decoded before a malformed one. Report them before the failure.
+    pub(crate) has_body_ahead_of_failure: bool,
+    /// See [`crate::request_trace::Event::Redirect`].
+    pub(crate) is_waiting_for_headers: bool,
+    pub(crate) traced_head: bool,
+    pub(crate) traced_body: bool,
 }
 
 impl InternalStateFlags {
-    /// Zig's field defaults: `allow_keepalive = true`, rest false.
-    pub(crate) const fn new() -> Self {
+    /// Field defaults: `allow_keepalive = true`, rest false.
+    const fn new() -> Self {
         Self {
             allow_keepalive: true,
             received_last_chunk: false,
-            did_set_content_encoding: false,
-            is_redirect_pending: false,
-            is_libdeflate_fast_path_disabled: false,
+            was_cut_short: false,
             resend_request_body_on_redirect: false,
-            clear_hostname_on_redirect: false,
             is_waiting_for_cert_check: false,
+            receive_paused: false,
+            body_compressed: false,
+            decompress_output_pending: false,
+            is_consumer_known: false,
+            has_body_ahead_of_failure: false,
+            is_waiting_for_headers: false,
+            traced_head: false,
+            traced_body: false,
         }
-    }
-}
-
-impl Default for InternalStateFlags {
-    /// Matches Zig `InternalStateFlags{}` (allow_keepalive defaults to true).
-    fn default() -> Self {
-        Self::new()
     }
 }
 
 impl Default for InternalState<'_> {
     fn default() -> Self {
         Self {
-            response_message_buffer: MutableString::init_empty(),
-            pending_response: None,
-            cloned_metadata: None,
+            response_parser: ResponseParser::default(),
+            metadata: None,
             flags: InternalStateFlags::new(),
             transfer_encoding: Encoding::Identity,
             encoding: Encoding::Identity,
-            content_encoding_i: u8::MAX,
-            chunked_decoder: bun_picohttp::phr_chunked_decoder::default(),
+            chunked_decoder: ChunkedDecoder::default(),
             decompressor: Decompressor::None,
-            stage: Stage::Pending,
-            body_out_str: None,
+            decoded_body: MutableString::init_empty(),
             compressed_body: MutableString::init_empty(),
+            compressed_body_consumed: 0,
+            total_decompressed: 0,
+            compression_ratio: None,
             content_length: None,
+            keepalive_reuse_ms: None,
             total_body_received: 0,
             request_body: bun_ptr::RawSlice::EMPTY,
             original_request_body: HTTPRequestBody::Bytes(b""),
             request_sent_len: 0,
+            partial_request_head: Vec::new(),
             fail: None,
+            connect_errno: None,
+            dns_error: 0,
+            dns_hostname: None,
             request_stage: HTTPStage::Pending,
             response_stage: HTTPStage::Pending,
             certificate_info: None,
@@ -131,99 +173,59 @@ impl Default for InternalState<'_> {
 }
 
 impl<'a> InternalState<'a> {
-    pub fn init(body: HTTPRequestBody<'a>, body_out_str: &mut MutableString) -> InternalState<'a> {
+    pub(crate) fn init(body: HTTPRequestBody<'a>) -> InternalState<'a> {
         let request_body = bun_ptr::RawSlice::new(body.slice());
         InternalState {
             original_request_body: body,
             request_body,
             compressed_body: MutableString::init_empty(),
-            response_message_buffer: MutableString::init_empty(),
-            body_out_str: Some(NonNull::from(body_out_str)),
-            stage: Stage::Pending,
-            pending_response: None,
+            decoded_body: MutableString::init_empty(),
             ..Default::default()
         }
     }
 
-    pub fn is_chunked_encoding(&self) -> bool {
+    /// Start sending a new request head: the one inside a proxy tunnel follows its CONNECT.
+    pub(crate) fn rewind_request_head(&mut self) {
+        self.request_sent_len = 0;
+        self.partial_request_head = Vec::new();
+    }
+
+    pub(crate) fn is_chunked_encoding(&self) -> bool {
         self.transfer_encoding == Encoding::Chunked
     }
 
-    pub fn reset(&mut self) {
-        // PORT NOTE: allocator param dropped (global mimalloc).
+    /// Lets go of the body as it stands: input that isn't decoded yet, the decoder, and output that isn't reported yet.
+    pub(crate) fn drop_body(&mut self) {
         self.compressed_body = MutableString::init_empty();
-        self.response_message_buffer = MutableString::init_empty();
-
-        let body_msg = self.body_out_str;
-        if let Some(body) = body_msg {
-            crate::body_out::as_mut(body).reset();
-        }
-        // PORT NOTE: Zig calls `this.decompressor.deinit()` here. The boxed
-        // Zlib/Brotli/Zstd readers all impl Drop calling end()/destroy_instance
-        // (see Decompressor.rs PORT NOTE), so the `*self = ...` assignment below
-        // frees the FFI handle via drop glue — no explicit reset needed.
-
-        // just in case we check and free to avoid leaks
-        // (Option<HTTPResponseMetadata> drops on assignment; allocator param removed)
-        self.cloned_metadata = None;
-
-        // if exists we own this info
-        // (Option<CertificateInfo> drops on assignment; allocator param removed)
-        self.certificate_info = None;
-
-        self.original_request_body.deinit();
-        *self = InternalState {
-            body_out_str: body_msg,
-            compressed_body: MutableString::init_empty(),
-            response_message_buffer: MutableString::init_empty(),
-            original_request_body: HTTPRequestBody::Bytes(b""),
-            request_body: bun_ptr::RawSlice::EMPTY,
-            certificate_info: None,
-            flags: InternalStateFlags::new(),
-            total_body_received: 0,
-            ..Default::default()
-        };
+        self.compressed_body_consumed = 0;
+        self.decompressor = Decompressor::None;
+        self.decoded_body = MutableString::init_empty();
+        self.flags.decompress_output_pending = false;
     }
 
-    /// The caller-owned response body buffer (set in [`Self::init`]).
-    ///
-    /// INVARIANT: `body_out_str` points at a `MutableString` owned by the
-    /// `AsyncHTTP`/`FetchTasklet` that initiated this request and outlives
-    /// this `InternalState`; it is a separate heap allocation, never aliasing
-    /// any field of `self`.
-    #[inline]
-    fn body_out_mut(&mut self) -> &mut MutableString {
-        crate::body_out::as_mut(self.body_out_str.unwrap())
-    }
-
-    pub fn get_body_buffer(&mut self) -> &mut MutableString {
+    /// The buffer response body bytes accumulate into. For compressed
+    /// responses this is the intermediate `compressed_body`; otherwise it is
+    /// the owned `decoded_body`.
+    pub(crate) fn get_body_buffer(&mut self) -> &mut MutableString {
         if self.encoding.is_compressed() {
             return &mut self.compressed_body;
         }
-        self.body_out_mut()
+        &mut self.decoded_body
     }
 
-    /// Split-borrow `chunked_decoder` and the body buffer (which is either
-    /// `compressed_body` or the caller-owned `body_out_str`). Both targets are
-    /// disjoint from each other and from every other field touched by
-    /// `phr_decode_chunked` callers, so this lets the chunked-decode hot path
-    /// in `lib.rs` operate on safe references instead of repeated raw-ptr
-    /// place expressions.
+    /// Split-borrow `chunked_decoder` and [`get_body_buffer`](Self::get_body_buffer).
     #[inline]
-    pub fn chunked_decoder_and_body_buffer(
+    pub(crate) fn chunked_decoder_and_body_buffer(
         &mut self,
-    ) -> (&mut bun_picohttp::phr_chunked_decoder, &mut MutableString) {
+    ) -> (&mut ChunkedDecoder, &mut MutableString) {
         if self.encoding.is_compressed() {
             (&mut self.chunked_decoder, &mut self.compressed_body)
         } else {
-            // body_out_str is a separate heap allocation, never aliasing
-            // `chunked_decoder` (a value field of `self`).
-            let body = crate::body_out::as_mut(self.body_out_str.unwrap());
-            (&mut self.chunked_decoder, body)
+            (&mut self.chunked_decoder, &mut self.decoded_body)
         }
     }
 
-    pub fn is_done(&self) -> bool {
+    pub(crate) fn is_done(&self) -> bool {
         if self.is_chunked_encoding() {
             return self.flags.received_last_chunk;
         }
@@ -236,227 +238,173 @@ impl<'a> InternalState<'a> {
         self.flags.received_last_chunk
     }
 
-    // TODO(port): narrow error set
-    pub fn decompress_bytes(
+    #[inline]
+    pub(crate) fn has_pending_compressed(&self) -> bool {
+        self.flags.decompress_output_pending
+    }
+
+    fn has_whole_body_to_inflate(&self) -> bool {
+        matches!(self.encoding, Encoding::Gzip | Encoding::Deflate)
+            && matches!(self.decompressor, Decompressor::None)
+            && self.is_done()
+    }
+
+    /// What the trailer says, if `body` is all of a gzip body and that much may be allocated on its word.
+    fn whole_gzip_len(&self, body: &[u8]) -> Option<usize> {
+        let is_whole = self.encoding == Encoding::Gzip && self.has_whole_body_to_inflate();
+        gzip_trailer_size(body).filter(|&len| is_whole && len < EXACT_SIZE_INFLATE_MAX)
+    }
+
+    /// Of a complete gzip body that is not too long for one pass.
+    pub(crate) fn exact_inflated_len(&self) -> Option<usize> {
+        self.whole_gzip_len(&self.compressed_body.list)
+    }
+
+    /// What is yet to be decompressed, rather more, if the rest of the body is like the start.
+    pub(crate) fn likely_len_of_rest(&self) -> Option<usize> {
+        let len = (self.content_length).filter(|_| !self.is_chunked_encoding())?;
+        let likely = len as f32 * (self.compression_ratio? * 1.25 - 0.15);
+        Some((likely as usize).saturating_sub(self.total_decompressed))
+    }
+
+    /// True when a socket close completes the body rather
+    /// than failing it: chunked decoder already in the trailers state, or a
+    /// close-delimited response (no Content-Length, no Transfer-Encoding).
+    pub(crate) fn is_body_complete_on_close(&self) -> bool {
+        if self.is_chunked_encoding() {
+            return self.chunked_decoder.has_whole_body();
+        }
+        self.content_length.is_none() && self.response_stage == HTTPStage::Body
+    }
+
+    /// The transport has no more bytes for this body.
+    pub(crate) fn end_body(&mut self, end: TransportEnd) {
+        if !core::mem::replace(&mut self.flags.received_last_chunk, true) {
+            // A chunked body only gets here from inside its trailer section.
+            self.flags.was_cut_short = self.is_chunked_encoding()
+                || (self.content_length.is_none() && end == TransportEnd::Failed);
+        }
+    }
+
+    pub(crate) fn decompress_bytes(
         &mut self,
         buffer: &[u8],
-        body_out_str: &mut MutableString,
         is_final_chunk: bool,
-    ) -> Result<(), Error> {
+        max_output: usize,
+        unfinished: UnfinishedStream,
+    ) -> Result<usize, Error> {
+        const FIRST_RESERVED_MAX: usize = 2 * 1024 * 1024;
+
+        debug_assert!(self.compressed_body.list.is_empty());
         // A response that declared a Content-Encoding but sent zero body bytes
         // (e.g. an empty chunked gzip response) has nothing to decompress.
         // Running the decompressor anyway makes it report a truncated stream
         // (ZlibError); Node treats this as an empty body.
         if buffer.is_empty() && self.total_body_received == 0 {
-            self.compressed_body.reset();
-            return Ok(());
+            return Ok(0);
         }
 
-        // PORT NOTE: Zig `defer this.compressed_body.reset()` runs on every exit. scopeguard would
-        // hold &mut self.compressed_body across the body and conflict with &mut self.decompressor,
-        // so each early-return below calls `self.compressed_body.reset()` explicitly.
-        let mut gzip_timer: Option<std::time::Instant> = None;
-
-        if EXTREMELY_VERBOSE {
-            gzip_timer = Some(std::time::Instant::now());
+        log!("Decompressing {} bytes\n", buffer.len());
+        let mut consumed = buffer.len();
+        let is_whole = is_final_chunk && self.has_whole_body_to_inflate();
+        if is_whole {
+            let claimed = self.whole_gzip_len(buffer).filter(|&len| len < max_output);
+            let max = claimed.unwrap_or(FIRST_RESERVED_MAX).min(max_output);
+            inflate::reserve_for(buffer, claimed.is_some(), &mut self.decoded_body.list, max)?;
+        } else if self.decoded_body.list.capacity() == 0 {
+            let min = (buffer.len() + buffer.len().div_ceil(2)).clamp(32, FIRST_RESERVED_MAX);
+            self.decoded_body.grow_by(min.min(max_output))?;
         }
 
-        let mut still_needs_to_decompress = true;
-
-        if bun_core::feature_flags::is_libdeflate_enabled() {
-            // Fast-path: use libdeflate
-
-            'libdeflate: {
-                use bun_libdeflate_sys::libdeflate as bun_libdeflate;
-                if !(is_final_chunk
-                    && !self.flags.is_libdeflate_fast_path_disabled
-                    && self.encoding.can_use_lib_deflate()
-                    && self.is_done())
-                {
-                    break 'libdeflate;
-                }
-                self.flags.is_libdeflate_fast_path_disabled = true;
-
-                log!("Decompressing {} bytes with libdeflate\n", buffer.len());
-                let deflater = crate::http_thread().deflater();
-
-                // gzip stores the size of the uncompressed data in the last 4 bytes of the stream
-                // But it's only valid if the stream is less than 4.7 GB, since it's 4 bytes.
-                // If we know that the stream is going to be larger than our
-                // pre-allocated buffer, then let's dynamically allocate the exact
-                // size.
-                if self.encoding == Encoding::Gzip
-                    && buffer.len() > 16
-                    && buffer.len() < 1024 * 1024 * 1024
-                {
-                    let estimated_size: u32 = u32::from_ne_bytes(
-                        buffer[buffer.len() - 4..][..4]
-                            .try_into()
-                            .expect("infallible: size matches"),
-                    );
-                    // Since this is arbtirary input from the internet, let's set an upper bound of 32 MB for the allocation size.
-                    if (estimated_size as usize) > deflater.shared_buffer.len()
-                        && estimated_size < 32 * 1024 * 1024
-                    {
-                        body_out_str.list.reserve_exact(
-                            (estimated_size as usize).saturating_sub(body_out_str.list.len()),
-                        );
-                        body_out_str.list.clear();
-                        let result = deflater.decompressor_mut().decompress_to_vec(
-                            buffer,
-                            &mut body_out_str.list,
-                            bun_libdeflate::Encoding::Gzip,
-                        );
-                        if result.status == bun_libdeflate::Status::Success {
-                            still_needs_to_decompress = false;
-                        }
-
-                        break 'libdeflate;
-                    }
-                }
-
-                let result = deflater.decompressor_mut().decompress(
-                    buffer,
-                    &mut deflater.shared_buffer,
-                    match self.encoding {
-                        Encoding::Gzip => bun_libdeflate::Encoding::Gzip,
-                        Encoding::Deflate => bun_libdeflate::Encoding::Deflate,
-                        _ => unreachable!(),
-                    },
-                );
-
-                if result.status == bun_libdeflate::Status::Success {
-                    body_out_str
-                        .list
-                        .reserve_exact(result.written.saturating_sub(body_out_str.list.len()));
-                    // PERF(port): was appendSliceAssumeCapacity
-                    body_out_str
-                        .list
-                        .extend_from_slice(&deflater.shared_buffer[0..result.written]);
-                    still_needs_to_decompress = false;
-                }
-            }
-            let _ = is_final_chunk;
-        }
-
-        // Slow path, or brotli: use the .decompressor
-        if still_needs_to_decompress {
-            log!("Decompressing {} bytes\n", buffer.len());
-            if body_out_str.list.capacity() == 0 {
-                let min = ((buffer.len() as f64) * 1.5)
-                    .ceil()
-                    .min(1024.0 * 1024.0 * 2.0);
-                if let Err(err) = body_out_str.grow_by((min as usize).max(32)) {
-                    self.compressed_body.reset();
-                    return Err(err.into());
-                }
-            }
-
-            if let Err(err) = self
-                .decompressor
-                .update_buffers(self.encoding, buffer, body_out_str)
-            {
-                self.compressed_body.reset();
-                return Err(err);
-            }
-            // While `update_buffers` is gated, `read_all` on Decompressor::None is a silent
-            // no-op (Decompressor.rs:148). Surface an error instead of pretending the body
-            // was decompressed and discarding the bytes — §Forbidden silent-no-op.
-            if matches!(self.decompressor, Decompressor::None) && self.encoding.is_compressed() {
-                self.compressed_body.reset();
-                return Err(bun_core::err!("DecompressionNotImplemented"));
-            }
-
-            if let Err(err) = self.decompressor.read_all(self.is_done()) {
-                if self.is_done() || err != bun_core::err!("ShortRead") {
+        let is_done = self.is_done();
+        match self.decompressor.decompress_chunk(
+            self.encoding,
+            buffer,
+            &mut self.decoded_body,
+            max_output,
+            is_done,
+            unfinished,
+        ) {
+            Ok(n) => consumed = n,
+            Err(err) => {
+                if err != crate::Error::ShortRead {
                     bun_core::pretty_errorln!(
                         "<r><red>Decompression error: {}<r>",
                         bstr::BStr::new(err.name()),
                     );
                     Output::flush();
-                    self.compressed_body.reset();
                     return Err(err);
                 }
             }
         }
-
-        if EXTREMELY_VERBOSE {
-            // TODO(port): `gzip_elapsed` is not a field on InternalState in the Zig source either —
-            // this looks like dead code referencing a removed field. Preserved as a no-op read.
-            let _ = gzip_timer.map(|t| t.elapsed());
+        if self.flags.was_cut_short
+            && self.decoded_body.list.len() < max_output
+            && self.decompressor.is_mid_stream()
+        {
+            return Err(Error::ConnectionClosed);
+        }
+        // The consumer may keep the allocation.
+        let (list, mut exact) = (&mut self.decoded_body.list, Vec::new());
+        if is_whole
+            && !self.decompressor.is_mid_stream()
+            && list.capacity() - list.len() > list.len() / 8
+            && exact.try_reserve_exact(list.len()).is_ok()
+        {
+            exact.extend_from_slice(list);
+            *list = exact;
         }
 
-        self.compressed_body.reset();
-        Ok(())
+        Ok(consumed)
     }
 
-    // TODO(port): narrow error set
-    pub fn decompress(
+    /// Decodes `compressed_body` until `decoded_body` holds `max_output` bytes. Returns whether it holds any.
+    pub(crate) fn process_body_buffer(
         &mut self,
-        buffer: &MutableString,
-        body_out_str: &mut MutableString,
         is_final_chunk: bool,
-    ) -> Result<(), Error> {
-        // PORT NOTE: reshaped for borrowck — Zig passed MutableString by value; we borrow the inner slice.
-        self.decompress_bytes(buffer.list.as_slice(), body_out_str, is_final_chunk)
-    }
-
-    // TODO(port): narrow error set
-    // PORT NOTE: Zig takes `buffer: MutableString` BY VALUE (a shallow struct copy whose
-    // `.list.items` aliases the same allocation). Every caller passes `getBodyBuffer().*`,
-    // so `buffer` is always the current body buffer's bytes. To avoid aliased &mut/& under
-    // Stacked Borrows (decompress_bytes mutates `self.compressed_body`; the uncompressed
-    // path materialises `&mut *body_out_str`), callers `mem::take` the body buffer's `list`
-    // and pass it here as an owned Vec — no `&` into `self` survives across `&mut self`.
-    pub fn process_body_buffer(
-        &mut self,
-        mut buffer: Vec<u8>,
-        is_final_chunk: bool,
+        max_output: usize,
+        unfinished: UnfinishedStream,
     ) -> Result<bool, Error> {
-        if self.flags.is_redirect_pending {
-            // Caller moved the bytes out of the body buffer; put them back so the
-            // take is a no-op (Zig's by-value copy left the original untouched).
-            self.get_body_buffer().list = buffer;
-            return Ok(false);
+        if self.encoding.is_compressed() {
+            // `decompress_bytes` takes `&mut self`, so the bytes move out first.
+            let mut buffer = core::mem::take(&mut self.compressed_body.list);
+            let start = self.compressed_body_consumed;
+            let len_before = self.decoded_body.list.len();
+            let consumed = start
+                + self.decompress_bytes(
+                    &buffer[start..],
+                    is_final_chunk,
+                    max_output,
+                    unfinished,
+                )?;
+            self.total_decompressed += self.decoded_body.list.len() - len_before;
+            let held = buffer.len() - consumed;
+            // A decoder can hold output with no input left (brotli copy command, zstd flush).
+            self.flags.decompress_output_pending = self.decoded_body.list.len() >= max_output
+                && (held != 0 || self.decompressor.is_mid_stream());
+            // Brotli reads up to a window ahead.
+            if self.encoding != Encoding::Brotli || !self.flags.decompress_output_pending {
+                let read = self.total_body_received.saturating_sub(held).max(1);
+                self.compression_ratio = Some(self.total_decompressed as f32 / read as f32);
+            }
+            // Shifting only once the taken prefix is the larger part moves each byte once.
+            if consumed >= held {
+                buffer.drain(..consumed);
+                self.compressed_body_consumed = 0;
+            } else {
+                self.compressed_body_consumed = consumed;
+            }
+            // Retain capacity by returning the allocation to compressed_body.
+            self.compressed_body.list = buffer;
         }
 
-        // PORT NOTE: not `self.body_out_mut()` — `decompress_bytes` below takes
-        // `&mut self` alongside `body_out_str`; the accessor would tie the
-        // borrow to `self`. The free `body_out::as_mut` yields an unbounded
-        // `&mut` to the disjoint caller-owned allocation.
-        let body_out_str = crate::body_out::as_mut(self.body_out_str.unwrap());
-
-        match self.encoding {
-            Encoding::Brotli | Encoding::Gzip | Encoding::Deflate | Encoding::Zstd => {
-                self.decompress_bytes(&buffer, body_out_str, is_final_chunk)?;
-                // Zig's `defer compressed_body.reset()` retained capacity; mirror that by
-                // returning the (cleared) allocation to compressed_body instead of dropping it.
-                buffer.clear();
-                self.compressed_body.list = buffer;
-            }
-            _ => {
-                // Uncompressed: caller took `buffer` from `body_out_str.list`, leaving it
-                // empty — move the bytes back (Zig's `owns()` check skipped the append
-                // because the by-value copy aliased body_out_str). If body_out_str is
-                // somehow non-empty, fall back to append.
-                if body_out_str.list.is_empty() {
-                    body_out_str.list = buffer;
-                } else if !body_out_str.owns(&buffer) {
-                    if let Err(err) = body_out_str.append(&buffer) {
-                        let err: Error = err.into();
-                        bun_core::pretty_errorln!(
-                            "<r><red>Failed to append to body buffer: {}<r>",
-                            bstr::BStr::new(err.name()),
-                        );
-                        Output::flush();
-                        return Err(err);
-                    }
-                }
-            }
-        }
-
-        Ok(!self.body_out_mut().list.is_empty())
+        Ok(!self.decoded_body.list.is_empty())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransportEnd {
+    Clean,
+    Failed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -469,25 +417,13 @@ pub enum HTTPStage {
     Headers,
     Body,
     BodyChunk,
-    Fail,
     Done,
     ProxyHandshake,
     ProxyHeaders,
     ProxyBody,
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Stage {
-    Pending,
-    Connect,
-    Done,
-    Fail,
-}
-
-// Aliases used by the HTTPClient state machine: the Zig side has separate
-// `request_stage` / `response_stage` fields but they share one HTTPStage enum.
+// Aliases used by the HTTPClient state machine: `request_stage` /
+// `response_stage` are separate fields but share one HTTPStage enum.
 pub(crate) type RequestStage = HTTPStage;
 pub(crate) type ResponseStage = HTTPStage;
-
-// ported from: src/http/InternalState.zig

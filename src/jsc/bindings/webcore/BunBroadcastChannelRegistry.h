@@ -26,7 +26,7 @@ class BunBroadcastChannelRegistry {
 public:
     static BunBroadcastChannelRegistry& singleton();
 
-    void subscribe(const String& name, ScriptExecutionContextIdentifier, BroadcastChannel&);
+    void subscribe(const String& name, ScriptExecutionContext&, BroadcastChannel&);
     void unsubscribe(const String& name, BroadcastChannel&);
     void post(const String& name, BroadcastChannel& source, Ref<SerializedScriptValue>&&);
 

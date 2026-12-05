@@ -1,11 +1,7 @@
 //! Proc-macro derives for `bun_css`.
 //!
-//! `#[derive(DeepClone)]` is the compile-time port of Zig's
-//! `css.implementDeepClone(@This(), this, allocator)` (`src/css/generics.zig`).
-//! The Zig original is `@typeInfo(T)` reflection that walks struct fields /
-//! union variants and calls `.deepClone(allocator)` on each. Rust has no
-//! reflection, so the derive emits the equivalent field-wise / variant-wise
-//! recursion as an `impl bun_css::generics::DeepClone<'bump> for T`.
+//! `#[derive(DeepClone)]` emits field-wise / variant-wise recursion as an
+//! `impl bun_css::generics::DeepClone<'bump> for T`.
 //!
 //! The generated body uses **UFCS** dispatch
 //! (`::bun_css::generics::DeepClone::deep_clone(&field, bump)`), so the call
@@ -43,10 +39,8 @@ use syn::{
 //
 // The five derives below already exist (entry points: `DeepClone`, `CssEql`,
 // `IsCompatible`, `Parse`, `ToCss`) and already emit exactly the per-variant
-// dispatch the hand-expansions at the listed sites spell out by hand. They are
-// the direct Rust port of Zig's `css.DeriveParse` / `css.DeriveToCss` /
-// `css.implementDeepClone` / `css.implementEql` / `comptime is_compatible`
-// field-walks. Nothing is added here; this comment is the contract surface the
+// dispatch the hand-expansions at the listed sites spell out by hand.
+// Nothing is added here; this comment is the contract surface the
 // `css-value-enum-to_css-deep_clone-hand-dispatch` migration relies on.
 
 #[proc_macro_derive(DeepClone)]
@@ -61,21 +55,15 @@ pub fn derive_deep_clone(input: TokenStream) -> TokenStream {
 // `CssEql` / `CssHash`
 // ════════════════════════════════════════════════════════════════════════════
 //
-// Port of `implementEql` / `implementHash` in `src/css/generics.zig`.
-//
-// Zig's `implementEql` / `implementHash` use `@typeInfo(T)` to walk struct
-// fields or `union(enum)` variants and recurse via `eql(field.type, …)` /
-// `hash(field.type, …)`, which in turn dispatch to `T.eql` / `T.hash` if the
-// type `@hasDecl`s one. The derives below emit **UFCS** calls
+// The derives below emit **UFCS** calls
 // (`::bun_css::generics::CssEql::eql(&field, other)`,
 //  `::bun_css::generics::CssHash::hash(&field, hasher)`) so dispatch is
 // *always* through the trait — an inherent `eql`/`hash` on a field type is
 // ignored and never shadows. Every field type reached by the derive must
 // therefore carry a real `CssEql`/`CssHash` impl (blanket or derived).
 //
-// Unions: Zig prefixes the hash with `bun.writeAnyToHasher(@intFromEnum(this))`.
-// The derive feeds the variant index as a `u32` (CSS hashing is in-process
-// dedup only — self-consistency, not Zig-byte-identity, is the contract).
+// Enums: the derive feeds the variant index into the hash as a `u32` (CSS
+// hashing is in-process dedup only — self-consistency is the contract).
 
 #[proc_macro_derive(CssEql, attributes(css))]
 pub fn derive_css_eql(input: TokenStream) -> TokenStream {
@@ -94,9 +82,9 @@ pub fn derive_css_hash(input: TokenStream) -> TokenStream {
 }
 
 /// `#[css(skip)]` on a field (or variant) excludes it from the derived
-/// `eql` / `hash` / `is_compatible` body. Mirrors the Zig pattern where some
-/// struct fields (e.g. `loc: bun.logger.Loc`, `vendor_prefix: VendorPrefix`)
-/// are not part of value identity / browser-compat.
+/// `eql` / `hash` / `is_compatible` body. Used for struct fields (e.g.
+/// `loc`, `vendor_prefix: VendorPrefix`) that are not part of value
+/// identity / browser-compat.
 fn has_css_skip(attrs: &[Attribute]) -> bool {
     for attr in attrs {
         if !attr.path().is_ident("css") {
@@ -132,6 +120,24 @@ fn with_trait_bounds(input: &DeriveInput, trait_path: &TokenStream2) -> syn::Gen
         }
     }
     g
+}
+
+/// The arena lifetime, and impl generics that bound each type parameter by `trait_name<'bump>`.
+fn with_arena_trait_bounds(
+    input: &DeriveInput,
+    trait_name: &syn::Ident,
+) -> (Lifetime, syn::Generics) {
+    let existing = input.generics.lifetimes().next();
+    let bump_lt = existing.map_or_else(
+        || Lifetime::new("'__bump", Span::call_site()),
+        |l| l.lifetime.clone(),
+    );
+    let mut g = with_trait_bounds(input, &quote!(::bun_css::generics::#trait_name<#bump_lt>));
+    if existing.is_none() {
+        let param = LifetimeParam::new(bump_lt.clone());
+        g.params.insert(0, GenericParam::Lifetime(param));
+    }
+    (bump_lt, g)
 }
 
 fn expand_css_eql(input: &DeriveInput) -> syn::Result<TokenStream2> {
@@ -227,8 +233,7 @@ fn expand_css_eql(input: &DeriveInput) -> syn::Result<TokenStream2> {
                     }
                 }
             });
-            // Zig: `if (@intFromEnum(this) != @intFromEnum(other)) return false;`
-            // — i.e. mismatched tags are simply unequal.
+            // Mismatched tags are simply unequal.
             quote! {
                 match (self, __other) {
                     #(#arms)*
@@ -288,7 +293,6 @@ fn expand_css_hash(input: &DeriveInput) -> syn::Result<TokenStream2> {
             let arms = e.variants.iter().enumerate().map(|(i, v)| {
                 let vname = &v.ident;
                 let disc = i as u32;
-                // Zig: `bun.writeAnyToHasher(hasher, @intFromEnum(this))`.
                 let tag = quote! { __hasher.update(&(#disc as u32).to_ne_bytes()); };
                 match &v.fields {
                     Fields::Unit => quote! {
@@ -357,11 +361,8 @@ fn expand_css_hash(input: &DeriveInput) -> syn::Result<TokenStream2> {
 // `IsCompatible`
 // ════════════════════════════════════════════════════════════════════════════
 //
-// Port of `isCompatible` in `src/css/generics.zig`. The Zig dispatches via
-// `@hasDecl(T, "isCompatible")` for leaf types, dereferences pointers, and
-// iterates list containers — anything else is a `@compileError`. The trait
-// blanket impls in `bun_css::generics` cover refs/containers; this derive
-// handles the *compound* shapes the Zig leaves to per-type `isCompatible`
+// The trait blanket impls in `bun_css::generics` cover refs/containers; this
+// derive handles the *compound* shapes that need per-type `is_compatible`
 // methods:
 //
 //   * structs → AND of every (non-`#[css(skip)]`) field's `.is_compatible(b)`
@@ -495,42 +496,7 @@ fn expand_is_compatible(input: &DeriveInput) -> syn::Result<TokenStream2> {
 fn expand_deep_clone(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let name = &input.ident;
 
-    // Pick the arena lifetime: reuse the type's first lifetime param, or mint
-    // a fresh `'__bump` if it has none.
-    let existing_lt = input
-        .generics
-        .lifetimes()
-        .next()
-        .map(|l| l.lifetime.clone());
-    let bump_lt = existing_lt
-        .clone()
-        .unwrap_or_else(|| Lifetime::new("'__bump", Span::call_site()));
-
-    // Build the impl-side generics (may need an extra lifetime + where-bounds).
-    let mut impl_generics = input.generics.clone();
-    if existing_lt.is_none() {
-        impl_generics.params.insert(
-            0,
-            GenericParam::Lifetime(LifetimeParam::new(bump_lt.clone())),
-        );
-    }
-    {
-        // `T: DeepClone<'bump>` for every type parameter.
-        let ty_params: Vec<_> = input
-            .generics
-            .type_params()
-            .map(|tp| tp.ident.clone())
-            .collect();
-        if !ty_params.is_empty() {
-            let wc = impl_generics.make_where_clause();
-            for ident in ty_params {
-                wc.predicates.push(parse_quote! {
-                    #ident: ::bun_css::generics::DeepClone<#bump_lt>
-                });
-            }
-        }
-    }
-
+    let (bump_lt, impl_generics) = with_arena_trait_bounds(input, &format_ident!("DeepClone"));
     let (impl_g, _, where_g) = impl_generics.split_for_impl();
     let (_, ty_g, _) = input.generics.split_for_impl();
 
@@ -590,19 +556,8 @@ fn expand_deep_clone(input: &DeriveInput) -> syn::Result<TokenStream2> {
 // `DefineEnumProperty` / `DeriveParse` / `DeriveToCss`
 // ════════════════════════════════════════════════════════════════════════════
 //
-// Port of `src/css/css_parser.zig`:
-//
-//   pub fn DefineEnumProperty(comptime T: type) type {
-//       const fields = std.meta.fields(T);
-//       return struct {
-//           pub fn parse(input)  → expectIdent → eqlCaseInsensitiveASCII vs field.name
-//           pub fn toCss(this)   → dest.writeStr(@tagName(this.*))
-//           pub fn eql / hash / deepClone …
-//       };
-//   }
-//
-// Zig's `@tagName` yields the literal field identifier (`@"table-row-group"`),
-// so the CSS keyword is encoded directly in the variant name. Rust variant
+// `DefineEnumProperty`: for a unit-only enum, the CSS keyword is encoded
+// in the variant name. Rust variant
 // names are PascalCase, so the derive maps `TableRowGroup → "table-row-group"`
 // by default and accepts an explicit `#[css(name = "…")]` / `#[css("…")]`
 // override where the kebab-case mapping doesn't round-trip (e.g.
@@ -612,14 +567,12 @@ fn expand_deep_clone(input: &DeriveInput) -> syn::Result<TokenStream2> {
 //   * `impl From<T> for &'static str` — satisfies `EnumProperty: Into<&'static str>`
 //   * `impl bun_css::EnumProperty for T { fn from_ascii_case_insensitive }`
 //   * inherent `T::as_str` / `T::parse` / `T::to_css` so call-sites needn't
-//     import the trait (mirrors Zig's `pub const parse = css_impl.parse;`)
+//     import the trait
 //
-// `Parse` / `ToCss` (port of Zig's `DeriveParse` / `DeriveToCss`) handle
-// `union(enum)`-shaped Rust enums: unit variants serialize as keywords,
-// single-payload tuple variants delegate to the payload's own
-// `parse` / `to_css`. Ordering follows the Zig `generateCode` contract: void
-// and payload variants must each be contiguous; whichever group is declared
-// first is attempted first.
+// `Parse` / `ToCss` handle payload-carrying enums: unit variants serialize as
+// keywords, single-payload tuple variants delegate to the payload's own
+// `parse` / `to_css`. Void and payload variants must each be contiguous;
+// whichever group is declared first is attempted first.
 
 /// Convert a Rust `PascalCase` identifier to a CSS kebab-case keyword.
 /// `TableRowGroup` → `table-row-group`, `RunIn` → `run-in`, `Nowrap` → `nowrap`.
@@ -713,13 +666,11 @@ fn expand_enum_property(input: &DeriveInput) -> syn::Result<TokenStream2> {
         }
         let vname = &v.ident;
         let kw = variant_keyword(vname, &v.attrs);
-        let kw_bytes = syn::LitByteStr::new(kw.as_bytes(), vname.span());
+        // Keys are matched against an ASCII-lowercased copy of the ident, so
+        // store them lowercased; `to_str` keeps the canonical spelling.
+        let kw_bytes = syn::LitByteStr::new(kw.to_ascii_lowercase().as_bytes(), vname.span());
         to_str_arms.push(quote! { #name::#vname => #kw, });
-        from_ident_arms.push(quote! {
-            if __ident.eq_ignore_ascii_case(#kw_bytes) {
-                return ::core::option::Option::Some(#name::#vname);
-            }
-        });
+        from_ident_arms.push(quote! { #kw_bytes => #name::#vname, });
     }
 
     Ok(quote! {
@@ -735,8 +686,12 @@ fn expand_enum_property(input: &DeriveInput) -> syn::Result<TokenStream2> {
         impl ::bun_css::EnumProperty for #name {
             #[inline]
             fn from_ascii_case_insensitive(__ident: &[u8]) -> ::core::option::Option<Self> {
-                #(#from_ident_arms)*
-                ::core::option::Option::None
+                // One lowercase pass plus a `match len` of constant compares,
+                // instead of an `eq_ignore_ascii_case` loop per variant.
+                ::bun_core::comptime_string_map! {
+                    static __KEYWORDS: #name = { #(#from_ident_arms)* };
+                }
+                __KEYWORDS.get_ascii_case_insensitive(__ident).copied()
             }
         }
 
@@ -757,37 +712,36 @@ fn expand_enum_property(input: &DeriveInput) -> syn::Result<TokenStream2> {
             }
         }
         #[automatically_derived]
-        impl ::bun_css::generics::Parse for #name {
+        impl<'__bump> ::bun_css::generics::Parse<'__bump> for #name {
             #[inline]
             fn parse(
-                __input: &mut ::bun_css::css_parser::Parser<'_>,
-            ) -> ::bun_css::Result<Self> {
+                __input: &mut ::bun_css::css_parser::Parser<'_, '__bump>,
+            ) -> ::bun_css::Result<'__bump, Self> {
                 <Self as ::bun_css::EnumProperty>::parse(__input)
             }
         }
         #[automatically_derived]
-        impl ::bun_css::generics::ParseWithOptions for #name {
+        impl<'__bump> ::bun_css::generics::ParseWithOptions<'__bump> for #name {
             #[inline]
             fn parse_with_options(
-                __input: &mut ::bun_css::css_parser::Parser<'_>,
+                __input: &mut ::bun_css::css_parser::Parser<'_, '__bump>,
                 _: &::bun_css::css_parser::ParserOptions,
-            ) -> ::bun_css::Result<Self> {
+            ) -> ::bun_css::Result<'__bump, Self> {
                 <Self as ::bun_css::EnumProperty>::parse(__input)
             }
         }
 
         #[automatically_derived]
-        #[allow(dead_code)]
         impl #name {
-            /// CSS keyword for this variant (Zig: `@tagName`).
+            /// CSS keyword for this variant.
             #[inline]
             pub const fn as_str(&self) -> &'static str {
                 match *self { #(#to_str_arms)* }
             }
             #[inline]
-            pub fn parse(
-                __input: &mut ::bun_css::css_parser::Parser<'_>,
-            ) -> ::bun_css::Result<Self> {
+            pub fn parse<'__bump>(
+                __input: &mut ::bun_css::css_parser::Parser<'_, '__bump>,
+            ) -> ::bun_css::Result<'__bump, Self> {
                 <Self as ::bun_css::EnumProperty>::parse(__input)
             }
             #[inline]
@@ -831,9 +785,8 @@ enum VariantShape<'a> {
         ident: &'a syn::Ident,
         ty: &'a syn::Type,
     },
-    /// `Foo { f1, f2, … }` — inline struct payload. Direct Rust analogue of the
-    /// Zig `union(enum)` arm carrying an anonymous `struct { … __generateToCss }`;
-    /// the printer is the field sequence (see [`gen_field_seq_to_css`]).
+    /// `Foo { f1, f2, … }` — inline struct payload; the printer is the field
+    /// sequence (see [`gen_field_seq_to_css`]).
     NamedFields {
         ident: &'a syn::Ident,
         fields: &'a syn::FieldsNamed,
@@ -895,8 +848,7 @@ fn has_css_flag(attrs: &[Attribute], flag: &str) -> bool {
 /// Emit the `__generateToCss` field-sequence body shared by the struct branch
 /// and named-field enum variants: each field is `to_css`'d in declaration
 /// order, `Option<_>` fields are unwrapped, and a single space is written
-/// between fields (unconditionally — matching the Zig, which does not elide the
-/// separator when an optional field is `None`).
+/// after every field but the last (a `None` field writes neither).
 ///
 /// `access` maps a field ident to the expression that reads it (`self.f` for
 /// a struct, the binding name for a destructured enum variant).
@@ -909,28 +861,28 @@ fn gen_field_seq_to_css<'a>(
     let stmts = fields.enumerate().map(|(j, f)| {
         let fname = f.ident.as_ref().unwrap();
         let slot = access(fname);
-        let body = if is_option_type(&f.ty) {
-            quote! {
-                if let ::core::option::Option::Some(__v) = &#slot {
-                    __v.to_css(__dest)?;
-                }
-            }
-        } else {
-            quote! { #slot.to_css(__dest)?; }
-        };
         let sep = if len > 1 && j != last {
             quote! { __dest.write_char(b' ')?; }
         } else {
             quote! {}
         };
-        quote! { #body #sep }
+        if is_option_type(&f.ty) {
+            quote! {
+                if let ::core::option::Option::Some(__v) = &#slot {
+                    __v.to_css(__dest)?;
+                    #sep
+                }
+            }
+        } else {
+            quote! { #slot.to_css(__dest)?; #sep }
+        }
     });
     quote! { #(#stmts)* }
 }
 
 /// `true` when `ty` is spelled `Option<…>` (any path ending in `Option` with one
 /// generic argument). Used by the struct branch of `expand_derive_to_css` to
-/// mirror Zig's `@typeInfo(field.type) == .optional` unwrap.
+/// unwrap optional fields.
 fn is_option_type(ty: &syn::Type) -> bool {
     let syn::Type::Path(tp) = ty else {
         return false;
@@ -957,16 +909,10 @@ fn expand_derive_to_css(input: &DeriveInput) -> syn::Result<TokenStream2> {
 
     let body = match &input.data {
         // ── Struct branch ──────────────────────────────────────────────────
-        // Port of the `__generateToCss` auto-serializer in Zig's
-        // `DeriveToCss` (`src/css/css_parser.zig:821-843`): for a payload
-        // struct whose Zig original carried `pub fn __generateToCss() void {}`,
-        // the printer is the field sequence, space-separated, with optionals
-        // unwrapped (and the inter-field space emitted unconditionally — that
-        // is what the Zig does, so we do not second-guess it here).
+        // Auto-serializer for a payload struct: the printer is the field
+        // sequence, space-separated, with optionals unwrapped.
         //
-        // The Zig dispatched this from inside the *enum*'s `toCss` via
-        // `@typeInfo` reflection on the payload type. Rust proc-macros cannot
-        // see through a type name, so the equivalent is deriving `ToCss`
+        // Proc-macros cannot see through a type name, so `ToCss` is derived
         // directly on the payload struct; the enum arm's
         // `__inner.to_css(__dest)` then resolves to this generated impl.
         Data::Struct(s) => {
@@ -978,8 +924,8 @@ fn expand_derive_to_css(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 ));
             };
             // `#[css(generate_to_css)]` is accepted (and recommended) as an
-            // explicit opt-in marker mirroring Zig's `pub fn __generateToCss()`,
-            // but the behaviour is identical with or without it — deriving
+            // explicit opt-in marker, but the behaviour is identical with or
+            // without it — deriving
             // `ToCss` on a named-field struct always emits the field-sequence
             // printer. The flag exists so the port can record intent at the
             // declaration site without a doc-comment.
@@ -995,10 +941,10 @@ fn expand_derive_to_css(input: &DeriveInput) -> syn::Result<TokenStream2> {
                     quote! { #name::#ident => __dest.write_str(#kw), }
                 }
                 VariantShape::Payload { ident, .. } => {
-                    // The payload type is opaque to a proc-macro, so we delegate. If
-                    // the payload is a ported "anonymous struct" (Zig
-                    // `__generateToCss`), give it `#[derive(ToCss)]` — the struct
-                    // branch above generates the matching field-sequence printer.
+                    // The payload type is opaque to a proc-macro, so we delegate.
+                    // If the payload is a field-sequence struct, give it
+                    // `#[derive(ToCss)]` — the struct branch above generates the
+                    // matching printer.
                     quote! { #name::#ident(__inner) => __inner.to_css(__dest), }
                 }
                 VariantShape::NamedFields { ident, fields } => {
@@ -1049,7 +995,6 @@ fn expand_derive_to_css(input: &DeriveInput) -> syn::Result<TokenStream2> {
         }
 
         #[automatically_derived]
-        #[allow(dead_code)]
         impl #impl_g #name #ty_g #where_g {
             #[inline]
             pub fn to_css(
@@ -1072,11 +1017,11 @@ fn expand_derive_parse(input: &DeriveInput) -> syn::Result<TokenStream2> {
     };
     let shapes = classify(data)?;
     let (_, ty_g, _) = input.generics.split_for_impl();
+    let (bump_lt, bounded) = with_arena_trait_bounds(input, &format_ident!("Parse"));
 
-    // Zig `DeriveParse` requires void variants and payload variants to each be
-    // contiguous, and tries them in declaration-block order. We honour the same
-    // contract: split into the two contiguous groups and emit whichever is
-    // declared first, first.
+    // Void variants and payload variants must each be contiguous, and are
+    // tried in declaration-block order: split into the two contiguous groups
+    // and emit whichever is declared first, first.
     let mut units: Vec<(&syn::Ident, String)> = Vec::new();
     let mut payloads: Vec<(&syn::Ident, &syn::Type)> = Vec::new();
     let units_first = matches!(shapes.first(), Some(VariantShape::Unit { .. }));
@@ -1085,12 +1030,10 @@ fn expand_derive_parse(input: &DeriveInput) -> syn::Result<TokenStream2> {
             VariantShape::Unit { ident, keyword } => units.push((ident, keyword.clone())),
             VariantShape::Payload { ident, ty } => payloads.push((ident, ty)),
             VariantShape::NamedFields { ident, .. } => {
-                // Zig `DeriveParse` only dispatches on void variants and
-                // payload types that themselves expose `parse`; the inline
-                // `__generateToCss` structs in align.zig each hand-write
-                // `parse`. The Rust port lifts those into named structs with a
-                // `parse` inherent and wraps them in a single-field tuple
-                // variant, so this arm is unreachable for any faithful port.
+                // The derive only dispatches on void variants and payload
+                // types that themselves expose `parse`; inline named-field
+                // payloads are lifted into named structs with a `parse`
+                // inherent and wrapped in a single-field tuple variant.
                 return Err(syn::Error::new_spanned(
                     ident,
                     "#[derive(Parse)] does not support named-field variants; lift the \
@@ -1104,8 +1047,7 @@ fn expand_derive_parse(input: &DeriveInput) -> syn::Result<TokenStream2> {
     // Build the unit-variant matcher as a closure body. When this is the *last*
     // attempted group it is invoked directly (its error propagates); when a
     // payload group follows, it is wrapped in `try_parse` so the cursor rewinds
-    // on no-match (Zig: `input.tryParse(Parser.expectIdent, .{})` then
-    // `input.reset(&state)`).
+    // on no-match.
     let unit_matcher = {
         let arms = units.iter().map(|(ident, kw)| {
             let kw = syn::LitByteStr::new(kw.as_bytes(), ident.span());
@@ -1116,24 +1058,21 @@ fn expand_derive_parse(input: &DeriveInput) -> syn::Result<TokenStream2> {
             }
         });
         quote! {
-            |__p: &mut ::bun_css::css_parser::Parser<'_>| -> ::bun_css::Result<Self> {
+            |__p: &mut ::bun_css::css_parser::Parser<'_, #bump_lt>|
+             -> ::bun_css::Result<#bump_lt, Self> {
                 let __loc = __p.current_source_location();
                 let __id = __p.expect_ident()?;
                 #(#arms)*
                 ::core::result::Result::Err(
-                    __loc.new_unexpected_token_error(::bun_css::Token::Ident(
-                        // SAFETY: `__id` is a sub-slice of the parser's source
-                        // buffer (see `enum_property_util::parse`).
-                        unsafe { ::bun_css::css_parser::src_str(__id) },
-                    )),
+                    __loc.new_unexpected_token_error(::bun_css::Token::Ident(__id)),
                 )
             }
         }
     };
 
     // Payload block builder. `terminal` controls whether the *last* payload
-    // propagates its error (Zig: `i == last_payload_index && last > void_index`)
-    // or is `try_parse`d like the others so a following unit block can run.
+    // propagates its error or is `try_parse`d like the others so a following
+    // unit block can run.
     let payload_block = |terminal: bool| -> TokenStream2 {
         if payloads.is_empty() {
             return quote! {};
@@ -1193,21 +1132,20 @@ fn expand_derive_parse(input: &DeriveInput) -> syn::Result<TokenStream2> {
         }
     };
 
-    // Emit the body in the **trait** impl so `css::generic::parse[_with_options]`
-    // (bounded on `T: generics::Parse[WithOptions]`) resolves. An inherent
+    // Emit the body in the **trait** impl so `css::generic::parse_with_options`
+    // (bounded on `T: generics::ParseWithOptions`) resolves. An inherent
     // `parse` is kept as a thin forwarder for call sites that don't import the
-    // trait. `ParseWithOptions` ignores options (Zig fallthrough) — types that
+    // trait. `ParseWithOptions` ignores options — types that
     // genuinely consume options hand-write their own impl instead of deriving.
-    let bounded = with_trait_bounds(input, &quote!(::bun_css::generics::Parse));
     let (b_impl_g, _, b_where_g) = bounded.split_for_impl();
 
     Ok(quote! {
         #[automatically_derived]
-        impl #b_impl_g ::bun_css::generics::Parse for #name #ty_g #b_where_g {
+        impl #b_impl_g ::bun_css::generics::Parse<#bump_lt> for #name #ty_g #b_where_g {
             #[allow(unreachable_code)]
             fn parse(
-                __input: &mut ::bun_css::css_parser::Parser<'_>,
-            ) -> ::bun_css::Result<Self> {
+                __input: &mut ::bun_css::css_parser::Parser<'_, #bump_lt>,
+            ) -> ::bun_css::Result<#bump_lt, Self> {
                 #[allow(unused_imports)]
                 use ::bun_css::generics::Parse as _;
                 #body
@@ -1215,23 +1153,22 @@ fn expand_derive_parse(input: &DeriveInput) -> syn::Result<TokenStream2> {
         }
 
         #[automatically_derived]
-        impl #b_impl_g ::bun_css::generics::ParseWithOptions for #name #ty_g #b_where_g {
+        impl #b_impl_g ::bun_css::generics::ParseWithOptions<#bump_lt> for #name #ty_g #b_where_g {
             #[inline]
             fn parse_with_options(
-                __input: &mut ::bun_css::css_parser::Parser<'_>,
+                __input: &mut ::bun_css::css_parser::Parser<'_, #bump_lt>,
                 _: &::bun_css::css_parser::ParserOptions,
-            ) -> ::bun_css::Result<Self> {
+            ) -> ::bun_css::Result<#bump_lt, Self> {
                 <Self as ::bun_css::generics::Parse>::parse(__input)
             }
         }
 
         #[automatically_derived]
-        #[allow(dead_code)]
         impl #b_impl_g #name #ty_g #b_where_g {
             #[inline]
             pub fn parse(
-                __input: &mut ::bun_css::css_parser::Parser<'_>,
-            ) -> ::bun_css::Result<Self> {
+                __input: &mut ::bun_css::css_parser::Parser<'_, #bump_lt>,
+            ) -> ::bun_css::Result<#bump_lt, Self> {
                 <Self as ::bun_css::generics::Parse>::parse(__input)
             }
         }

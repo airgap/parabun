@@ -2,27 +2,22 @@ pub(crate) struct BufferVectorized;
 
 mod _impl {
     use super::*;
-    #[cfg(target_os = "macos")]
-    use core::ffi::c_void;
 
     use crate::node::Encoding;
     use crate::webcore::encoding::{self as encoder, dispatch_encoding};
-    use bun_core::ZigString;
+    use bun_core::EncodedSlice;
 
     impl BufferVectorized {
         /// # Safety
-        /// `str` must point to a valid `ZigString` and `buf_ptr` must point to a writable
-        /// buffer of at least `fill_length` bytes.
+        /// `buf_ptr` must point to `fill_length` writable bytes that do not overlap `str`'s.
         #[unsafe(export_name = "Bun__Buffer_fill")]
         pub(crate) unsafe extern "C" fn fill(
-            str: *const ZigString,
+            str: &EncodedSlice,
             buf_ptr: *mut u8,
             fill_length: usize,
             encoding: Encoding,
         ) -> bool {
-            // SAFETY: caller (C++) passes a valid ZigString pointer.
-            let str = unsafe { &*str };
-            if str.len == 0 {
+            if str.is_empty() {
                 return true;
             }
 
@@ -39,36 +34,28 @@ mod _impl {
                 encoding
             };
 
-            // PORT NOTE: encoder::write_u8/write_u16 take the encoding as a const-generic
+            // encoder::write_u8/write_u16 take the encoding as a const-generic
             // `u8` (stable-Rust workaround for `adt_const_params`) — `dispatch_encoding!`
             // expands the runtime `encoding` into nine monomorphized arms.
-            // SAFETY: `s` and `buf` are valid slices derived above; the source/destination
-            // pointers and lengths passed to the encoder are exactly those slice bounds.
-            let result = if str.is_16_bit() {
-                let s = str.utf16_slice_aligned();
+            // `ALLOW_PARTIAL_WRITE = true`: Node's `Fill` (node_buffer.cc) copies
+            // `min(encodedLength, fillLength)` raw bytes of the encoding, so the
+            // repeat loop below always doubles a seed equal to the full encoding.
+            let result = if str.is_16bit() {
+                let s = str.utf16_slice();
                 dispatch_encoding!(encoding, {
-                    // SAFETY: caller (`extern "C"` fill) guarantees `s`/`buf` are valid disjoint buffers per the Buffer.fill contract.
-                    Encoding::Ucs2 => unsafe { encoder::write_u16::<{ Encoding::Utf16le as u8 }, true>(
-                        s.as_ptr(), s.len(), buf.as_mut_ptr(), buf.len(),
-                    ) },
-                // SAFETY: caller (`extern "C"` fill) guarantees `s`/`buf` are valid disjoint buffers per the Buffer.fill contract.
-                }, |E| unsafe { encoder::write_u16::<E, true>(s.as_ptr(), s.len(), buf.as_mut_ptr(), buf.len()) })
+                    Encoding::Ucs2 => encoder::write_u16::<{ Encoding::Utf16le as u8 }, true>(s, buf),
+                }, |E| encoder::write_u16::<E, true>(s, buf))
             } else {
                 let s = str.slice();
                 dispatch_encoding!(encoding, {
-                    // SAFETY: caller (`extern "C"` fill) guarantees `s`/`buf` are valid disjoint buffers per the Buffer.fill contract.
-                    Encoding::Ucs2 => unsafe { encoder::write_u8::<{ Encoding::Utf16le as u8 }>(
-                        s.as_ptr(), s.len(), buf.as_mut_ptr(), buf.len(),
-                    ) },
-                // SAFETY: caller (`extern "C"` fill) guarantees `s`/`buf` are valid disjoint buffers per the Buffer.fill contract.
-                }, |E| unsafe { encoder::write_u8::<E>(s.as_ptr(), s.len(), buf.as_mut_ptr(), buf.len()) })
+                    Encoding::Ucs2 => encoder::write_u8::<{ Encoding::Utf16le as u8 }, true>(s, buf),
+                }, |E| encoder::write_u8::<E, true>(s, buf))
             };
-            // Zig writeU8/writeU16 return `!usize`; Rust port returns `Result<usize, _>` so `written` is already usize.
             let Ok(written) = result else {
                 return false;
             };
 
-            if written == 0 && str.len > 0 {
+            if written == 0 && !str.is_empty() {
                 return false;
             }
 
@@ -81,50 +68,24 @@ mod _impl {
                 }
                 #[cfg(target_os = "macos")]
                 4 => {
-                    let (pattern, rest) = buf.split_at_mut(4);
-                    // SAFETY: macOS libc memset_pattern4; pattern is 4 bytes, rest is the remaining buffer.
-                    unsafe {
-                        bun_sys::c::memset_pattern4(
-                            rest.as_mut_ptr().cast::<c_void>(),
-                            pattern.as_ptr().cast::<c_void>(),
-                            rest.len(),
-                        );
-                    }
+                    bun_sys::c::memset_pattern::<4>(buf);
                     return true;
                 }
                 #[cfg(target_os = "macos")]
                 8 => {
-                    let (pattern, rest) = buf.split_at_mut(8);
-                    // SAFETY: macOS libc memset_pattern8; pattern is 8 bytes, rest is the remaining buffer.
-                    unsafe {
-                        bun_sys::c::memset_pattern8(
-                            rest.as_mut_ptr().cast::<c_void>(),
-                            pattern.as_ptr().cast::<c_void>(),
-                            rest.len(),
-                        );
-                    }
+                    bun_sys::c::memset_pattern::<8>(buf);
                     return true;
                 }
                 #[cfg(target_os = "macos")]
                 16 => {
-                    let (pattern, rest) = buf.split_at_mut(16);
-                    // SAFETY: macOS libc memset_pattern16; pattern is 16 bytes, rest is the remaining buffer.
-                    unsafe {
-                        bun_sys::c::memset_pattern16(
-                            rest.as_mut_ptr().cast::<c_void>(),
-                            pattern.as_ptr().cast::<c_void>(),
-                            rest.len(),
-                        );
-                    }
+                    bun_sys::c::memset_pattern::<16>(buf);
                     return true;
                 }
                 _ => {}
             }
 
-            // PORT NOTE: reshaped for borrowck — Zig grew two slices (`contents`, `buf`) into the
-            // same underlying buffer and mutated `contents.len` in place. Here we track offsets
-            // and use copy_within (src/dst share `buf`).
-            // PERF(port): was memcpy (non-overlapping) — profile if memmove-vs-memcpy matters here.
+            // `contents` and the fill destination share the same underlying buffer,
+            // so track offsets and use copy_within (src/dst overlap within `buf`).
             let mut contents_len = written;
             let mut buf_offset = written;
 
@@ -143,5 +104,3 @@ mod _impl {
         }
     }
 } // mod _impl
-
-// ported from: src/runtime/node/buffer.zig

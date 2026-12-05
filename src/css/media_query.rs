@@ -1,6 +1,4 @@
 //! CSS [media queries](https://drafts.csswg.org/mediaqueries/).
-//!
-//! Ported from `src/css/media_query.zig`.
 
 use crate as css;
 use crate::css_properties::custom::EnvironmentVariable;
@@ -8,15 +6,7 @@ use crate::css_values::ident::{DashedIdent, Ident};
 use crate::{Parser, PrintErr, Printer, Result};
 use bun_alloc::ArenaPtr;
 
-pub use crate::Error;
-
-// TODO(port): the CSS crate borrows strings from parser input with lifetime `'i`
-// (matching lightningcss). This module avoids struct lifetime params; consider
-// threading `'i` through `MediaType::Custom`, `Ident`, `DashedIdent`, etc.
-
 // ───────────────────────── value-type imports ─────────────────────────
-// Real `values/` payloads — the calc lattice has un-gated, so the local
-// stand-ins are gone and `MediaFeatureValue` carries the canonical types.
 use crate::css_values::length::Length;
 use crate::css_values::number::{CSSIntegerFns, CSSNumberFns};
 use crate::css_values::ratio::Ratio;
@@ -26,32 +16,27 @@ type CSSInteger = i32;
 
 // ───────────────────────── QueryCondition trait ─────────────────────────
 // Implementors: MediaCondition, StyleQuery, ContainerCondition.
-// NOT SupportsCondition — its variant set {Not, And(Vec), Or(Vec), Declaration,
-// Selector, Unknown} and its `needs_parens(&Self)` / `b" not "` contract are
-// structurally different and must stay hand-rolled.
 //
-// `deep_clone` is intentionally NOT on this trait. The Zig precedent is ONE
-// reflective `css.implementDeepClone` (generics.zig); the Rust equivalent is
+// `deep_clone` is intentionally NOT on this trait. The single mechanism is
 // `#[derive(DeepClone)]` (generics.rs). The hand-expansions in callers exist
 // only because of derive blockers — fix the derive, not the trait.
 
-/// Trait modeling Zig's `ValidQueryCondition` comptime interface check.
 /// Any type that can appear as a node in a query-condition tree.
-pub trait QueryCondition: Sized + ToCss {
+pub trait QueryCondition<'bump>: Sized + ToCss {
     /// Leaf payload: `QueryFeature<_>` for media/container, `Property` for
     /// `StyleQuery`.
     type Feature;
 
-    fn parse_feature(input: &mut Parser) -> Result<Self>;
+    fn parse_feature(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self>;
     /// `parse_feature` with `ParserOptions` threaded — needed for the
     /// `env()` arm of `MediaFeatureValue::parse_unknown`. Default impl
     /// drops `options` so out-of-tree implementors (e.g.
     /// `rules::container::{ContainerCondition,StyleQuery}`) keep compiling
     /// until they opt in.
     fn parse_feature_with_options(
-        input: &mut Parser,
+        input: &mut Parser<'_, 'bump>,
         _options: &css::ParserOptions,
-    ) -> Result<Self> {
+    ) -> Result<'bump, Self> {
         Self::parse_feature(input)
     }
     // Mutually-defaulting pairs: override exactly one of each.
@@ -61,7 +46,7 @@ pub trait QueryCondition: Sized + ToCss {
     fn create_negation(condition: Box<Self>) -> Self {
         Self::create_negation_in(*condition, ArenaPtr::global())
     }
-    fn create_negation_in(condition: Self, _alloc: ArenaPtr) -> Self {
+    fn create_negation_in(condition: Self, _alloc: ArenaPtr<'bump>) -> Self {
         Self::create_negation(Box::new(condition))
     }
     fn create_operation(operator: Operator, conditions: Vec<Self>) -> Self {
@@ -69,17 +54,17 @@ pub trait QueryCondition: Sized + ToCss {
         v.extend(conditions);
         Self::create_operation_in(operator, v)
     }
-    fn create_operation_in(operator: Operator, conditions: Vec<Self, ArenaPtr>) -> Self {
+    fn create_operation_in(operator: Operator, conditions: Vec<Self, ArenaPtr<'bump>>) -> Self {
         let mut v = Vec::with_capacity(conditions.len());
         v.extend(conditions);
         Self::create_operation(operator, v)
     }
-    fn parse_style_query(input: &mut Parser) -> Result<Self>;
+    fn parse_style_query(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self>;
     /// See `parse_feature_with_options` — same default-forward rationale.
     fn parse_style_query_with_options(
-        input: &mut Parser,
+        input: &mut Parser<'_, 'bump>,
         _options: &css::ParserOptions,
-    ) -> Result<Self> {
+    ) -> Result<'bump, Self> {
         Self::parse_style_query(input)
     }
     fn needs_parens(
@@ -88,13 +73,16 @@ pub trait QueryCondition: Sized + ToCss {
         targets: &css::targets::Targets,
     ) -> bool;
 
+    /// Makes a `<general-enclosed>` condition from its source text. `None`: no such variant.
+    const GENERAL_ENCLOSED: Option<fn(&'bump [u8]) -> Self> = None;
+
     // ─── variant-walk accessors (drive `condition_to_css`) ───
     fn as_feature(&self) -> Option<&Self::Feature>;
     fn as_not(&self) -> Option<&Self>;
     fn as_operation(&self) -> Option<(Operator, &[Self])>;
 
     /// Serialize the leaf feature. Not defaulted: `Property::to_css` takes an
-    /// extra `is_custom_property` flag, and `QueryFeature::to_css` is inherent
+    /// extra `important` flag, and `QueryFeature::to_css` is inherent
     /// (not the `ToCss` trait), so callers must spell the dispatch.
     fn feature_to_css(f: &Self::Feature, dest: &mut Printer) -> core::result::Result<(), PrintErr>;
 
@@ -132,12 +120,12 @@ pub use crate::generics::ToCss;
 
 /// A [media query list](https://drafts.csswg.org/mediaqueries/#mq-list).
 #[derive(Debug, Clone, PartialEq)]
-pub struct MediaList {
+pub struct MediaList<'bump> {
     /// The list of media queries.
-    pub media_queries: Vec<MediaQuery, ArenaPtr>,
+    pub media_queries: Vec<MediaQuery<'bump>, ArenaPtr<'bump>>,
 }
 
-impl Default for MediaList {
+impl Default for MediaList<'_> {
     fn default() -> Self {
         Self {
             media_queries: Vec::new_in(ArenaPtr::global()),
@@ -147,13 +135,13 @@ impl Default for MediaList {
 
 /// A [media query](https://drafts.csswg.org/mediaqueries/#media).
 #[derive(Debug, Clone, PartialEq)]
-pub struct MediaQuery {
+pub struct MediaQuery<'bump> {
     /// The qualifier (`not` / `only`).
-    pub qualifier: Option<Qualifier>,
+    pub(crate) qualifier: Option<Qualifier>,
     /// The media type (`screen`, `print`, `all`, ...).
-    pub media_type: MediaType,
+    pub(crate) media_type: MediaType<'bump>,
     /// The media condition.
-    pub condition: Option<MediaCondition>,
+    pub(crate) condition: Option<MediaCondition<'bump>>,
 }
 
 /// `not` / `and` / `or` boolean combiner.
@@ -171,9 +159,8 @@ pub enum Qualifier {
 }
 
 /// A [media type](https://drafts.csswg.org/mediaqueries/#media-types).
-// Copy: bitwise OK — `Custom` borrows arena-owned parser input (non-owning).
-#[derive(Debug, Copy, Clone)]
-pub enum MediaType {
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum MediaType<'bump> {
     /// `all` (default).
     All,
     /// `print`.
@@ -181,29 +168,10 @@ pub enum MediaType {
     /// `screen`.
     Screen,
     /// An unknown / deprecated / custom media type.
-    // TODO(port): arena lifetime — Zig borrowed parser input.
-    Custom(*const [u8]),
-}
-
-// PORT NOTE: hand-rolled — derived PartialEq on `*const [u8]` compares
-// address+len, not byte content. Spec `MediaType.eql` compares slice bytes
-// (via `css.implementEql`); adjacent-@media merging (rules.zig) depends on
-// content equality across distinct arena offsets.
-impl PartialEq for MediaType {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::All, Self::All) => true,
-            (Self::Print, Self::Print) => true,
-            (Self::Screen, Self::Screen) => true,
-            // SAFETY: arena-owned slices valid for the MediaList lifetime.
-            (Self::Custom(a), Self::Custom(b)) => unsafe { **a == **b },
-            _ => false,
-        }
-    }
+    Custom(&'bump [u8]),
 }
 
 // Flags for `parse_query_condition`.
-// PORT NOTE: Zig `packed struct(u8)` with two bool fields → bitflags!
 bitflags::bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct QueryConditionFlags: u8 {
@@ -211,16 +179,18 @@ bitflags::bitflags! {
         const ALLOW_OR = 1 << 0;
         /// Whether to allow style container queries.
         const ALLOW_STYLE = 1 << 1;
+        /// Whether the condition is in a `( .. )` block, where an unknown function is not one.
+        const IN_PARENS = 1 << 2;
     }
 }
 
 impl QueryConditionFlags {
     #[inline]
-    pub(crate) fn allow_or(self) -> bool {
+    fn allow_or(self) -> bool {
         self.contains(Self::ALLOW_OR)
     }
     #[inline]
-    pub(crate) fn allow_style(self) -> bool {
+    fn allow_style(self) -> bool {
         self.contains(Self::ALLOW_STYLE)
     }
 }
@@ -229,76 +199,66 @@ impl QueryConditionFlags {
 
 /// Represents a media condition. Implements `QueryCondition`.
 #[derive(Debug, Clone, PartialEq)]
-pub enum MediaCondition {
-    Feature(Box<MediaFeature, ArenaPtr>),
-    Not(Box<MediaCondition, ArenaPtr>),
+pub enum MediaCondition<'bump> {
+    Feature(Box<MediaFeature<'bump>, ArenaPtr<'bump>>),
+    Not(Box<MediaCondition<'bump>, ArenaPtr<'bump>>),
     Operation {
         operator: Operator,
-        conditions: Vec<MediaCondition, ArenaPtr>,
+        conditions: Vec<MediaCondition<'bump>, ArenaPtr<'bump>>,
     },
+    /// `<general-enclosed>`, as its source text.
+    Unknown(&'bump [u8]),
 }
 
 // ───────────────────────── QueryFeature / MediaFeature ─────────────────────────
 
 /// `MediaFeature` is the media-query specialization of the generic
 /// `QueryFeature` (also used by `@container`).
-pub(crate) type MediaFeature = QueryFeature<MediaFeatureId>;
+pub(crate) type MediaFeature<'bump> = QueryFeature<'bump, MediaFeatureId>;
 
 /// A media feature name (either a known `MediaFeatureId` or a custom/unknown ident).
-#[derive(Debug, Clone)]
-pub enum MediaFeatureName<FeatureId: FeatureIdTrait> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaFeatureName<'bump, FeatureId: FeatureIdTrait> {
     /// A standard known feature.
     Standard(FeatureId),
     /// A `--custom` feature (custom-media).
-    Custom(DashedIdent),
+    Custom(DashedIdent<'bump>),
     /// An unrecognized feature name.
-    Unknown(Ident),
-}
-
-// PORT NOTE: `eql` was hand-written byte compare on the ident slices; data-only
-// PartialEq derived once `Ident`/`DashedIdent` gain `PartialEq` (values/ un-gate).
-impl<FeatureId: FeatureIdTrait> PartialEq for MediaFeatureName<FeatureId> {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Standard(a), Self::Standard(b)) => a == b,
-            (Self::Custom(a), Self::Custom(b)) => a.v() == b.v(),
-            // SAFETY: arena-owned slices valid for the MediaList lifetime.
-            (Self::Unknown(a), Self::Unknown(b)) => unsafe { *a.v == *b.v },
-            _ => false,
-        }
-    }
+    Unknown(Ident<'bump>),
 }
 
 /// A `(name: value)` / `(name)` / `(name > value)` / `(a < name < b)` query feature.
 #[derive(Debug, Clone, PartialEq)]
-pub enum QueryFeature<FeatureId: FeatureIdTrait> {
+pub enum QueryFeature<'bump, FeatureId: FeatureIdTrait> {
     /// A plain media feature, e.g. `(min-width: 240px)`.
     Plain {
-        name: MediaFeatureName<FeatureId>,
-        value: MediaFeatureValue,
+        name: MediaFeatureName<'bump, FeatureId>,
+        value: MediaFeatureValue<'bump>,
     },
     /// A boolean feature, e.g. `(hover)`.
-    Boolean { name: MediaFeatureName<FeatureId> },
+    Boolean {
+        name: MediaFeatureName<'bump, FeatureId>,
+    },
     /// A range, e.g. `(width > 240px)`.
     Range {
-        name: MediaFeatureName<FeatureId>,
+        name: MediaFeatureName<'bump, FeatureId>,
         operator: MediaFeatureComparison,
-        value: MediaFeatureValue,
+        value: MediaFeatureValue<'bump>,
     },
     /// An interval, e.g. `(120px < width < 240px)`.
     Interval {
-        name: MediaFeatureName<FeatureId>,
-        start: MediaFeatureValue,
+        name: MediaFeatureName<'bump, FeatureId>,
+        start: MediaFeatureValue<'bump>,
         start_operator: MediaFeatureComparison,
-        end: MediaFeatureValue,
+        end: MediaFeatureValue<'bump>,
         end_operator: MediaFeatureComparison,
     },
 }
 
 /// Comparison operator in a range media feature.
-// PORT NOTE: discriminants are power-of-two bitflags — Zig media_query.zig
-// bitwise-ORs `@intFromEnum(start_operator) | @intFromEnum(end_operator)` to
-// validate interval operator pairs. Do NOT use implicit 0..=4.
+// Discriminants are power-of-two bitflags — interval-operator-pair
+// validation bitwise-ORs the start/end operator discriminants.
+// Do NOT use implicit 0..=4.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::IntoStaticStr)]
 pub enum MediaFeatureComparison {
@@ -315,11 +275,11 @@ pub enum MediaFeatureComparison {
 }
 
 /// [media feature value](https://drafts.csswg.org/mediaqueries/#typedef-mf-value).
-// PORT NOTE: `Debug` hand-rolled below — `Length` (calc tree) does not derive
+// `Debug` hand-rolled below — `Length` (calc tree) does not derive
 // `Debug`, but the `MediaCondition`/`QueryFeature` chain wants it for
 // diagnostics.
 #[derive(Clone)]
-pub enum MediaFeatureValue {
+pub enum MediaFeatureValue<'bump> {
     /// A length value.
     Length(Length),
     /// A number value.
@@ -333,12 +293,12 @@ pub enum MediaFeatureValue {
     /// A ratio.
     Ratio(Ratio),
     /// An identifier.
-    Ident(Ident),
+    Ident(Ident<'bump>),
     /// An environment variable reference.
-    Env(EnvironmentVariable),
+    Env(EnvironmentVariable<'bump>),
 }
 
-impl core::fmt::Debug for MediaFeatureValue {
+impl core::fmt::Debug for MediaFeatureValue<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         // Minimal — `Length` lacks `Debug`; emit the variant tag only.
         use MediaFeatureValue as V;
@@ -355,9 +315,9 @@ impl core::fmt::Debug for MediaFeatureValue {
     }
 }
 
-// PORT NOTE: derive(PartialEq) blocked on `Ident`/`EnvironmentVariable` lacking
-// std `PartialEq`; hand-roll all arms (Zig: `css.implementEql`).
-impl PartialEq for MediaFeatureValue {
+// derive(PartialEq) blocked on `EnvironmentVariable` lacking
+// std `PartialEq`; hand-roll all arms.
+impl PartialEq for MediaFeatureValue<'_> {
     fn eq(&self, other: &Self) -> bool {
         use MediaFeatureValue as V;
         match (self, other) {
@@ -367,9 +327,8 @@ impl PartialEq for MediaFeatureValue {
             (V::Boolean(a), V::Boolean(b)) => a == b,
             (V::Resolution(a), V::Resolution(b)) => a == b,
             (V::Ratio(a), V::Ratio(b)) => a == b,
-            (V::Ident(a), V::Ident(b)) => a.v() == b.v(),
-            // Zig: `css.implementEql` recurses into `EnvironmentVariable.eql` —
-            // ported via the `CssEql` derive on `EnvironmentVariable`
+            (V::Ident(a), V::Ident(b)) => a == b,
+            // `CssEql` derive on `EnvironmentVariable`
             // (name + indices + fallback structural equality).
             (V::Env(a), V::Env(b)) => {
                 use crate::generics::CssEql as _;
@@ -402,8 +361,7 @@ pub enum MediaFeatureType {
 }
 
 impl MediaFeatureType {
-    /// Zig: `MediaFeatureType.allowsRanges`.
-    pub fn allows_ranges(self) -> bool {
+    pub(crate) fn allows_ranges(self) -> bool {
         use MediaFeatureType as T;
         matches!(
             self,
@@ -412,8 +370,7 @@ impl MediaFeatureType {
     }
 }
 
-/// Trait modeling Zig's `MediaFeatureId`-shape comptime interface for the
-/// generic `QueryFeature<FeatureId>`.
+/// Feature-id interface for the generic `QueryFeature<FeatureId>`.
 pub trait FeatureIdTrait: Copy + PartialEq + Eq {
     fn value_type(&self) -> MediaFeatureType;
     fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr>;
@@ -554,8 +511,7 @@ pub enum MediaFeatureId {
 }
 
 impl MediaFeatureId {
-    // Zig: `pub const valueType = css.DeriveValueType(@This(), ValueTypeMap).valueType;`
-    pub(crate) fn value_type(self) -> MediaFeatureType {
+    fn value_type(self) -> MediaFeatureType {
         use MediaFeatureId::*;
         use MediaFeatureType as T;
         match self {
@@ -602,8 +558,8 @@ impl FeatureIdTrait for MediaFeatureId {
         MediaFeatureId::value_type(*self)
     }
     fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        // Zig: `css.DefineEnumProperty(@This()).toCss` — emits the lowercase
-        // tag name. `strum::IntoStaticStr` already carries those strings.
+        // Emits the lowercase tag name. `strum::IntoStaticStr` already
+        // carries those strings.
         dest.write_str(<&'static str>::from(*self))
     }
     fn to_css_with_prefix(
@@ -612,8 +568,8 @@ impl FeatureIdTrait for MediaFeatureId {
         dest: &mut Printer,
     ) -> core::result::Result<(), PrintErr> {
         match self {
-            // Zig: `-webkit-{s}device-pixel-ratio` — webkit places the
-            // min/max prefix between the vendor prefix and the feature name.
+            // webkit places the min/max prefix between the vendor prefix
+            // and the feature name.
             MediaFeatureId::WebkitDevicePixelRatio => {
                 dest.write_str("-webkit-")?;
                 dest.write_str(prefix)?;
@@ -626,8 +582,8 @@ impl FeatureIdTrait for MediaFeatureId {
         }
     }
     fn from_str(s: &[u8]) -> Option<Self> {
-        // Zig: `css.DefineEnumProperty(@This()).parse` — case-insensitive
-        // ASCII tag-name table. No dependency on the gated `values/` lattice.
+        // Case-insensitive ASCII tag-name table. No dependency on the gated
+        // `values/` lattice.
         use MediaFeatureId::*;
         crate::match_ignore_ascii_case! { s, {
             b"width" => Some(Width),
@@ -676,43 +632,36 @@ impl FeatureIdTrait for MediaFeatureId {
 
 // ───────────────────────── to_css / matching ─────────────────────────
 
-impl MediaList {
+impl MediaList<'_> {
     /// Returns whether the media query list always matches.
-    pub fn always_matches(&self) -> bool {
+    pub(crate) fn always_matches(&self) -> bool {
         // If the media list is empty, it always matches.
         self.media_queries.is_empty() || self.media_queries.iter().all(MediaQuery::always_matches)
     }
 
     /// Returns whether the media query list never matches.
-    pub fn never_matches(&self) -> bool {
+    pub(crate) fn never_matches(&self) -> bool {
         !self.media_queries.is_empty() && self.media_queries.iter().all(MediaQuery::never_matches)
     }
 
     pub fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
         if self.media_queries.is_empty() {
-            return dest.write_str("not all");
+            return dest.write_str("all");
         }
         dest.write_comma_separated(&self.media_queries, |d, q| q.to_css(d))
     }
 }
 
-impl crate::generic::ToCss for MediaList {
-    #[inline]
-    fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        MediaList::to_css(self, dest)
-    }
-}
-
-impl MediaQuery {
+impl MediaQuery<'_> {
     /// Returns whether the media query is guaranteed to always match.
-    pub fn always_matches(&self) -> bool {
+    pub(crate) fn always_matches(&self) -> bool {
         self.qualifier.is_none()
             && matches!(self.media_type, MediaType::All)
             && self.condition.is_none()
     }
 
     /// Returns whether the media query is guaranteed to never match.
-    pub fn never_matches(&self) -> bool {
+    pub(crate) fn never_matches(&self) -> bool {
         matches!(self.qualifier, Some(Qualifier::Not))
             && matches!(self.media_type, MediaType::All)
             && self.condition.is_none()
@@ -738,8 +687,7 @@ impl MediaQuery {
             MediaType::Print => dest.write_str("print")?,
             MediaType::Screen => dest.write_str("screen")?,
             MediaType::Custom(desc) => {
-                // SAFETY: arena-owned slice valid for the MediaList lifetime.
-                dest.write_str(unsafe { crate::arena_str(*desc) })?;
+                dest.serialize_identifier(desc)?;
             }
         }
 
@@ -762,9 +710,9 @@ impl MediaQuery {
     }
 }
 
-/// Zig: `toCssWithParensIfNeeded` — wraps `v.to_css()` in parentheses when the
+/// Wraps `v.to_css()` in parentheses when the
 /// caller's grammar position requires it.
-pub(crate) fn to_css_with_parens_if_needed<T: ToCss + ?Sized>(
+fn to_css_with_parens_if_needed<T: ToCss + ?Sized>(
     v: &T,
     dest: &mut Printer,
     needs_parens: bool,
@@ -779,8 +727,8 @@ pub(crate) fn to_css_with_parens_if_needed<T: ToCss + ?Sized>(
     Ok(())
 }
 
-/// Zig: `operationToCss` — serialize `a OP b OP c ...` with per-child parens.
-pub(crate) fn operation_to_css<C: QueryCondition>(
+/// Serialize `a OP b OP c ...` with per-child parens.
+fn operation_to_css<'bump, C: QueryCondition<'bump>>(
     operator: Operator,
     conditions: &[C],
     dest: &mut Printer,
@@ -803,16 +751,16 @@ pub(crate) fn operation_to_css<C: QueryCondition>(
     Ok(())
 }
 
-impl ToCss for MediaCondition {
+impl ToCss for MediaCondition<'_> {
     fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
         self.condition_to_css(dest)
     }
 }
 
-impl QueryCondition for MediaCondition {
-    type Feature = MediaFeature;
+impl<'bump> QueryCondition<'bump> for MediaCondition<'bump> {
+    type Feature = MediaFeature<'bump>;
 
-    fn as_feature(&self) -> Option<&MediaFeature> {
+    fn as_feature(&self) -> Option<&MediaFeature<'bump>> {
         if let Self::Feature(f) = self {
             Some(&**f)
         } else {
@@ -840,8 +788,15 @@ impl QueryCondition for MediaCondition {
     fn feature_to_css(f: &MediaFeature, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
         f.to_css(dest)
     }
+    const GENERAL_ENCLOSED: Option<fn(&'bump [u8]) -> Self> = Some(MediaCondition::Unknown);
+    fn extra_to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
+        let Self::Unknown(raw) = self else {
+            unreachable!()
+        };
+        dest.write_bytes(raw)
+    }
 
-    fn parse_feature(input: &mut Parser) -> Result<Self> {
+    fn parse_feature(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self> {
         let feature = MediaFeature::parse(input)?;
         Ok(MediaCondition::Feature(Box::new_in(
             feature,
@@ -849,26 +804,25 @@ impl QueryCondition for MediaCondition {
         )))
     }
     fn parse_feature_with_options(
-        input: &mut Parser,
+        input: &mut Parser<'_, 'bump>,
         options: &css::ParserOptions,
-    ) -> Result<Self> {
+    ) -> Result<'bump, Self> {
         let feature = MediaFeature::parse_with_options(input, options)?;
         Ok(MediaCondition::Feature(Box::new_in(
             feature,
             ArenaPtr::new(input.arena()),
         )))
     }
-    fn create_negation_in(condition: Self, alloc: ArenaPtr) -> Self {
+    fn create_negation_in(condition: Self, alloc: ArenaPtr<'bump>) -> Self {
         MediaCondition::Not(Box::new_in(condition, alloc))
     }
-    fn create_operation_in(operator: Operator, conditions: Vec<Self, ArenaPtr>) -> Self {
+    fn create_operation_in(operator: Operator, conditions: Vec<Self, ArenaPtr<'bump>>) -> Self {
         MediaCondition::Operation {
             operator,
             conditions,
         }
     }
-    fn parse_style_query(input: &mut Parser) -> Result<Self> {
-        // Zig: `return .{ .err = input.newErrorForNextToken() }`
+    fn parse_style_query(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self> {
         Err(input.new_error_for_next_token())
     }
     fn needs_parens(
@@ -880,11 +834,12 @@ impl QueryCondition for MediaCondition {
             MediaCondition::Not(_) => true,
             MediaCondition::Operation { operator, .. } => Some(*operator) != parent_operator,
             MediaCondition::Feature(f) => f.needs_parens(parent_operator, targets),
+            MediaCondition::Unknown(_) => false,
         }
     }
 }
 
-impl<FeatureId: FeatureIdTrait> QueryFeature<FeatureId> {
+impl<FeatureId: FeatureIdTrait> QueryFeature<'_, FeatureId> {
     pub(crate) fn needs_parens(
         &self,
         parent_operator: Option<Operator>,
@@ -906,6 +861,14 @@ impl<FeatureId: FeatureIdTrait> QueryFeature<FeatureId> {
                 name.to_css(dest)?;
                 dest.delim(b':', false)?;
                 value.to_css(dest)?;
+                // `-o-min-device-pixel-ratio: 2/1`: a feature we do not know may need both numbers.
+                if matches!(name, MediaFeatureName::Unknown(_))
+                    && let MediaFeatureValue::Ratio(ratio) = value
+                    && ratio.denominator == 1.0
+                {
+                    dest.delim(b'/', true)?;
+                    dest.write_char(b'1')?;
+                }
             }
             QueryFeature::Range {
                 name,
@@ -951,26 +914,23 @@ impl<FeatureId: FeatureIdTrait> QueryFeature<FeatureId> {
     }
 }
 
-impl<FeatureId: FeatureIdTrait> MediaFeatureName<FeatureId> {
-    /// Zig: `MediaFeatureName.valueType`.
-    pub(crate) fn value_type(&self) -> MediaFeatureType {
+impl<'bump, FeatureId: FeatureIdTrait> MediaFeatureName<'bump, FeatureId> {
+    fn value_type(&self) -> MediaFeatureType {
         match self {
             MediaFeatureName::Standard(standard) => standard.value_type(),
             _ => MediaFeatureType::Unknown,
         }
     }
 
-    pub(crate) fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
+    fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
         match self {
             MediaFeatureName::Standard(v) => v.to_css(dest),
-            // PORT NOTE: Zig `DashedIdentFns.toCss` → `dest.writeDashedIdent`
-            // (handles css-module name rewriting).
             MediaFeatureName::Custom(d) => d.to_css(dest),
             MediaFeatureName::Unknown(v) => v.to_css(dest),
         }
     }
 
-    pub(crate) fn to_css_with_prefix(
+    fn to_css_with_prefix(
         &self,
         prefix: &str,
         dest: &mut Printer,
@@ -991,14 +951,14 @@ impl<FeatureId: FeatureIdTrait> MediaFeatureName<FeatureId> {
     /// Parses a media feature name. Returns `(name, legacy_comparator)` —
     /// `legacy_comparator` is `Some` when the ident carried a `min-`/`max-`
     /// prefix (lowered to `>=`/`<=`).
-    ///
-    /// Zig: `MediaFeatureName.parse`.
-    pub(crate) fn parse(input: &mut Parser) -> Result<(Self, Option<MediaFeatureComparison>)> {
+    fn parse(
+        input: &mut Parser<'_, 'bump>,
+    ) -> Result<'bump, (Self, Option<MediaFeatureComparison>)> {
         use bun_core::strings;
-        let ident = input.expect_ident_cloned()?;
+        let ident = input.expect_ident()?;
 
-        if strings::starts_with(ident, b"--") {
-            return Ok((MediaFeatureName::Custom(DashedIdent { v: ident }), None));
+        if let Some(custom) = DashedIdent::new(ident) {
+            return Ok((MediaFeatureName::Custom(custom), None));
         }
 
         let mut name: &[u8] = ident;
@@ -1021,13 +981,9 @@ impl<FeatureId: FeatureIdTrait> MediaFeatureName<FeatureId> {
                 None
             };
 
-        // PORT NOTE: Zig `allocPrint("-webkit-{s}", .{name})` then
-        // `parse_utility.parseString(.., FeatureId.parse)` — the re-tokenize is
-        // only to feed `DefineEnumProperty.parse` an ident token. Here
-        // `FeatureIdTrait::from_str` does the same case-insensitive table lookup
-        // directly, so a stack buffer suffices and the temp string is freed
-        // immediately (Zig asserts `FeatureId` is an enum for the same reason).
-        // PERF: stack buffer here?
+        // `FeatureIdTrait::from_str` does a case-insensitive table lookup
+        // directly, so a stack buffer suffices for re-attaching the
+        // `-webkit-` prefix.
         let mut webkit_buf: [u8; 64] = [0; 64];
         let final_name: &[u8] = if is_webkit {
             let len = 8 + name.len();
@@ -1055,12 +1011,9 @@ impl<FeatureId: FeatureIdTrait> MediaFeatureName<FeatureId> {
 }
 
 impl MediaFeatureComparison {
-    pub(crate) fn to_css(self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
+    fn to_css(self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
         match self {
-            // PORT NOTE(suspect): Zig emits '-' for `Equal` (media_query.zig:1156),
-            // diverging from the spec `=` and from this enum's strum tag. Ported
-            // byte-for-byte; revisit if upstream fixes.
-            MediaFeatureComparison::Equal => dest.delim(b'-', true),
+            MediaFeatureComparison::Equal => dest.delim(b'=', true),
             MediaFeatureComparison::GreaterThan => dest.delim(b'>', true),
             MediaFeatureComparison::GreaterThanEqual => {
                 dest.whitespace()?;
@@ -1076,7 +1029,7 @@ impl MediaFeatureComparison {
         }
     }
 
-    pub(crate) fn opposite(self) -> Self {
+    fn opposite(self) -> Self {
         match self {
             MediaFeatureComparison::GreaterThan => MediaFeatureComparison::LessThan,
             MediaFeatureComparison::GreaterThanEqual => MediaFeatureComparison::LessThanEqual,
@@ -1087,8 +1040,8 @@ impl MediaFeatureComparison {
     }
 }
 
-impl MediaFeatureValue {
-    pub(crate) fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
+impl<'bump> MediaFeatureValue<'bump> {
+    fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
         match self {
             MediaFeatureValue::Length(len) => len.to_css(dest),
             MediaFeatureValue::Number(num) => css::to_css::float32(*num, dest),
@@ -1103,16 +1056,18 @@ impl MediaFeatureValue {
             MediaFeatureValue::Resolution(res) => res.to_css(dest),
             MediaFeatureValue::Ratio(ratio) => ratio.to_css(dest),
             MediaFeatureValue::Ident(id) => id.to_css(dest),
-            MediaFeatureValue::Env(env) => env.to_css(dest, false),
+            MediaFeatureValue::Env(env) => env.to_css(dest),
         }
     }
 
-    /// Zig: `addF32` — adjust by `other` for strict-inequality → min/max
+    /// Adjust by `other` for strict-inequality → min/max
     /// boundary lowering. Consumes `self`.
-    pub(crate) fn add_f32(self, other: f32) -> MediaFeatureValue {
+    fn add_f32(self, other: f32) -> MediaFeatureValue<'bump> {
         match self {
-            // Zig: `len.add(arena, Length.px(other))` — calc lattice.
-            MediaFeatureValue::Length(len) => MediaFeatureValue::Length(len.add(Length::px(other))),
+            // Blink gives a `min-`/`max-` length 1/64px of slack, so a smaller step does nothing.
+            MediaFeatureValue::Length(len) => {
+                MediaFeatureValue::Length(len.add(Length::px(0.02_f32.copysign(other))))
+            }
             MediaFeatureValue::Number(num) => MediaFeatureValue::Number(num + other),
             MediaFeatureValue::Integer(num) => {
                 MediaFeatureValue::Integer(num + if other.is_sign_positive() { 1 } else { -1 })
@@ -1121,12 +1076,15 @@ impl MediaFeatureValue {
             MediaFeatureValue::Resolution(res) => MediaFeatureValue::Resolution(res.add_f32(other)),
             MediaFeatureValue::Ratio(ratio) => MediaFeatureValue::Ratio(ratio.add_f32(other)),
             MediaFeatureValue::Ident(id) => MediaFeatureValue::Ident(id),
-            MediaFeatureValue::Env(env) => MediaFeatureValue::Env(env), // TODO: calc support
+            // env() values pass through unchanged — the calc-lattice add
+            // (wrapping the env() reference in a calc() to apply the
+            // strict-inequality boundary adjustment) is not implemented, so
+            // range bounds on env() values lose the +/-0.001 nudge.
+            MediaFeatureValue::Env(env) => MediaFeatureValue::Env(env),
         }
     }
 
-    /// Zig: `MediaFeatureValue.valueType`.
-    pub(crate) fn value_type(&self) -> MediaFeatureType {
+    fn value_type(&self) -> MediaFeatureType {
         use MediaFeatureValue as V;
         match self {
             V::Length(_) => MediaFeatureType::Length,
@@ -1140,8 +1098,7 @@ impl MediaFeatureValue {
         }
     }
 
-    /// Zig: `MediaFeatureValue.checkType`.
-    pub(crate) fn check_type(&self, expected_type: MediaFeatureType) -> bool {
+    fn check_type(&self, expected_type: MediaFeatureType) -> bool {
         let vt = self.value_type();
         if expected_type == MediaFeatureType::Unknown || vt == MediaFeatureType::Unknown {
             return true;
@@ -1151,21 +1108,21 @@ impl MediaFeatureValue {
 
     /// Parses a single media query feature value, with an expected type.
     /// If the type is unknown, pass `MediaFeatureType::Unknown` instead.
-    pub(crate) fn parse(
-        input: &mut Parser,
+    fn parse(
+        input: &mut Parser<'_, 'bump>,
         expected_type: MediaFeatureType,
         options: &css::ParserOptions,
-    ) -> Result<MediaFeatureValue> {
+    ) -> Result<'bump, MediaFeatureValue<'bump>> {
         if let Ok(value) = input.try_parse(|i| MediaFeatureValue::parse_known(i, expected_type)) {
             return Ok(value);
         }
         MediaFeatureValue::parse_unknown(input, options)
     }
 
-    pub(crate) fn parse_known(
-        input: &mut Parser,
+    fn parse_known(
+        input: &mut Parser<'_, 'bump>,
         expected_type: MediaFeatureType,
-    ) -> Result<MediaFeatureValue> {
+    ) -> Result<'bump, MediaFeatureValue<'bump>> {
         Ok(match expected_type {
             MediaFeatureType::Boolean => {
                 let value = CSSIntegerFns::parse(input)?;
@@ -1188,10 +1145,10 @@ impl MediaFeatureValue {
         })
     }
 
-    pub(crate) fn parse_unknown(
-        input: &mut Parser,
+    fn parse_unknown(
+        input: &mut Parser<'_, 'bump>,
         options: &css::ParserOptions,
-    ) -> Result<MediaFeatureValue> {
+    ) -> Result<'bump, MediaFeatureValue<'bump>> {
         // Ratios are ambiguous with numbers because the second param is optional (e.g. 2/1 == 2).
         // We require the / delimiter when parsing ratios so that 2/1 ends up as a ratio and 2 is
         // parsed as a number.
@@ -1212,11 +1169,13 @@ impl MediaFeatureValue {
             return Ok(MediaFeatureValue::Resolution(res));
         }
 
-        // PORT NOTE: Zig `input.tryParse(EnvironmentVariable.parse, .{})` left
-        // `options`/`depth` undefined (tryParse builds `ArgsTuple` and only
-        // fills index 0) — UB. Fixed here by threading the real `ParserOptions`
-        // down from `QueryFeature::parse` and passing `depth = 0`.
-        if let Ok(env) = input.try_parse(|i| EnvironmentVariable::parse(i, options, 0)) {
+        // The real `ParserOptions` are threaded down from
+        // `QueryFeature::parse`; `depth = 0` since this is a fresh value.
+        // Keep `url()` raw because the linker prints an `@import`'s media query with another file's
+        // import records.
+        if let Ok(env) = input.try_parse(|i| {
+            i.parse_with_raw_url_tokens(|i| EnvironmentVariable::parse(i, options, 0))
+        }) {
             return Ok(MediaFeatureValue::Env(env));
         }
 
@@ -1225,7 +1184,7 @@ impl MediaFeatureValue {
     }
 }
 
-/// Zig: `writeMinMax` — lower a range/interval comparator to legacy
+/// Lower a range/interval comparator to legacy
 /// `min-`/`max-` prefixed plain feature.
 fn write_min_max<FeatureId: FeatureIdTrait>(
     operator: MediaFeatureComparison,
@@ -1249,8 +1208,7 @@ fn write_min_max<FeatureId: FeatureIdTrait>(
 
     dest.delim(b':', false)?;
 
-    // PORT NOTE: Zig deepCloned `value` into `dest.arena` then mutated; here
-    // `MediaFeatureValue: Clone` so we clone-by-value.
+    // `MediaFeatureValue: Clone`, so clone-by-value before adjusting.
     let adjusted: Option<MediaFeatureValue> = match operator {
         MediaFeatureComparison::GreaterThan => Some(value.clone().add_f32(0.001)),
         MediaFeatureComparison::LessThan => Some(value.clone().add_f32(-0.001)),
@@ -1267,53 +1225,33 @@ fn write_min_max<FeatureId: FeatureIdTrait>(
 }
 
 // ───────────────────────── deep_clone ─────────────────────────
-// Arena-aware `deep_clone` — port of Zig's per-type `deepClone(arena)`
-// bodies. Un-gated this round so `rules::dc::{media_list,query_feature}` can
-// route through real impls instead of `#[derive(Clone)]` passthroughs.
+// Arena-aware `deep_clone`.
 //
-// PORT NOTE: written as **inherent** methods (not `#[derive(DeepClone)]`) to
-// match the Zig hand-written bodies exactly: Zig copies `name`/`qualifier`/
-// `media_type`/`operator` fields by value (they are `Copy`/arena-slice types
-// under the generics.zig "const strings" rule) and only recurses into the
-// allocating payloads (`Vec`, `Box`, `MediaFeatureValue`). The derive would
+// Written as **inherent** methods (not `#[derive(DeepClone)]`):
+// `name`/`qualifier`/`media_type`/`operator` fields are copied by value
+// (they are `Copy`/arena-slice types) and only the allocating payloads
+// (`Vec`, `Box`, `MediaFeatureValue`) are recursed into. The derive would
 // instead add a spurious `FeatureId: DeepClone<'bump>` where-bound.
 
-impl MediaList {
-    /// Zig: `MediaList.deepClone` — element-wise clone of `media_queries`.
-    pub fn deep_clone(&self, bump: &bun_alloc::Arena) -> Self {
+impl<'bump> MediaList<'bump> {
+    /// Element-wise clone of `media_queries`.
+    pub(crate) fn deep_clone(&self, bump: &'bump bun_alloc::Arena) -> Self {
         let mut media_queries =
             Vec::with_capacity_in(self.media_queries.len(), ArenaPtr::new(bump));
         media_queries.extend(self.media_queries.iter().map(|q| q.deep_clone(bump)));
         Self { media_queries }
     }
 
-    /// Zig: `pub fn clone(this, arena)` — alias for `deepClone`.
-    #[inline]
-    pub fn clone_in(&self, bump: &bun_alloc::Arena) -> Self {
-        self.deep_clone(bump)
-    }
-
-    /// Zig: `MediaList.cloneWithImportRecords` — `MediaList` carries no
-    /// `ImportRecord` indices so this is just `deep_clone`.
-    #[inline]
-    pub fn clone_with_import_records(
-        &self,
-        bump: &bun_alloc::Arena,
-        _import_records: &mut Vec<bun_ast::ImportRecord>,
-    ) -> Self {
-        self.deep_clone(bump)
-    }
-
-    /// Zig: `pub const eql = css.implementEql(@This())` — structural eq.
+    /// Structural eq.
     #[inline]
     pub fn eql(&self, other: &Self) -> bool {
         self == other
     }
 }
 
-impl MediaQuery {
-    /// Zig: `MediaQuery.deepClone` — field-wise.
-    pub fn deep_clone(&self, bump: &bun_alloc::Arena) -> Self {
+impl<'bump> MediaQuery<'bump> {
+    /// Field-wise.
+    pub(crate) fn deep_clone(&self, bump: &'bump bun_alloc::Arena) -> Self {
         Self {
             qualifier: self.qualifier,
             media_type: self.media_type.deep_clone(bump),
@@ -1322,24 +1260,22 @@ impl MediaQuery {
     }
 }
 
-impl MediaType {
-    /// Zig: `css.implementDeepClone` — `Custom([]const u8)` is an arena-owned
-    /// slice (identity copy under the generics.zig "const strings" rule).
+impl MediaType<'_> {
+    /// `Custom` is an arena-owned slice (identity copy).
     #[inline]
-    pub(crate) fn deep_clone(&self, _bump: &bun_alloc::Arena) -> Self {
+    fn deep_clone(&self, _bump: &bun_alloc::Arena) -> Self {
         *self
     }
 }
 
-impl MediaCondition {
-    /// Zig: `MediaCondition.deepClone` — variant-wise recursion.
-    pub(crate) fn deep_clone(&self, bump: &bun_alloc::Arena) -> Self {
+impl<'bump> MediaCondition<'bump> {
+    /// Variant-wise recursion.
+    fn deep_clone(&self, bump: &'bump bun_alloc::Arena) -> Self {
         let alloc = ArenaPtr::new(bump);
         match self {
             MediaCondition::Feature(f) => {
                 MediaCondition::Feature(Box::new_in(f.deep_clone(bump), alloc))
             }
-            // Zig: `bun.create(arena, MediaCondition, c.deepClone(arena))`
             MediaCondition::Not(c) => MediaCondition::Not(Box::new_in(c.deep_clone(bump), alloc)),
             MediaCondition::Operation {
                 operator,
@@ -1352,23 +1288,24 @@ impl MediaCondition {
                     out
                 },
             },
+            MediaCondition::Unknown(raw) => MediaCondition::Unknown(raw),
         }
     }
 }
 
-impl<FeatureId: FeatureIdTrait> MediaFeatureName<FeatureId> {
-    /// Zig: struct-copy (`name = this.plain.name`). All payloads are `Copy` /
+impl<FeatureId: FeatureIdTrait> MediaFeatureName<'_, FeatureId> {
+    /// All payloads are `Copy` /
     /// arena-slice idents; `derive(Clone)` is the faithful deep clone.
     #[inline]
-    pub(crate) fn deep_clone(&self, _bump: &bun_alloc::Arena) -> Self {
+    fn deep_clone(&self, _bump: &bun_alloc::Arena) -> Self {
         self.clone()
     }
 }
 
-impl<FeatureId: FeatureIdTrait> QueryFeature<FeatureId> {
-    /// Zig: `QueryFeature.deepClone` — variant-wise; `name`/`operator` are
+impl<'bump, FeatureId: FeatureIdTrait> QueryFeature<'bump, FeatureId> {
+    /// Variant-wise; `name`/`operator` are
     /// value-copied, `MediaFeatureValue` recurses.
-    pub(crate) fn deep_clone(&self, bump: &bun_alloc::Arena) -> Self {
+    pub(crate) fn deep_clone(&self, bump: &'bump bun_alloc::Arena) -> Self {
         match self {
             QueryFeature::Plain { name, value } => QueryFeature::Plain {
                 name: name.deep_clone(bump),
@@ -1403,15 +1340,11 @@ impl<FeatureId: FeatureIdTrait> QueryFeature<FeatureId> {
     }
 }
 
-impl MediaFeatureValue {
-    /// Zig: `MediaFeatureValue.deepClone` — variant-wise.
-    pub(crate) fn deep_clone(&self, bump: &bun_alloc::Arena) -> Self {
+impl<'bump> MediaFeatureValue<'bump> {
+    /// Variant-wise.
+    fn deep_clone(&self, bump: &'bump bun_alloc::Arena) -> Self {
         use MediaFeatureValue as V;
         match self {
-            // Zig: `l.deepClone(arena)` — real `values::length::Length`
-            // owns a calc tree. The local `value_shims::Length` stand-in is a
-            // unit struct, so `Clone` is faithful until the calc lattice
-            // un-gates and the shim is replaced.
             V::Length(l) => V::Length(l.clone()),
             V::Number(n) => V::Number(*n),
             V::Integer(i) => V::Integer(*i),
@@ -1419,7 +1352,7 @@ impl MediaFeatureValue {
             V::Resolution(r) => V::Resolution(*r),
             V::Ratio(r) => V::Ratio(*r),
             V::Ident(i) => V::Ident(i.deep_clone(bump)),
-            // Zig: `e.deepClone(arena)` — `EnvironmentVariable` carries
+            // `EnvironmentVariable` carries
             // `Vec<CSSInteger>` + `Option<TokenList>`; route through its
             // `#[derive(DeepClone)]` impl.
             V::Env(e) => {
@@ -1432,13 +1365,13 @@ impl MediaFeatureValue {
 
 // ───────────────────────── parse impl bodies ─────────────────────────
 
-impl MediaType {
-    pub(crate) fn parse(input: &mut Parser) -> Result<MediaType> {
+impl<'bump> MediaType<'bump> {
+    fn parse(input: &mut Parser<'_, 'bump>) -> Result<'bump, MediaType<'bump>> {
         let name = input.expect_ident()?;
         Ok(MediaType::from_str(name))
     }
 
-    pub(crate) fn from_str(name: &[u8]) -> MediaType {
+    fn from_str(name: &'bump [u8]) -> MediaType<'bump> {
         use bun_core::eql_case_insensitive_ascii_check_length as eq;
         if eq(name, b"all") {
             return MediaType::All;
@@ -1449,35 +1382,34 @@ impl MediaType {
         if eq(name, b"screen") {
             return MediaType::Screen;
         }
-        MediaType::Custom(std::ptr::from_ref::<[u8]>(name))
+        MediaType::Custom(name)
     }
 }
 
-impl MediaList {
+impl<'bump> MediaList<'bump> {
     /// Parse a media query list from CSS.
-    pub fn parse(input: &mut Parser, options: &css::ParserOptions) -> Result<MediaList> {
+    pub fn parse(
+        input: &mut Parser<'_, 'bump>,
+        options: &css::ParserOptions,
+    ) -> Result<'bump, MediaList<'bump>> {
         let mut media_queries: Vec<MediaQuery, ArenaPtr> =
             Vec::new_in(ArenaPtr::new(input.arena()));
         loop {
-            match input
-                .parse_until_before(css::Delimiters::COMMA, |i| MediaQuery::parse(i, options))
-            {
-                Ok(mq) => media_queries.push(mq),
-                Err(e) => {
-                    if matches!(
-                        e.kind,
-                        css::error::ParserErrorKind::basic(css::BasicParseErrorKind::end_of_input)
-                    ) {
-                        break;
-                    }
-                    return Err(e);
+            // Only a blank query ends the list: `@media {}`, `@media screen, {}`.
+            let Some(mq) = input.parse_until_before(css::Delimiters::COMMA, |i| {
+                if i.is_exhausted() {
+                    return Ok(None);
                 }
-            }
+                MediaQuery::parse(i, options).map(Some)
+            })?
+            else {
+                break;
+            };
+            media_queries.push(mq);
 
             match input.next() {
                 Ok(tok) => {
                     if !matches!(tok, css::Token::Comma) {
-                        // Zig: bun.Output.panic(...) — see media_query.zig:54.
                         unreachable!(
                             "expected a comma after parsing a MediaQuery — bug in CSS parser"
                         );
@@ -1491,9 +1423,11 @@ impl MediaList {
     }
 }
 
-impl MediaQuery {
-    pub fn parse(input: &mut Parser, options: &css::ParserOptions) -> Result<MediaQuery> {
-        // Zig: `Fn.tryParseFn` returning `(?Qualifier, ?MediaType)`.
+impl<'bump> MediaQuery<'bump> {
+    pub fn parse(
+        input: &mut Parser<'_, 'bump>,
+        options: &css::ParserOptions,
+    ) -> Result<'bump, MediaQuery<'bump>> {
         let (qualifier, explicit_media_type) = input
             .try_parse(|i| -> Result<(Option<Qualifier>, Option<MediaType>)> {
                 let qualifier = i.try_parse(Qualifier::parse).ok();
@@ -1528,13 +1462,13 @@ impl MediaQuery {
     }
 }
 
-impl MediaCondition {
+impl<'bump> MediaCondition<'bump> {
     #[inline]
-    pub(crate) fn parse_with_flags(
-        input: &mut Parser,
+    fn parse_with_flags(
+        input: &mut Parser<'_, 'bump>,
         flags: QueryConditionFlags,
         options: &css::ParserOptions,
-    ) -> Result<Self> {
+    ) -> Result<'bump, Self> {
         parse_query_condition_with_options::<MediaCondition>(input, flags, options)
     }
 }
@@ -1544,58 +1478,29 @@ impl MediaCondition {
 /// Forwarder kept for callers that don't yet thread `ParserOptions`
 /// (e.g. `rules::container`); routes through `ParserOptions::default(None)`.
 #[inline]
-pub fn parse_query_condition<C: QueryCondition>(
-    input: &mut Parser,
+pub(crate) fn parse_query_condition<'bump, C: QueryCondition<'bump>>(
+    input: &mut Parser<'_, 'bump>,
     flags: QueryConditionFlags,
-) -> Result<C> {
+) -> Result<'bump, C> {
     parse_query_condition_with_options::<C>(input, flags, &css::ParserOptions::default(None))
 }
 
 /// Parse a single query condition with `ParserOptions` threaded so the
 /// `env()` arm of `MediaFeatureValue::parse_unknown` is reachable.
-pub fn parse_query_condition_with_options<C: QueryCondition>(
-    input: &mut Parser,
+pub(crate) fn parse_query_condition_with_options<'bump, C: QueryCondition<'bump>>(
+    input: &mut Parser<'_, 'bump>,
     flags: QueryConditionFlags,
     options: &css::ParserOptions,
-) -> Result<C> {
-    use bun_core::strings;
+) -> Result<'bump, C> {
     let location = input.current_source_location();
-    let (is_negation, is_style) = 'brk: {
-        let tok = input.next()?.clone();
-        match &tok {
-            css::Token::OpenParen => break 'brk (false, false),
-            css::Token::Ident(ident) => {
-                if strings::eql_case_insensitive_ascii_check_length(ident, b"not") {
-                    break 'brk (true, false);
-                }
-            }
-            css::Token::Function(f) => {
-                if flags.allow_style()
-                    && strings::eql_case_insensitive_ascii_check_length(f, b"style")
-                {
-                    break 'brk (false, true);
-                }
-            }
-            _ => {}
-        }
-        return Err(location.new_unexpected_token_error(tok));
-    };
-
     let alloc = ArenaPtr::new(input.arena());
 
-    // (is_negation, is_style)
-    let first_condition: C = match (is_negation, is_style) {
-        (true, false) => {
-            let inner_condition = parse_parens_or_function::<C>(input, flags, options)?;
-            return Ok(C::create_negation_in(inner_condition, alloc));
-        }
-        (true, true) => {
-            let inner_condition = C::parse_style_query_with_options(input, options)?;
-            return Ok(C::create_negation_in(inner_condition, alloc));
-        }
-        (false, false) => parse_paren_block::<C>(input, flags, options)?,
-        (false, true) => C::parse_style_query_with_options(input, options)?,
-    };
+    if input.try_parse(|i| i.expect_ident_matching(b"not")).is_ok() {
+        let inner_condition = parse_parens_or_function::<C>(input, flags, options)?;
+        return Ok(C::create_negation_in(inner_condition, alloc));
+    }
+
+    let first_condition = parse_parens_or_function::<C>(input, flags, options)?;
 
     let operator: Operator = match input.try_parse(Operator::parse) {
         Ok(op) => op,
@@ -1623,36 +1528,63 @@ pub fn parse_query_condition_with_options<C: QueryCondition>(
     }
 }
 
-/// Parse a media condition in parentheses, or a style() function.
-pub fn parse_parens_or_function<C: QueryCondition>(
-    input: &mut Parser,
+/// Parse a media condition in parentheses, or a function. A block that is neither a known
+/// condition nor a known function is `<general-enclosed>` and is kept as written.
+fn parse_parens_or_function<'bump, C: QueryCondition<'bump>>(
+    input: &mut Parser<'_, 'bump>,
     flags: QueryConditionFlags,
     options: &css::ParserOptions,
-) -> Result<C> {
+) -> Result<'bump, C> {
     use bun_core::strings;
     let location = input.current_source_location();
-    let t = input.next()?.clone();
-    match &t {
-        css::Token::OpenParen => return parse_paren_block::<C>(input, flags, options),
-        css::Token::Function(f) => {
-            if flags.allow_style() && strings::eql_case_insensitive_ascii_check_length(f, b"style")
-            {
-                return C::parse_style_query_with_options(input, options);
-            }
+    input.skip_whitespace();
+    let start = input.position();
+    let t = *input.next()?;
+    let result = match &t {
+        css::Token::OpenParen => input.try_parse(|i| parse_paren_block::<C>(i, flags, options)),
+        css::Token::Function(f)
+            if flags.allow_style()
+                && strings::eql_case_insensitive_ascii_check_length(f, b"style") =>
+        {
+            input.try_parse(|i| C::parse_style_query_with_options(i, options))
         }
-        _ => {}
+        css::Token::Function(_) => Err(location.new_unexpected_token_error(t)),
+        _ => return Err(location.new_unexpected_token_error(t)),
+    };
+    let may_keep =
+        matches!(t, css::Token::OpenParen) || !flags.contains(QueryConditionFlags::IN_PARENS);
+    match (result, C::GENERAL_ENCLOSED) {
+        (Err(_), Some(general_enclosed)) if may_keep && is_general_enclosed(input) => {
+            Ok(general_enclosed(input.slice_from(start)))
+        }
+        (result, _) => result,
     }
-    Err(location.new_unexpected_token_error(t))
 }
 
-fn parse_paren_block<C: QueryCondition>(
-    input: &mut Parser,
+/// Reads the block `input` is at the start of. False if it holds an error token or is not closed.
+#[cold]
+fn is_general_enclosed(input: &mut Parser) -> bool {
+    input
+        .parse_nested_block(|i| {
+            i.expect_no_error_token()?;
+            if i.input.tokenizer.is_eof() {
+                return Err(i.new_error(css::BasicParseErrorKind::end_of_input));
+            }
+            Ok(())
+        })
+        .is_ok()
+}
+
+fn parse_paren_block<'bump, C: QueryCondition<'bump>>(
+    input: &mut Parser<'_, 'bump>,
     flags: QueryConditionFlags,
     options: &css::ParserOptions,
-) -> Result<C> {
-    // Zig: `Closure { flags }.parseNestedBlockFn` — collapsed to a closure
-    // capturing `flags`/`options` by copy/reborrow.
+) -> Result<'bump, C> {
     input.parse_nested_block(|i| {
+        // `( <media-condition> )` allows `or` even after a media type: `screen and ((a) or (b))`.
+        // `(calc(1px) < width)` is a range, and `(layer(x))` without its parentheses is an
+        // `@import` layer.
+        let flags = flags | QueryConditionFlags::ALLOW_OR | QueryConditionFlags::IN_PARENS;
         if let Ok(inner) =
             i.try_parse(|i2| parse_query_condition_with_options::<C>(i2, flags, options))
         {
@@ -1662,24 +1594,22 @@ fn parse_paren_block<C: QueryCondition>(
     })
 }
 
-impl<FeatureId: FeatureIdTrait> QueryFeature<FeatureId> {
+impl<'bump, FeatureId: FeatureIdTrait> QueryFeature<'bump, FeatureId> {
     /// Parse a media/container feature inside `(` `)`.
-    ///
-    /// Zig: `QueryFeature.parse` (media_query.zig:945).
     ///
     /// Forwarder kept for callers that don't yet thread `ParserOptions`
     /// (e.g. `rules::container::ContainerCondition::parse_feature`).
     #[inline]
-    pub(crate) fn parse(input: &mut Parser) -> Result<Self> {
+    pub(crate) fn parse(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self> {
         Self::parse_with_options(input, &css::ParserOptions::default(None))
     }
 
     /// `QueryFeature.parse` with `ParserOptions` threaded so the `env()`
     /// arm of `MediaFeatureValue::parse_unknown` is reachable.
-    pub(crate) fn parse_with_options(
-        input: &mut Parser,
+    fn parse_with_options(
+        input: &mut Parser<'_, 'bump>,
         options: &css::ParserOptions,
-    ) -> Result<Self> {
+    ) -> Result<'bump, Self> {
         match input.try_parse(|i| Self::parse_name_first(i, options)) {
             Ok(res) => Ok(res),
             Err(e) => {
@@ -1694,11 +1624,10 @@ impl<FeatureId: FeatureIdTrait> QueryFeature<FeatureId> {
         }
     }
 
-    /// Zig: `QueryFeature.parseNameFirst`.
-    pub(crate) fn parse_name_first(
-        input: &mut Parser,
+    fn parse_name_first(
+        input: &mut Parser<'_, 'bump>,
         options: &css::ParserOptions,
-    ) -> Result<Self> {
+    ) -> Result<'bump, Self> {
         let (name, legacy_op) = MediaFeatureName::<FeatureId>::parse(input)?;
 
         let operator = match input.try_parse(|i| consume_operation_or_colon(i, true)) {
@@ -1730,18 +1659,15 @@ impl<FeatureId: FeatureIdTrait> QueryFeature<FeatureId> {
         }
     }
 
-    /// Zig: `QueryFeature.parseValueFirst`.
-    pub(crate) fn parse_value_first(
-        input: &mut Parser,
+    fn parse_value_first(
+        input: &mut Parser<'_, 'bump>,
         options: &css::ParserOptions,
-    ) -> Result<Self> {
+    ) -> Result<'bump, Self> {
         // We need to find the feature name first so we know the type.
         let start = input.state();
-        // PORT NOTE: Zig loops `MediaFeatureName.parse` then checks
-        // `isExhausted()` — but `expectIdent` does not advance on error, so
-        // the literal Zig body would spin on a non-ident token. The intent
-        // (matching lightningcss) is to *skip* tokens until the name is
-        // found; advance one token per failed attempt.
+        // Skip tokens (matching lightningcss) until the name is found;
+        // advance one token per failed attempt so a non-ident token cannot
+        // cause an infinite loop.
         let name: MediaFeatureName<FeatureId> = loop {
             if let Ok((name, legacy_op)) = input.try_parse(MediaFeatureName::<FeatureId>::parse) {
                 if legacy_op.is_some() {
@@ -1774,8 +1700,8 @@ impl<FeatureId: FeatureIdTrait> QueryFeature<FeatureId> {
             let start_operator = operator.unwrap();
             let end_operator = end_operator_.unwrap();
             // Start and end operators must be matching.
-            // PORT NOTE: discriminants are bitflags (1/2/4/8/16) — see the
-            // comment on `MediaFeatureComparison`. Zig bitwise-ORs them.
+            // Discriminants are bitflags (1/2/4/8/16) — see the
+            // comment on `MediaFeatureComparison`.
             const GT: u8 = MediaFeatureComparison::GreaterThan as u8;
             const GTE: u8 = MediaFeatureComparison::GreaterThanEqual as u8;
             const LT: u8 = MediaFeatureComparison::LessThan as u8;
@@ -1819,16 +1745,16 @@ impl<FeatureId: FeatureIdTrait> QueryFeature<FeatureId> {
 
 /// Consumes an operation or a colon, or returns an error.
 ///
-/// Zig: `consumeOperationOrColon` (media_query.zig:1103). Returns `Ok(None)`
+/// Returns `Ok(None)`
 /// when a colon was consumed (and `allow_colon`); `Ok(Some(op))` for `<`/`>`/`=`.
-fn consume_operation_or_colon(
-    input: &mut Parser,
+fn consume_operation_or_colon<'bump>(
+    input: &mut Parser<'_, 'bump>,
     allow_colon: bool,
-) -> Result<Option<MediaFeatureComparison>> {
+) -> Result<'bump, Option<MediaFeatureComparison>> {
     let location = input.current_source_location();
     let first_delim: u32 = {
         let loc = input.current_source_location();
-        let next_token = input.next()?.clone();
+        let next_token = *input.next()?;
         match next_token {
             css::Token::Colon if allow_colon => return Ok(None),
             css::Token::Delim(oper) => oper,
@@ -1853,5 +1779,3 @@ fn consume_operation_or_colon(
         _ => Err(location.new_unexpected_token_error(css::Token::Delim(first_delim))),
     }
 }
-
-// ported from: src/css/media_query.zig

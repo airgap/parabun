@@ -1,102 +1,125 @@
+use core::ops::Deref;
+
 use bun_core::ZStr;
 
-use crate::{E, ErrorCase, Fd, FdExt, O, Tag};
+use crate::{AsFd, CloseOnDrop, Dir, Error, Fd, Mode, O};
 
-// O_TMPFILE doesn't seem to work very well.
-const ALLOW_TMPFILE: bool = false;
-
-// To be used with files
-// not folders!
-pub struct Tmpfile<'a> {
-    pub destination_dir: Fd,
-    // BORROW_PARAM (Tmpfile.zig:5): caller-supplied tmp name, valid for the
-    // lifetime of the Tmpfile.
-    pub tmpfilename: &'a ZStr,
-    pub fd: Fd,
-    pub using_tmpfile: bool,
+/// The path of something that is removed when this drops.
+#[must_use]
+pub struct RemoveOnDrop<N: Deref<Target = ZStr>, D: AsFd, const TREE: bool> {
+    dir: D,
+    /// `keep` takes it.
+    name: Option<N>,
 }
 
-impl<'a> Tmpfile<'a> {
-    pub fn create(destination_dir: Fd, tmpfilename: &'a ZStr) -> crate::Result<Tmpfile<'a>> {
-        let perm = 0o644;
-        let mut tmpfile = Tmpfile {
-            destination_dir,
-            tmpfilename,
-            fd: Fd::INVALID,
-            using_tmpfile: ALLOW_TMPFILE,
+pub type UnlinkOnDrop<N, D = Fd> = RemoveOnDrop<N, D, false>;
+pub type DeleteTreeOnDrop<N, D = Fd> = RemoveOnDrop<N, D, true>;
+
+impl<N: Deref<Target = ZStr>, D: AsFd, const TREE: bool> RemoveOnDrop<N, D, TREE> {
+    pub fn new(dir: D, name: N) -> Self {
+        Self {
+            dir,
+            name: Some(name),
+        }
+    }
+
+    pub fn dir(&self) -> D {
+        self.dir
+    }
+
+    /// Leaves it on disk.
+    pub fn keep(mut self) -> N {
+        self.name.take().expect("taken once")
+    }
+
+    pub fn rename_to(self, dir: impl AsFd, name: &ZStr) -> crate::Result<()> {
+        crate::renameat(self.dir, &self, dir, name)?;
+        self.keep();
+        Ok(())
+    }
+}
+
+impl<'a, D: AsFd, const TREE: bool> RemoveOnDrop<&'a ZStr, D, TREE> {
+    /// Outlives `self`.
+    pub fn name(&self) -> &'a ZStr {
+        self.name.expect("taken once")
+    }
+}
+
+impl<N: Deref<Target = ZStr>, D: AsFd, const TREE: bool> Deref for RemoveOnDrop<N, D, TREE> {
+    type Target = ZStr;
+    fn deref(&self) -> &ZStr {
+        self.name.as_deref().expect("taken once")
+    }
+}
+
+impl<N: Deref<Target = ZStr>, D: AsFd, const TREE: bool> Drop for RemoveOnDrop<N, D, TREE> {
+    fn drop(&mut self) {
+        let Some(name) = self.name.as_deref() else {
+            return;
         };
-
-        'open: {
-            // ALLOW_TMPFILE = false (Zig comment: O_TMPFILE doesn't seem to work
-            // very well). Dead in Zig too, but Zig comptime drops it; Rust still
-            // type-checks `if false` bodies, so the body must resolve.
-            if ALLOW_TMPFILE {
-                // SAFETY: literal is NUL-terminated; len excludes the NUL.
-                let dot = ZStr::from_static(b".\0");
-                match crate::openat(
-                    destination_dir,
-                    dot,
-                    O::WRONLY | O::TMPFILE | O::CLOEXEC,
-                    perm,
-                ) {
-                    Ok(fd) => {
-                        tmpfile.fd =
-                            fd.make_lib_uv_owned_for_syscall(Tag::open, ErrorCase::CloseOnFail)?;
-                        break 'open;
-                    }
-                    // PORT NOTE: Zig matched .OPNOTSUPP; on Linux that aliases ENOTSUP.
-                    Err(err) => match err.get_errno() {
-                        E::EINVAL | E::ENOTSUP | E::ENOSYS => {
-                            tmpfile.using_tmpfile = false;
-                        }
-                        _ => return Err(err),
-                    },
-                }
-            }
-
-            tmpfile.fd = crate::openat(
-                destination_dir,
-                tmpfilename,
-                O::CREAT | O::EXCL | O::CLOEXEC | O::WRONLY,
-                perm,
-            )?
-            .make_lib_uv_owned_for_syscall(Tag::open, ErrorCase::CloseOnFail)?;
+        let dir = self.dir.as_fd();
+        if TREE {
+            let _ = Dir::borrow(&dir).delete_tree(name);
+        } else if crate::unlinkat(dir, name).is_err() && cfg!(windows) && dir == Fd::cwd() {
+            // `unlinkat` does not resolve `..` there.
+            let _ = crate::unlink(name);
         }
-
-        Ok(tmpfile)
-    }
-
-    // TODO(port): narrow error set
-    pub fn finish(&mut self, destname: &ZStr) -> Result<(), bun_core::Error> {
-        // ALLOW_TMPFILE = false dead branch — see `create()` note above.
-        if ALLOW_TMPFILE && self.using_tmpfile {
-            let mut retry = true;
-            // SAFETY: basename returns a suffix of `destname`, which is NUL-terminated,
-            // so the suffix is also NUL-terminated at the same position.
-            let basename: &ZStr = unsafe {
-                let b = bun_paths::basename(destname.as_bytes());
-                ZStr::from_raw(b.as_ptr(), b.len())
-            };
-            while retry {
-                match crate::linkat_tmpfile(self.fd, self.destination_dir, basename) {
-                    Ok(()) => return Ok(()),
-                    Err(err) if err.get_errno() == E::EEXIST && retry => {
-                        let _ = crate::unlinkat(self.destination_dir, basename);
-                        retry = false;
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-            }
-        }
-
-        crate::move_file_z_with_handle(
-            self.fd,
-            self.destination_dir,
-            self.tmpfilename,
-            self.destination_dir,
-            destname,
-        )
     }
 }
 
-// ported from: src/sys/tmp.zig
+/// An open file that is unlinked on drop.
+pub struct Tmpfile<N: Deref<Target = ZStr>, D: AsFd = Fd> {
+    pub file: CloseOnDrop,
+    /// After `file`: Windows can't remove every file that is open.
+    entry: UnlinkOnDrop<N, D>,
+}
+
+impl<N: Deref<Target = ZStr>, D: AsFd> Tmpfile<N, D> {
+    pub fn create(destination_dir: D, tmpfilename: N) -> crate::Result<Self> {
+        Self::create_with_mode(destination_dir, tmpfilename, 0o644)
+    }
+
+    pub fn create_with_mode(destination_dir: D, tmpfilename: N, perm: Mode) -> crate::Result<Self> {
+        let flags = O::CREAT | O::EXCL | O::CLOEXEC | O::WRONLY;
+        Self::open(destination_dir, tmpfilename, flags, perm)
+    }
+
+    pub fn open(dir: D, name: N, flags: i32, perm: Mode) -> crate::Result<Self> {
+        Ok(Self {
+            file: crate::openat(dir, &name, flags, perm).map(CloseOnDrop::new)?,
+            entry: UnlinkOnDrop::new(dir, name),
+        })
+    }
+
+    pub fn name(&self) -> &ZStr {
+        &self.entry
+    }
+
+    /// A failure hands the file back.
+    pub fn finish(self, destname: &ZStr) -> Result<(), (Error, Self)> {
+        let dir = self.entry.dir.as_fd();
+        self.finish_at(dir, destname)
+    }
+
+    /// To end up on another file system, the file has to be open for reading too.
+    pub fn finish_at(self, to_dir: Fd, destname: &ZStr) -> Result<(), (Error, Self)> {
+        let dir = self.entry.dir.as_fd();
+        match crate::move_file_z_with_handle(self.file.fd(), dir, &self.entry, to_dir, destname) {
+            Ok(()) => {
+                self.keep();
+                Ok(())
+            }
+            Err(err) => Err((err, self)),
+        }
+    }
+
+    /// Closes the file and leaves it on disk.
+    pub fn keep(self) -> N {
+        self.entry.keep()
+    }
+
+    pub fn close(self) -> UnlinkOnDrop<N, D> {
+        self.entry
+    }
+}

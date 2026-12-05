@@ -2,20 +2,17 @@ use crate::lockfile::package::PackageColumns as _;
 use bun_collections::HashMap;
 use bun_core::Output;
 
-use crate::Dependency;
 use crate::DependencyID;
-use crate::ManifestLoad;
 use crate::NetworkTask;
 use crate::PackageID;
 use crate::Resolution;
-use crate::dependency::Behavior;
 use crate::invalid_package_id;
-// `Task::Id` is a namespaced type in Zig (`PackageManagerTask.Id`); import the
+// Import the
 // *module* under the `Task` name so `Task::Id` resolves as a path (matches
 // `runTasks.rs` / `PackageManagerEnqueue.rs`).
 use super::PackageManager;
 use super::enqueue;
-use super::run_tasks::{self, RunTasksCallbacks};
+use super::run_tasks::{self, Caller};
 use crate::package_manager_task as Task;
 use crate::resolution::Tag as ResolutionTag;
 
@@ -35,99 +32,70 @@ impl From<crate::network_task::ForManifestError> for StartManifestTaskError {
         }
     }
 }
-impl From<StartManifestTaskError> for bun_core::Error {
+impl From<StartManifestTaskError> for crate::Error {
     fn from(e: StartManifestTaskError) -> Self {
         match e {
-            StartManifestTaskError::OutOfMemory => bun_core::err!(OutOfMemory),
-            StartManifestTaskError::InvalidURL => bun_core::err!(InvalidURL),
+            StartManifestTaskError::OutOfMemory => crate::Error::Alloc(bun_alloc::AllocError),
+            StartManifestTaskError::InvalidURL => crate::Error::InvalidURL,
         }
     }
 }
 
+/// `is_required`: a failed fetch is logged as an error rather than a warning.
 fn start_manifest_task(
     manager: &mut PackageManager,
     pkg_name: &[u8],
-    dep: &Dependency,
+    is_required: bool,
     needs_extended_manifest: bool,
 ) -> Result<(), StartManifestTaskError> {
-    let task_id = Task::Id::for_manifest(pkg_name);
-    // PORT NOTE: Zig passes the *raw packed-struct bit* `dep.behavior.optional`
-    // — not `Behavior.isOptional()` (which is `optional && !peer`). For
-    // optional-peer deps the raw bit is `true` but `is_optional()` is `false`,
-    // which would flip both the dedupe-map `is_required` bookkeeping and
-    // `for_manifest`'s error-suppression branch. Mirror runTasks.rs and read
-    // the raw flag.
-    let is_optional = dep.behavior.contains(Behavior::OPTIONAL);
-    if run_tasks::has_created_network_task(manager, task_id, is_optional) {
+    // best-effort metadata backfill: nothing to do without the network
+    if manager.options.offline == crate::package_manager_real::options::OfflineMode::Offline {
         return Ok(());
     }
-    manager.start_progress_bar_if_none();
+    let task_id = Task::Id::for_manifest(pkg_name);
+    if manager.has_created_network_task(task_id, is_required) {
+        return Ok(());
+    }
+    if manager.options.log_level.show_progress() {
+        manager.start_progress_bar_if_none();
+    }
 
-    // PORT NOTE: reshaped for borrowck — Zig writes the whole struct via `.* = .{}`
-    // and reads `manager` again for `scopeForPackageName`. `get_network_task()`
-    // borrows `&mut manager.preallocated_network_tasks`, so compute everything
-    // that needs `&manager` *before* taking that borrow, then populate the pool
-    // slot through a raw pointer (matches `runTasks::generate_network_task_for_tarball`).
-    let scope = bun_ptr::BackRef::new(manager.scope_for_package_name(pkg_name));
-    // Backref address only — stored, not dereffed in this function.
-    // TODO(port): lifetime — BACKREF.
-    let manager_backref: *mut PackageManager = manager;
-
-    // Take the pool slot as a raw pointer so borrowck releases `manager` for the
-    // `enqueue_network_task` tail.
-    let net_ptr: *mut NetworkTask = run_tasks::get_network_task(manager);
-    // Zig: `task.* = .{ .package_manager = manager, .callback = undefined,
-    //                   .task_id = task_id, .allocator = manager.allocator };`
-    // — full struct overwrite that resets every other field to its struct
-    // default. The slot may be uninitialized (heap fallback) or stale (reused
-    // hive slot).
-    // SAFETY: `net_ptr` is the unique handle to a freshly-vended pool slot; no
-    // other alias exists until we hand it to `enqueue_network_task`.
-    unsafe { NetworkTask::write_init(net_ptr, task_id, manager_backref, None) };
-    // SAFETY: `write_init` populated every field with a drop-safe value;
-    // `unsafe_http_client` is `MaybeUninit` and overwritten by `for_manifest`.
-    let task = unsafe { &mut *net_ptr };
-    // `scope` points into `manager.options` which is not mutated by
-    // `for_manifest` (it only writes the pool slot and `manager.log`).
+    let mut task = NetworkTask::create(manager, task_id);
     task.for_manifest(
+        manager,
         pkg_name,
-        scope.get(),
+        manager.scope_for_package_name(pkg_name),
         None,
-        is_optional,
+        !is_required,
         needs_extended_manifest,
     )?;
 
-    enqueue::enqueue_network_task(manager, net_ptr);
+    enqueue::enqueue_network_task(manager, task);
     Ok(())
 }
 
 #[derive(Clone, Copy)]
 pub enum Packages<'a> {
+    /// Every npm package in the lockfile; best-effort (the post-migration backfill), so failures are warnings.
     All,
+    /// The direct dependencies of these workspace packages; a required one failing is an error, see [`print_fetch_failures`].
     Ids(&'a [PackageID]),
-}
-
-/// `RunTasksCallbacks` impl for the void-callback `runTasks` call in
-/// `populateManifestCache` (Zig passed an anonymous struct with `void` hooks).
-struct ManifestsOnlyCallbacks;
-impl RunTasksCallbacks for ManifestsOnlyCallbacks {
-    type Ctx = ();
-    const PROGRESS_BAR: bool = true;
-    const MANIFESTS_ONLY: bool = true;
+    /// The manifests of these packages themselves (by name), not of their dependencies; best-effort, so failures are warnings.
+    Exact(&'a [PackageID]),
 }
 
 /// Populate the manifest cache for packages included from `root_pkg_ids`. Only manifests of
 /// direct dependencies of the `root_pkg_ids` are populated. If `root_pkg_ids` has length 0
 /// all packages in the lockfile will have their manifests fetched if necessary.
+/// A dependency that is queued before or during the call resolves inside it.
 pub fn populate_manifest_cache(
     manager: &mut PackageManager,
     packages: Packages<'_>,
-) -> Result<(), bun_core::Error> {
-    // TODO(port): narrow error set
+) -> crate::Result<()> {
     let log_level = manager.options.log_level;
 
-    // PORT NOTE: heavy borrowck overlap — Zig holds slices into
-    // `manager.lockfile` while the loop body calls `&mut`-taking methods on
+    // heavy borrowck overlap — slices into
+    // `manager.lockfile` are held while the loop body calls `&mut`-taking methods on
     // `manager`. The lockfile lives in `Box<Lockfile>` (stable address) and is
     // not resized by anything below, so derive the slices through a raw
     // provenance root and reborrow `manager` per-call.
@@ -149,7 +117,7 @@ pub fn populate_manifest_cache(
     let resolutions = lockfile.buffers.resolutions.as_slice();
     let dependencies = lockfile.buffers.dependencies.as_slice();
     let string_buf = lockfile.buffers.string_bytes.as_slice();
-    let pkgs = lockfile.packages.slice();
+    let pkgs = &lockfile.packages;
     let pkg_resolutions = pkgs.items_resolution();
     let pkg_names = pkgs.items_name();
     let pkg_dependencies = pkgs.items_dependencies();
@@ -158,7 +126,7 @@ pub fn populate_manifest_cache(
         Packages::All => {
             let mut seen_pkg_ids: HashMap<PackageID, ()> = HashMap::new();
 
-            for (_dep_id, dep) in dependencies.iter().enumerate() {
+            for _dep_id in 0..dependencies.len() {
                 let dep_id: DependencyID = DependencyID::try_from(_dep_id).expect("int cast");
 
                 let pkg_id = resolutions[dep_id as usize];
@@ -189,25 +157,31 @@ pub fn populate_manifest_cache(
                 // holds only `&mut manifests`.
                 let scope =
                     bun_ptr::BackRef::new(mgr_ref.options.scope_for_package_name(pkg_name_slice));
+                let mut expired = false;
                 // SAFETY: `manifests` is disjoint from `options`/`lockfile`;
                 // `manager_ptr` is the SRW root.
-                let cached = unsafe { &mut (*manager_ptr).manifests }.by_name(
+                let cached = unsafe { &mut (*manager_ptr).manifests }.by_name_allow_expired(
                     cache_ctx,
                     scope.get(),
                     pkg_name_slice,
-                    ManifestLoad::LoadFromMemoryFallbackToDisk,
+                    Some(&mut expired),
                     needs_extended_manifest,
                 );
-                if cached.is_none() {
+                // A published version's metadata never changes, so an expired manifest is still
+                // good enough if it lists the resolved version.
+                let has_version = cached.is_some_and(|manifest| {
+                    !expired || manifest.find_by_version(res.npm().version).is_some()
+                });
+                if !has_version {
                     start_manifest_task(
                         // SAFETY: `manager_ptr` is the SRW provenance root;
                         // `start_manifest_task` only touches the network-task
                         // pool / progress bar / log, never `lockfile.buffers`
                         // or `lockfile.packages`, so the outstanding shared
-                        // slices (`pkg_name_slice`, `dep`) stay valid.
+                        // slice (`pkg_name_slice`) stays valid.
                         unsafe { &mut *manager_ptr },
                         pkg_name_slice,
-                        dep,
+                        false,
                         needs_extended_manifest,
                     )?;
                 }
@@ -250,7 +224,6 @@ pub fn populate_manifest_cache(
                         cache_ctx,
                         scope.get(),
                         package_name,
-                        ManifestLoad::LoadFromMemoryFallbackToDisk,
                         needs_extended_manifest,
                     );
                     if cached.is_none() {
@@ -259,10 +232,10 @@ pub fn populate_manifest_cache(
                             // root; `start_manifest_task` only touches the
                             // network-task pool / progress bar / log, never
                             // `lockfile.buffers` or `lockfile.packages`, so
-                            // `package_name` / `dep` stay valid.
+                            // `package_name` stays valid.
                             unsafe { &mut *manager_ptr },
                             package_name,
-                            dep,
+                            dep.behavior.is_required(),
                             needs_extended_manifest,
                         )?;
 
@@ -274,6 +247,37 @@ pub fn populate_manifest_cache(
                 }
             }
         }
+        Packages::Exact(ids) => {
+            for &pkg_id in ids {
+                if pkg_resolutions[pkg_id as usize].tag != ResolutionTag::Npm {
+                    continue;
+                }
+                let package_name = pkg_names[pkg_id as usize].slice(string_buf);
+                let needs_extended_manifest = mgr_ref.options.minimum_release_age_ms.is_some();
+                let scope =
+                    bun_ptr::BackRef::new(mgr_ref.options.scope_for_package_name(package_name));
+                // SAFETY: `manifests` is disjoint from `options`/`lockfile`; `manager_ptr` is the SRW root.
+                let cached = unsafe { &mut (*manager_ptr).manifests }.by_name(
+                    cache_ctx,
+                    scope.get(),
+                    package_name,
+                    needs_extended_manifest,
+                );
+                if cached.is_none() {
+                    start_manifest_task(
+                        // SAFETY: SRW root; `start_manifest_task` never mutates `lockfile`, so `package_name` stays valid.
+                        unsafe { &mut *manager_ptr },
+                        package_name,
+                        false,
+                        needs_extended_manifest,
+                    )?;
+                    // SAFETY: SRW root; network-queue flush does not mutate `lockfile`.
+                    run_tasks::flush_network_queue(unsafe { &mut *manager_ptr });
+                    // SAFETY: SRW root; task scheduler does not mutate `lockfile`.
+                    let _ = run_tasks::schedule_tasks(unsafe { &mut *manager_ptr });
+                }
+            }
+        }
     }
 
     // SAFETY: provenance root; no live shared borrows of `*manager_ptr` remain.
@@ -281,65 +285,38 @@ pub fn populate_manifest_cache(
     run_tasks::flush_network_queue(manager);
     let _ = run_tasks::schedule_tasks(manager);
 
-    if run_tasks::pending_task_count(manager) > 0 {
-        struct RunClosure {
-            // PORT NOTE: Zig stores `*PackageManager` non-exclusively;
-            // `sleep_until` also receives this raw pointer, so storing
-            // `&mut PackageManager` here would alias under Stacked Borrows.
-            manager: *mut PackageManager,
-            err: Option<bun_core::Error>,
-        }
-        impl RunClosure {
-            pub(crate) fn is_done(closure: &mut Self) -> bool {
-                // SAFETY: `closure.manager` is the raw provenance root set
-                // below; `sleep_until`/`tick_raw` hold no `&mut` across this
-                // callback, so this is the unique live borrow.
-                let manager = unsafe { &mut *closure.manager };
-                let log_level = manager.options.log_level;
-                // PORT NOTE: void RunTasksCallbacks — `extract_ctx` is unit. Do NOT pass
-                // `manager` as both receiver and ctx (aliased &mut). Zig passed
-                // `(comptime *PackageManager, closure.manager)`; the generic context
-                // pair collapses to `&mut ()` in Rust.
-                if let Err(err) = run_tasks::run_tasks::<ManifestsOnlyCallbacks>(
-                    manager,
-                    &mut (),
-                    true,
-                    log_level,
-                ) {
-                    closure.err = Some(err);
-                    return true;
-                }
-
-                run_tasks::pending_task_count(manager) == 0
-            }
+    if manager.pending_task_count() > 0 {
+        // `run_tasks` names the bar when a manifest download completes, and `start_manifest_task` starts none when every name is cached or already requested by a queued row.
+        if log_level.show_progress() {
+            manager.start_progress_bar_if_none();
         }
 
-        // Derive the raw provenance root first so both `sleep_until` and the
-        // closure body's `&mut *run_closure.manager` share the same SRW tag.
-        let mgr: *mut PackageManager = manager;
-        let mut run_closure = RunClosure {
-            manager: mgr,
-            err: None,
-        };
-        // SAFETY: `mgr` is derived from the live exclusive `manager` borrow;
-        // `sleep_until` is an associated fn taking `*mut PackageManager` and
-        // `tick_raw` holds no `&mut event_loop` across `is_done`, so the
-        // callback's `&mut *run_closure.manager` is the unique live borrow.
-        unsafe { PackageManager::sleep_until(mgr, &mut run_closure, RunClosure::is_done) };
+        let mut result = Ok(());
+        manager.sleep_until(|manager| {
+            let log_level = manager.options.log_level;
+            result = run_tasks::run_tasks(manager, Caller::ManifestCache, true, log_level);
+            result.is_err() || manager.pending_task_count() == 0
+        });
 
         if log_level.show_progress() {
-            // SAFETY: `mgr` is still the live provenance root; `sleep_until`
-            // has returned so no competing borrow exists.
-            unsafe { (*mgr).end_progress_bar() };
+            manager.end_progress_bar();
             Output::flush();
         }
 
-        if let Some(err) = run_closure.err {
-            return Err(err);
-        }
+        result?;
     }
 
     Ok(())
 }
 
-// ported from: src/install/PackageManager/PopulateManifestCache.zig
+/// Prints the fetch failures a [`Packages::Ids`] pass logged; true when one of them is a required dependency's.
+pub fn print_fetch_failures(manager: &PackageManager) -> crate::Result<bool> {
+    let log = manager.log_mut();
+    let failed_required = log.has_errors();
+    if !log.msgs.is_empty() {
+        Output::flush();
+        log.print(Output::error_writer())?;
+        log.reset();
+    }
+    Ok(failed_required)
+}

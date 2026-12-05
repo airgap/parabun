@@ -1,7 +1,8 @@
-#![feature(allocator_api)]
-#![feature(adt_const_params)]
+#![feature(adt_const_params, allocator_ext, ascii_char)]
+#![feature(core_io, core_io_borrowed_buf, vec_split_at_spare)]
 #![feature(thread_local)] // bare `__thread` slot for `thread_id::current()` cache
-#![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
+#![feature(freeze)] // `impl_field_parent!`'s `shared` arm rejects `Freeze` children at compile time
+#![allow(non_snake_case)]
 // bun_core is the T0 foundation crate that bun_threading, bun_sys, and
 // bun_collections depend on; importing any of them to satisfy the disallowed-*
 // lints would create a dependency cycle. `output`/`Progress`/`Global` here ARE
@@ -15,17 +16,24 @@
 
 pub mod Global;
 pub mod atomic_cell;
+pub mod c_str_list;
+pub mod ci_info;
+pub mod comptime_string_map;
+pub mod error;
 pub mod hint;
 pub mod result;
+pub mod round_trip;
+pub mod scoped;
+#[cfg(unix)]
+pub mod signal;
 pub mod thread_id;
 pub mod tty;
 pub mod util;
 pub use atomic_cell::{Atom, AtomicCell, ThreadCell};
+pub use c_str_list::{CStrList, CStrRef, CStringList};
 
 /// Shared state-machine tag for the streaming (de)compressors in
-/// `bun_brotli` / `bun_zlib` / `bun_zstd`. Mirrors the identical
-/// `pub const State = enum { Uninitialized, Inflating, End, Error }`
-/// nested in each Zig reader/compressor struct.
+/// `bun_zstd`.
 pub mod compress {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum State {
@@ -37,8 +45,10 @@ pub mod compress {
 }
 pub mod heap;
 
+pub mod current_work;
 pub mod debug;
 pub mod env;
+pub mod file_steps;
 #[cfg(windows)]
 pub mod windows_sys;
 pub mod wtf;
@@ -48,25 +58,19 @@ pub mod wtf;
 // `bun_core ↔ bun_string` dep cycle. The `bun_string` crate is now a
 // one-line re-export shim over this module.
 // ──────────────────────────────────────────────────────────────────────────
+pub mod ip_address;
 pub mod string;
 pub use ::bstr::{BStr, BString, ByteSlice};
-/// `bun.strings` (the full SIMD-backed `immutable` module). Distinct from the
-/// scalar-fallback `crate::strings` shim below — several names
-/// (`index_of_char`, `CodepointIterator`, `Encoding`) differ in signature.
-/// Callers that previously wrote `bun_core::strings::X` import this.
-pub use string::immutable;
 pub use string::string_joiner::StringJoiner;
 pub use string::{
-    ByteString, STRING_ALLOCATION_LIMIT, ZigStringGithubActionFormatter, cheap_prefix_normalizer,
-    escape_reg_exp, identifier, lexer, lexer_tables, parse_double, printer, quote_for_json,
-    string_joiner, write, zig_string,
+    EncodedSlice, HashedString, MutableString, NodeEncoding, String, StringBuilder, StringOrView,
+    StringView, Utf8Bytes, Utf8WithString, WTFStringImpl, WTFStringImplExt, WTFStringImplStruct,
 };
 pub use string::{
-    HashedString, MutableString, NodeEncoding, OwnedString, OwnedStringCell,
-    SliceWithUnderlyingString, SmolStr, String, StringBuilder, WTFStringImpl, WTFStringImplExt,
-    WTFStringImplStruct, ZigString, ZigStringSlice,
+    STRING_ALLOCATION_LIMIT, escape_reg_exp, identifier, lexer, lexer_tables, parse_double,
+    printer, quote_for_json, string_joiner, write,
 };
-pub use string::{StringPointer, Tag, slice_to_nul, slice_to_nul_mut};
+pub use string::{StringPointer, Tag, slice_to_nul};
 
 // ──────────────────────────────────────────────────────────────────────────
 // Low-tier homes for types the merged `string` module needs that previously
@@ -74,14 +78,12 @@ pub use string::{StringPointer, Tag, slice_to_nul, slice_to_nul_mut};
 // merge would otherwise cycle). The original crates re-export these.
 // ──────────────────────────────────────────────────────────────────────────
 pub mod external_shared;
-pub use external_shared::{
-    ExternalShared, ExternalSharedDescriptor, ExternalSharedOptional, WTFString,
-};
+pub use external_shared::{ExternalShared, ExternalSharedDescriptor, WTFString};
 pub mod bounded_array;
 pub use bounded_array::{BoundedArray, BoundedArrayAligned};
 
-/// Bit-cast between fn-pointer types. Replaces Zig `@ptrCast` on a function
-/// pointer when erasing only the *pointee type* of one or more thin-pointer
+/// Bit-cast between fn-pointer types — for erasing only the *pointee type*
+/// of one or more thin-pointer
 /// parameters (e.g. `extern "C" fn(*mut Ctx, …)` ↔ `extern "C" fn(*mut c_void,
 /// …)`). Const-generic `transmute` rejects fn types; an as-cast can't change
 /// arity. This stays one audited helper and rejects non-pointer-sized
@@ -105,8 +107,8 @@ pub const unsafe fn cast_fn_ptr<F: Copy, G: Copy>(f: F) -> G {
         assert!(core::mem::align_of::<G>() == core::mem::align_of::<fn()>());
     }
     // SAFETY: caller contract — `F` and `G` are ABI-identical fn pointers.
-    // `read` of a pointer-sized `Copy` value through a same-size cast is the
-    // bitwise reinterpretation `@ptrCast` performs.
+    // `read` of a pointer-sized `Copy` value through a same-size, same-align
+    // cast is a defined bitwise reinterpretation of the fn pointer.
     unsafe { (&raw const f).cast::<G>().read() }
 }
 
@@ -132,20 +134,6 @@ impl<T> RawSlice<T> {
     #[inline]
     pub const fn new(s: &[T]) -> Self {
         RawSlice(core::ptr::from_ref(s))
-    }
-    /// Wrap a raw slice pointer.
-    ///
-    /// # Safety
-    /// `p` must either be a (dangling, len 0) empty slice or point to `len`
-    /// initialized `T` that remain live and stable for the lifetime of every
-    /// `RawSlice` copied from the result.
-    #[inline]
-    pub const unsafe fn from_raw(p: *const [T]) -> Self {
-        RawSlice(p)
-    }
-    #[inline]
-    pub const fn as_ptr(self) -> *const [T] {
-        self.0
     }
     #[inline]
     pub const fn len(self) -> usize {
@@ -215,134 +203,42 @@ unsafe impl<T: Sync> Send for RawSlice<T> {}
 // SAFETY: same reasoning as the `Send` impl above — `&[T]: Sync ⇔ T: Sync`.
 unsafe impl<T: Sync> Sync for RawSlice<T> {}
 
-/// Port of Zig's `std.os.environ` global (`[][*:0]u8`). On Windows the
-/// startup path `bun_sys::windows::env::convert_env_to_wtf8` overwrites this
-/// with a WTF-8-encoded envp slice; `getenvZ` then reads it via
-/// `os::environ()`. POSIX builds leave it empty and use libc's `environ`.
+/// The WTF-8 envp that `bun_sys::windows::env::convert_env_to_wtf8` sets at startup.
 #[cfg(windows)]
 pub mod os {
-    use core::ffi::c_char;
+    use crate::CStrList;
 
-    // Stored as raw (ptr, len) — NOT `&'static mut [_]` — so `environ()` (which
-    // hands out a shared `&[_]`) never aliases a live `&mut`. Zig's
-    // `std.os.environ` is a plain slice global with no exclusivity guarantee;
-    // mirroring that with `&'static mut` would be UB the moment a reader
-    // borrows while a writer holds the swapped-out `&mut`.
-    static mut ENVIRON: (*mut *mut c_char, usize) = (core::ptr::null_mut(), 0);
+    static mut ENVIRON: CStrList<'static> = CStrList::new(&[None]);
 
-    /// Swap in a new envp slice; returns the previous (ptr, len) pair (Zig:
-    /// `orig_environ = std.os.environ; std.os.environ = new`).
-    /// SAFETY: single-threaded startup only.
-    pub unsafe fn take_environ() -> (*mut *mut c_char, usize) {
-        // `&raw mut` (no intermediate `&mut`) — `static_mut_refs` is hard-denied
-        // under rust_2024_compatibility, and we never need a borrow here.
-        unsafe { core::ptr::replace(&raw mut ENVIRON, (core::ptr::null_mut(), 0)) }
+    /// # Safety
+    /// No other thread can call [`environ`] yet, and only the last item of `environ` is `None`.
+    pub unsafe fn set_environ(environ: CStrList<'static>) {
+        // SAFETY: fn contract.
+        unsafe { ENVIRON = environ };
     }
-    /// SAFETY: single-threaded startup only; `ptr` must be valid for `len`
-    /// elements for the process lifetime (leaked allocation).
-    pub unsafe fn set_environ(ptr: *mut *mut c_char, len: usize) {
-        unsafe {
-            core::ptr::write(&raw mut ENVIRON, (ptr, len));
-        }
-    }
-    /// Borrowed view of the current envp slice (read side of `std.os.environ`).
-    /// SAFETY: caller must not race with `set_environ`.
-    pub unsafe fn environ() -> &'static [*mut c_char] {
-        unsafe {
-            let (p, n) = core::ptr::read(&raw const ENVIRON);
-            if p.is_null() {
-                &[]
-            } else {
-                core::slice::from_raw_parts(p, n)
-            }
-        }
+    /// Empty until [`set_environ`] is called.
+    pub fn environ() -> CStrList<'static> {
+        // SAFETY: only `set_environ` writes it, before another thread can get here.
+        unsafe { ENVIRON }
     }
 }
 
-pub mod deprecated;
+pub mod code_generation;
 pub mod env_var;
 pub mod feature_flags;
-
-/// Tier-0 path-separator predicates. Sunk from `bun_paths` so `bun_core::util`
-/// (dirname, which) can use them without an upward dep. `bun_paths` re-exports
-/// these as the canonical `is_sep_*` set.
-pub mod path_sep {
-    use crate::strings::PathByte;
-    pub use bun_alloc::{SEP, SEP_STR};
-
-    // ─── u8 const fns (kept const for match-guard / const-eval callers) ─────
-
-    /// Zig: `bun.path.isSepAny` — `/` **or** `\` on every target.
-    /// Use for parsing user-supplied / cross-platform path strings (tsconfig,
-    /// archive entries, Windows drive prefixes).
-    #[inline(always)]
-    pub const fn is_sep_any(c: u8) -> bool {
-        c == b'/' || c == b'\\'
-    }
-
-    /// Host-OS-native separator predicate: accepts `\` only when *compiled*
-    /// for Windows. Use when matching against real on-disk paths (glob, joins,
-    /// `which`, dirname).
-    #[inline(always)]
-    pub const fn is_sep_native(c: u8) -> bool {
-        c == b'/' || (cfg!(windows) && c == b'\\')
-    }
-
-    // ─── PathByte-generic forms (u8 / u16) ──────────────────────────────────
-
-    #[inline(always)]
-    pub fn is_sep_posix_t<T: PathByte>(c: T) -> bool {
-        c == T::from_u8(b'/')
-    }
-
-    #[inline(always)]
-    pub fn is_sep_win32_t<T: PathByte>(c: T) -> bool {
-        c == T::from_u8(b'\\')
-    }
-
-    #[inline(always)]
-    pub fn is_sep_any_t<T: PathByte>(c: T) -> bool {
-        c == T::from_u8(b'/') || c == T::from_u8(b'\\')
-    }
-
-    #[inline(always)]
-    pub fn is_sep_native_t<T: PathByte>(c: T) -> bool {
-        if cfg!(windows) {
-            is_sep_any_t(c)
-        } else {
-            is_sep_posix_t(c)
-        }
-    }
-
-    /// Host-OS-native absolute-path predicate (Zig: `std.fs.path.isAbsolute`).
-    /// POSIX: leading `/`. Windows: leading `/` or `\`, or 3-byte `X:/`|`X:\`
-    /// — faithful to Zig std: **no** alphabetic gate on the drive byte, and a
-    /// bare `X:` with no trailing separator is **not** absolute.
-    ///
-    /// Sunk from `bun_paths::is_absolute` so tier-0 (`util::which`) and
-    /// tier-2+ share a single impl.
-    #[inline]
-    pub const fn is_absolute_native(p: &[u8]) -> bool {
-        #[cfg(not(windows))]
-        {
-            !p.is_empty() && p[0] == b'/'
-        }
-        #[cfg(windows)]
-        {
-            if p.is_empty() {
-                return false;
-            }
-            if is_sep_any(p[0]) {
-                return true;
-            }
-            p.len() >= 3 && p[1] == b':' && is_sep_any(p[2])
-        }
-    }
-}
+pub use code_generation::{
+    CODE_GENERATION_FROM_STRINGS_DISALLOWED_BY_BUILD, CodeGenerationFromStrings,
+    code_generation_from_strings, code_generation_from_strings_by_flags,
+    disallow_code_generation_for_compiled_program,
+    disallow_code_generation_for_removed_interpreter, disallow_code_generation_from_strings,
+    is_code_generation_disallowed_by_compiled_program, is_code_generation_disallowed_by_trimming,
+    is_strict_only_beside_compiled_program, run_no_compiled_program_on_this_thread,
+    runs_no_compiled_program,
+};
 
 // ─── libm shims ───────────────────────────────────────────────────────────────
-// Canonical extern for libm's `powf`/`pow` (Zig: `bun.zig` `pub extern "c" fn
-// powf`). Hot CSS color-space conversion paths (gam_srgb, lab, prophoto) call
+// Canonical extern for libm's `powf`/`pow`.
+// Hot CSS color-space conversion paths (gam_srgb, lab, prophoto) call
 // the safe wrapper below; keep `#[inline]` so cross-crate use stays a direct
 // libm call.
 unsafe extern "C" {
@@ -356,69 +252,31 @@ pub fn powf(x: f32, y: f32) -> f32 {
     libm_powf(x, y)
 }
 
-/// Safe `Vec` growth helpers — consolidate the
-/// `reserve(n); spare_capacity_mut(); MaybeUninit::write…; unsafe set_len(n)`
-/// pattern (S025) so the single `unsafe { set_len }` lives here behind a
-/// locally-proven invariant instead of being open-coded at every fill site.
+/// `Vec` growth helpers.
 pub mod vec {
     /// Extend `v` by `n` elements, each produced by `f(i)` for `i in 0..n`.
     ///
-    /// Equivalent to `for i in 0..n { v.push(f(i)) }` but reserves once and
-    /// writes through `spare_capacity_mut()` so no per-element capacity check
-    /// or length bump occurs in the hot loop. Replaces the Zig-ported
-    /// `reserve; ptr::write…; set_len` blocks where the fill is a pure
-    /// per-index function (constant, default, or `i`-derived).
+    /// Like `for i in 0..n { v.push(f(i)) }`, but the iterator is `TrustedLen`, so `extend` reserves once.
     ///
     /// Panic-safety: if `f` panics at index `k`, `v.len()` is left at its
     /// original value plus `k` — every exposed element is initialized, and the
     /// partially-written tail stays in spare capacity (never dropped).
     #[inline]
-    pub fn extend_from_fn<T>(v: &mut Vec<T>, n: usize, mut f: impl FnMut(usize) -> T) {
-        v.reserve(n);
-        let prev = v.len();
-        let spare = v.spare_capacity_mut();
-        debug_assert!(spare.len() >= n);
-        for (i, slot) in spare[..n].iter_mut().enumerate() {
-            // `MaybeUninit::write` never drops the (uninitialized) prior
-            // contents — it is a raw `ptr::write`.
-            slot.write(f(i));
-        }
-        // SAFETY:
-        // - `reserve(n)` guarantees `capacity >= prev + n`.
-        // - Every slot in `spare[..n]` (i.e. `v[prev .. prev+n]`) was just
-        //   initialized via `MaybeUninit::write` in the loop above, so the
-        //   newly-exposed range contains only valid `T`.
-        // Panic note: if `f` panics mid-loop, `len` is still `prev`, so the
-        // already-written prefix stays in spare capacity and is *leaked* (not
-        // dropped) — sound, and acceptable for the constant/`Default`/index
-        // fills this helper targets.
-        unsafe { v.set_len(prev + n) };
+    pub fn extend_from_fn<T>(v: &mut Vec<T>, n: usize, f: impl FnMut(usize) -> T) {
+        v.extend((0..n).map(f));
     }
 
-    /// Append `n` copies of `value` to `v`. Zig: `std.ArrayList.appendNTimes` —
-    /// `ensureUnusedCapacity(n); @memset(unusedCapacitySlice()[0..n], value); len += n`.
-    ///
-    /// Unlike `v.extend(repeat_n(value, n))` or a `for _ { v.push(value) }` loop,
-    /// this reserves once and fills via `[MaybeUninit<T>]::fill` (lowers to
-    /// `memset` for byte-sized `T`, vectorized stores for wider `Copy` types) —
-    /// no per-element `RawVec` capacity branch in the hot loop.
-    #[inline]
-    pub fn push_n<T: Copy>(v: &mut Vec<T>, value: T, n: usize) {
-        v.reserve(n);
-        let prev = v.len();
-        v.spare_capacity_mut()[..n].fill(core::mem::MaybeUninit::new(value));
-        // SAFETY: `reserve(n)` ⇒ `spare_capacity_mut().len() >= n`, so `[..n]`
-        // is in-bounds; every slot in it was just initialized via `fill`, and
-        // `T: Copy` means no drop obligations are skipped.
-        unsafe { v.set_len(prev + n) };
+    /// `vec![0; len]` that reports a refusal. The allocator does not touch pages that are new from the OS.
+    pub fn try_zeroed<T: bun_pod::Zeroable>(len: usize) -> Result<Vec<T>, bun_alloc::AllocError> {
+        let zeroed = Box::<[T]>::try_new_zeroed_slice(len).map_err(|_| bun_alloc::AllocError)?;
+        // SAFETY: `T: Zeroable` asserts the all-zero bit pattern is a valid `T`.
+        Ok(unsafe { zeroed.assume_init() }.into_vec())
     }
 
     /// Extend `v` by `n` `T::default()` elements and return a mutable slice
     /// of the newly-appended tail (`&mut v[prev_len .. prev_len + n]`).
     ///
-    /// Replaces the Zig-ported `reserve(n); set_len(len+n); &mut v[len..]`
-    /// pattern (S022) where the tail is immediately overwritten by a clone/
-    /// fill loop — the default-fill keeps every exposed `T` valid even if the
+    /// The default-fill keeps every exposed `T` valid even if the
     /// caller bails partway through writing.
     #[inline]
     pub fn grow_default<T: Default>(v: &mut Vec<T>, n: usize) -> &mut [T] {
@@ -428,9 +286,7 @@ pub mod vec {
     }
 
     /// Reserve `additional`, advance `len` by `additional`, and return the
-    /// newly-exposed (uninitialized) tail. Zig `ArrayList.addManyAsSlice`.
-    /// Generic free-fn form of `bun_collections::VecExt::writable_slice` so
-    /// `bun_core::string` can call it without a `bun_collections` edge.
+    /// newly-exposed (uninitialized) tail.
     ///
     /// # Safety
     /// Caller must fully write the returned slice before any read of
@@ -444,34 +300,13 @@ pub mod vec {
         &mut v[prev..]
     }
 
-    /// As [`writable_slice`] but skips `reserve`; caller must guarantee
-    /// `len + additional <= capacity` (debug-asserted). Zig:
-    /// `ArrayList.addManyAsSliceAssumeCapacity`.
-    ///
-    /// # Safety
-    /// `v.len() + additional <= v.capacity()`, and the returned slice must be
-    /// fully written before any read.
-    #[inline]
-    pub(crate) unsafe fn writable_slice_assume_capacity<T>(
-        v: &mut Vec<T>,
-        additional: usize,
-    ) -> &mut [T] {
-        debug_assert!(v.len() + additional <= v.capacity());
-        let prev = v.len();
-        // SAFETY: caller contract — capacity asserted; slice fully written before any read.
-        unsafe { v.set_len(prev + additional) };
-        &mut v[prev..]
-    }
-
     /// Drop the first `n` elements of `v` in place via overlapping memmove
     /// (`copy_within(n.., 0)`) + `truncate`, retaining capacity. Equivalent
     /// to `v.drain(..n)` for `T: Copy` but without the iterator machinery.
     ///
     /// `n == 0` is a no-op; `n >= len` degenerates to `clear()` (capacity
     /// retained). All current callers are `Vec<u8>` ring/line buffers
-    /// shifting a consumed prefix down after a partial write/parse — the Zig
-    /// port open-coded `std.mem.copyForwards` + `items.len -= n` at every
-    /// site.
+    /// shifting a consumed prefix down after a partial write/parse.
     #[inline]
     pub fn drain_front<T: Copy, A: core::alloc::Allocator>(v: &mut Vec<T, A>, n: usize) {
         if n == 0 {
@@ -486,12 +321,11 @@ pub mod vec {
         v.truncate(len - n);
     }
 
-    // ── Zig `ArrayList(u8).unusedCapacitySlice()` family ──────────────────
-    // The Zig stdlib has ONE helper and ~30 call sites; the Rust port had
-    // grown 11 hand-rolled `spare_capacity_mut().as_mut_ptr().cast::<u8>()`
-    // + `set_len(len+n)` copies because `spare_capacity_mut` returns
-    // `MaybeUninit<u8>` and every C-ABI fill site (read/recv/pread, simdutf,
-    // zlib, zstd, libdeflate, base64) needs `*mut u8` / `&mut [u8]`.
+    // ── Spare-capacity fill helpers ────────────────────────────────────────
+    // Consolidates 11 hand-rolled `spare_capacity_mut().as_mut_ptr().cast::<u8>()`
+    // + `set_len(len+n)` copies: `spare_capacity_mut` returns
+    // `MaybeUninit<u8>` and every C-ABI fill site (simdutf,
+    // base64) needs `*mut u8` / `&mut [u8]`.
 
     /// View `v[len..capacity]` as a write-only `&mut [u8]` for an FFI /
     /// syscall producer to fill. Pair with [`commit_spare`] (or use
@@ -511,10 +345,10 @@ pub mod vec {
         unsafe { core::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), spare.len()) }
     }
 
-    /// `reserve(n)` then [`spare_bytes_mut`] — the libuv `uv_alloc_cb` shape
-    /// (and the dominant call pattern at every C-ABI fill site that wants "at
-    /// least `n` bytes of headroom"). Prefer this over `fill_spare` when the
-    /// commit must happen on a separate control-flow arm from the obtain
+    /// `reserve(n)` then [`spare_bytes_mut`] — the dominant call pattern at
+    /// every C-ABI fill site that wants "at least `n` bytes of headroom".
+    /// Prefer this over `fill_spare` when the commit must happen on a separate
+    /// control-flow arm from the obtain
     /// (e.g. across an `await`, or after an error-early-return).
     ///
     /// # Safety
@@ -524,23 +358,6 @@ pub mod vec {
         v.reserve(n);
         // SAFETY: caller upholds the write-only contract of `spare_bytes_mut`.
         unsafe { spare_bytes_mut(v) }
-    }
-
-    /// View the **entire** allocation `v[0..capacity]` as `&mut [u8]` (Zig:
-    /// `ArrayList.allocatedSlice()`). For the spare-only `[len..capacity]`
-    /// view use [`spare_bytes_mut`].
-    ///
-    /// # Safety
-    /// Bytes in `[len, capacity)` are uninitialized; treat that tail as
-    /// write-only (same contract as [`spare_bytes_mut`]). The caller must not
-    /// rely on the tail's prior contents.
-    #[inline]
-    pub unsafe fn allocated_bytes_mut(v: &mut Vec<u8>) -> &mut [u8] {
-        let cap = v.capacity();
-        // SAFETY: `as_mut_ptr()` returns a pointer valid for `cap` bytes of
-        // the backing allocation; caller upholds the write-only contract on
-        // the uninitialized tail.
-        unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr(), cap) }
     }
 
     /// Advance `v.len()` by `n` after a producer has initialized the first
@@ -588,6 +405,58 @@ pub mod vec {
             r
         }
     }
+
+    pub use core::io::{BorrowedBuf, BorrowedCursor};
+
+    /// Appends what `fill` writes to its cursor: the spare capacity of `v`, up to `max` items.
+    #[inline]
+    pub fn append_with<T: Copy, R>(
+        v: &mut Vec<T>,
+        max: usize,
+        fill: impl FnOnce(BorrowedCursor<'_, T>) -> R,
+    ) -> R {
+        append_behind(v, max, |_, spare| fill(spare))
+    }
+
+    /// The same, and `fill` gets to see what is in `v`.
+    #[inline]
+    pub fn append_behind<T: Copy, R>(
+        v: &mut Vec<T>,
+        max: usize,
+        fill: impl FnOnce(&[T], BorrowedCursor<'_, T>) -> R,
+    ) -> R {
+        let (items, spare) = v.split_at_spare_mut();
+        let max = max.min(spare.len());
+        let mut buf = BorrowedBuf::from(&mut spare[..max]);
+        let result = fill(items, buf.unfilled());
+        let filled = buf.len();
+        // SAFETY: the filled part of a `BorrowedBuf` is initialized, and starts where `v` ends.
+        unsafe { v.set_len(v.len() + filled) };
+        result
+    }
+
+    /// The stack-array form of [`spare_bytes_mut`]: `N` uninitialized bytes for a producer that reports how many it wrote.
+    pub struct UninitBuf<const N: usize>(core::mem::MaybeUninit<[u8; N]>);
+
+    impl<const N: usize> UninitBuf<N> {
+        #[inline(always)]
+        pub const fn uninit() -> Self {
+            Self(core::mem::MaybeUninit::uninit())
+        }
+
+        #[inline(always)]
+        pub fn as_mut_ptr(&mut self) -> *mut u8 {
+            self.0.as_mut_ptr().cast::<u8>()
+        }
+
+        /// # Safety
+        /// Write-only view, same contract as [`spare_bytes_mut`]: only a producer may store into it, and only the prefix it reports may be read back.
+        #[inline(always)]
+        pub unsafe fn as_bytes_mut(&mut self) -> &mut [u8] {
+            // SAFETY: `MaybeUninit<[u8; N]>` has the layout of `[u8; N]`; the caller upholds the write-only contract.
+            unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr(), N) }
+        }
+    }
 }
 
 #[path = "Progress.rs"]
@@ -596,53 +465,24 @@ pub mod fmt;
 #[path = "output.rs"]
 pub mod output;
 
-// `bun_core` (T0) cannot name `bun_sys` I/O primitives. Single-variant
-// link-interface (owner is unused / null); `bun_sys` provides the `Sys` arm.
-bun_dispatch::link_interface! {
-    pub OutputSink[Sys] {
-        fn stderr() -> output::File;
-        fn make_path(cwd: Fd, dir: &[u8]) -> core::result::Result<(), Error>;
-        fn create_file(cwd: Fd, path: &[u8]) -> core::result::Result<Fd, Error>;
-        fn quiet_writer_from_fd(fd: Fd) -> output::QuietWriter;
-        fn quiet_writer_adapt(qw: output::QuietWriter, buf: *mut u8, len: usize) -> output::QuietWriterAdapter;
-        fn quiet_writer_flush(qw: &mut output::QuietWriter);
-        fn quiet_writer_write_all(qw: &mut output::QuietWriter, bytes: &[u8]) -> bool;
-        fn quiet_writer_fd(qw: &output::QuietWriter) -> Fd;
-        fn tty_winsize(fd: Fd) -> Option<Winsize>;
-        fn is_terminal(fd: Fd) -> bool;
-        fn read(fd: Fd, buf: &mut [u8]) -> core::result::Result<usize, Error>;
-    }
-}
-
-impl OutputSink {
-    pub const SYS: Self = Self {
-        kind: OutputSinkKind::Sys,
-        owner: core::ptr::null_mut(),
-    };
-}
-
-// `bun_core` (T0) cannot name `bun_errno` (cycle). Single-variant link-interface
-// (owner is unused / null); `bun_errno` provides the `Sys` arm. Gives `result.rs`
-// access to the per-OS `SystemErrno` strum table without duplicating it here.
-bun_dispatch::link_interface! {
-    pub ErrnoNames[Sys] {
-        fn name(errno: i32) -> Option<&'static str>;
-        fn max_dense() -> u32;
-    }
-}
-
-impl ErrnoNames {
-    pub const SYS: Self = Self {
-        kind: ErrnoNamesKind::Sys,
-        owner: core::ptr::null_mut(),
-    };
+// Defined in `bun_sys` and `bun_errno`, which depend on this crate.
+bun_dispatch::declare_linked! {
+    fn __bun_sys_create_file(cwd: Fd, path: &[u8]) -> CrateResult<Fd>;
+    fn __bun_sys_write_all_to_stdio(fd: Fd, bytes: &[u8]) -> CrateResult<()>;
+    fn __bun_sys_tty_winsize(fd: Fd) -> Option<Winsize>;
+    fn __bun_sys_isatty(fd: Fd) -> bool;
+    fn __bun_sys_read(fd: Fd, buf: &mut [u8]) -> CrateResult<usize>;
+    fn system_errno_name(errno: i32) -> Option<&'static str>;
 }
 
 /// Compile-time `<tag>` → ANSI rewrite (proc-macro). Re-exported at crate root
 /// so `$crate::pretty_fmt!` resolves from the wrapper macros in `output.rs`.
 pub use bun_core_macros::{EnumTag, pretty_fmt};
+pub use bun_dispatch::{declare_linked, define_linked};
 
-/// Stand-in for Zig's `@import("build_options")`. Values are written at
+pub enum LinkedSignatures {}
+
+/// Build-time configuration values. Written at
 /// configure time by `scripts/build/buildOptionsRs.ts` from the resolved
 /// `Config` and `include!()`'d here; `build.rs` exports `BUN_CODEGEN_DIR`
 /// and fingerprints the file so a sha/version change recompiles this crate.
@@ -653,23 +493,23 @@ pub mod build_options {
 // ── re-exports (the tier-0 surface downstream crates need) ────────────────
 pub use bun_alloc::oom_from_alloc;
 pub use bun_alloc::{
-    Alignment, AllocError, Allocator, is_slice_in_buffer, is_slice_in_buffer_t, out_of_memory,
-    page_size, range_of_slice_in_buffer,
+    AllocError, is_slice_in_buffer, is_slice_in_buffer_t, out_of_memory, page_size,
 };
 // FFI ABI-safety primitives — `bun_opaque` is the zero-dep `#![no_std]` crate
 // that hosts both the opaque-handle macro and the layout-assert macro, so all
 // "FFI shape invariant" tooling lives in one file. Re-exported here so callers
 // can write `bun_core::assert_ffi_layout!(...)` without naming `bun_opaque`.
 pub use Global::*;
-pub use bun_opaque::{FfiLayout, assert_ffi_discr, assert_ffi_layout};
-pub use ffi::{Zeroable, boxed_zeroed, boxed_zeroed_unchecked};
-pub use result::*;
+pub use bun_opaque::{assert_ffi_discr, assert_ffi_layout};
+pub use error::{Error, Error as CrateError, Result as CrateResult};
+pub use ffi::{Zeroable, boxed_zeroed};
+pub use result::coreutils_error_map;
 pub use tty::Winsize;
 pub use util::*;
 
 // ── intrusive-container parent recovery ───────────────────────────────────
 //
-// Port of Zig's parent-from-field intrinsic. Intrusive data structures (task
+// Intrusive data structures (task
 // queues, timer heaps, linked lists) hand callbacks a `*mut Field` and expect
 // the callee to walk back to the owning `*mut Parent`. Earlier ports open-coded
 // this at ~150 sites as `ptr.cast::<u8>().sub(offset_of!(P, f)).cast::<P>()`; the
@@ -685,11 +525,22 @@ pub use util::*;
 /// `core::mem::offset_of!` so the field name is type-checked.
 ///
 /// # Safety
-/// - `field` must have been derived from a live `P` via
-///   `addr_of!((*p).field)` / `addr_of_mut!` (or equivalent), so its
-///   provenance covers the entire `P` allocation — a `&mut field` reborrow
-///   does **not** suffice.
-/// - `offset` must equal `offset_of!(P, <that field>)`.
+/// - `field` must point at the `F` field of a live `P`, and
+///   `offset == offset_of!(P, <that field>)`.
+/// - What may be done with the result depends on where `field` came from:
+///   - a raw place projection of a whole-`P` pointer (`&raw mut (*p).field`,
+///     an intrusive node handed back by C): anything the original `p` allowed.
+///   - `ptr::from_mut(field_ref)` for a `&mut F`: reads and writes of `P` are
+///     fine (Tree Borrows initialises out-of-range locations lazily for a
+///     `&mut`-derived tag; LLVM sees the result as based on the argument), for
+///     as long as that `&mut F` could itself be used.
+///   - `ptr::from_ref(field_ref)` for a `&F`: reads of `P` are fine. Writes
+///     (including `Cell::set` on a `P` field) are only defined when `F` is
+///     **not** [`Freeze`](core::marker::Freeze): rustc passes a `&F` to a
+///     `Freeze` `F` as `noalias readonly`, so a store through anything derived
+///     from it is UB that release builds do exploit — the store is deleted.
+///     Use [`impl_field_parent!`]'s `shared` arm instead of open-coding this
+///     case; it rejects `Freeze` children at compile time.
 #[inline(always)]
 pub const unsafe fn container_of<P, F>(field: *const F, offset: usize) -> *mut P {
     // SAFETY: per fn contract — `field` is interior to a `P`; `byte_sub`
@@ -697,17 +548,10 @@ pub const unsafe fn container_of<P, F>(field: *const F, offset: usize) -> *mut P
     unsafe { field.byte_sub(offset).cast::<P>().cast_mut() }
 }
 
-/// `*const`-out variant of [`container_of`]. Same safety contract.
-#[inline(always)]
-pub const unsafe fn container_of_const<P, F>(field: *const F, offset: usize) -> *const P {
-    // SAFETY: per fn contract.
-    unsafe { field.byte_sub(offset).cast::<P>() }
-}
-
 /// Recover a typed `&mut T` from a C-callback's opaque user-data pointer.
 ///
 /// This is the canonical spelling for the ubiquitous trampoline pattern where
-/// a C library (libarchive, c-ares, uWS, libuv, lol-html, BoringSSL, …) round-
+/// a C library (uWS, lol-html, BoringSSL, …) round-
 /// trips a Rust object through a `void *user_data` slot and hands it back to
 /// an `extern "C" fn` thunk. Earlier ports open-coded this as
 /// `unsafe { &mut *ctx.cast::<T>() }` at every site; centralising it here
@@ -739,8 +583,9 @@ pub unsafe fn callback_ctx<'a, T>(ctx: *mut core::ffi::c_void) -> &'a mut T {
 ///
 /// Type-checked wrapper over [`container_of`]: expands to
 /// `container_of::<Parent, _>(ptr, offset_of!(Parent, field))`. The call is
-/// `unsafe` (caller asserts `ptr` points at `Parent.field` with whole-`Parent`
-/// provenance) and must appear inside an `unsafe` block.
+/// `unsafe` (caller asserts `ptr` points at `Parent.field`; see
+/// [`container_of`] for what the result may be used for depending on how
+/// `ptr` was derived) and must appear inside an `unsafe` block.
 #[macro_export]
 macro_rules! from_field_ptr {
     ($Parent:ty, $field:ident, $ptr:expr $(,)?) => {
@@ -748,116 +593,171 @@ macro_rules! from_field_ptr {
     };
 }
 
-/// Stamp `@fieldParentPtr`-style back-reference accessors on a child type that
-/// is **only ever constructed as the `$field` field of `$Parent`**.
+/// Stamp container-of-style back-reference accessors on a child type that
+/// is **only ever constructed as the `$field` field of `$Parent`** (a port of
+/// Zig's `@fieldParentPtr`).
 ///
-/// Five forms (mix-and-match is not supported; pick the one matching the call
-/// site's receiver/return contract):
 /// ```ignore
-/// // (1) ref + raw-mut pair         (&self -> &P ; &mut self -> *mut P)
-/// bun_core::impl_field_parent! { Assets => DevServer.assets; pub fn owner; fn owner_mut; }
-///
-/// // (2) ref-only                   (&self -> &P)
-/// bun_core::impl_field_parent! { SubscriptionCtx => JSValkeyClient._subscription_ctx; fn parent; }
-///
-/// // (3) mut-only                   (&mut self -> *mut P)
-/// bun_core::impl_field_parent! { DirectoryWatchStore => DevServer.directory_watchers; fn mut owner; }
-///
-/// // (4) nonnull                    (&mut self -> NonNull<P>)
-/// bun_core::impl_field_parent! { Execution => BunTest.execution; fn nonnull bun_test; }
-///
-/// // (5) raw                        (&self -> *mut P)
-/// bun_core::impl_field_parent! { FileReader => Source.context; pub fn raw parent; }
+/// bun_core::impl_field_parent! { CapturedWriter => PipeReader.captured_writer;
+///     fn parent;             // (&mut self) -> &PipeReader
+///     fn mut parent_mut;     // (&mut self) -> *mut PipeReader
+/// }
+/// bun_core::impl_field_parent! { FileReader => Source.context;
+///     pub fn shared parent_const; // (&self) -> &Source     — only compiles while FileReader: !Freeze
+///     pub fn raw parent;          // (&self) -> *mut Source — same check
+/// }
 /// ```
 ///
-/// The mut accessor returns `*mut $Parent` (NOT `&mut`) because `self` is a
-/// field of `$Parent` — materializing `&mut $Parent` while `&mut self` is live
-/// would alias. Callers dereference under `unsafe` and must only touch fields
-/// disjoint from `$field`.
+/// Any subset of the four arms, in any order.
+///
+/// ## Why the receivers are what they are
+///
+/// The parent pointer is computed from `self`, so it is only as capable as
+/// the reference it came from:
+///
+/// - From `&mut self` (the plain and `mut` arms) the whole parent may be read
+///   and written for as long as that `&mut self` is usable. Under Tree Borrows
+///   the locations outside `self` are initialised lazily for the `&mut`'s tag,
+///   and LLVM sees the parent pointer as *based on* the argument, so parent
+///   code that comes back and touches `self`'s bytes (through a `JsCell`, say)
+///   is correctly treated as aliasing. This is what makes the container-of
+///   form preferable to a stored back-pointer for `&mut self` methods: a
+///   pointer loaded from a field is *not* based on the argument, and `&mut
+///   self` is `noalias`.
+/// - From `&self` (the `shared` and `raw` arms) the parent may be read and
+///   written only because `$Child` is not [`Freeze`](core::marker::Freeze).
+///   For a `Freeze` child rustc passes `&self` as `noalias readonly` and LLVM
+///   deletes stores made through anything derived from it — refcount bumps,
+///   flag sets — depending purely on inlining. Both arms therefore fail to
+///   compile for a `Freeze` `$Child`. If that assertion fires, do not add a
+///   `Cell` to placate it: move the methods that need the parent onto
+///   `&$Parent`, or take `&mut self`. `shared` gives `&$Parent` (so only its
+///   interior-mutable fields are writable); `raw` gives the pointer for
+///   `&self` methods that must call `&mut $Parent` methods or set plain
+///   fields, under the usual no-other-live-reference rule.
+///
+/// No arm hands out `&mut $Parent`: `self` is inside it, so that would be two
+/// live `&mut` to the same bytes. The pointer-returning arms are dereferenced
+/// at the point of use.
+///
+/// None of this is defined under Stacked Borrows, which is why
+/// `scripts/rust-miri.ts` runs Tree Borrows; `bun_ptr`'s tests exercise both
+/// arms under Miri.
 ///
 /// # Safety
 /// Expanding this macro asserts that **every** `$Child` instance lives at
 /// `$Parent.$field` for its entire lifetime. If `$Child` can exist
 /// standalone, the generated accessors are unsound; keep a hand-rolled
-/// `pub unsafe fn` instead.
+/// `unsafe fn(*mut $Child) -> *mut $Parent` over [`from_field_ptr!`] instead.
 #[macro_export]
 macro_rules! impl_field_parent {
-    // ref + raw-mut pair
-    ($Child:ty => $Parent:ident . $field:ident ; $v:vis fn $ref_name:ident ; $vm:vis fn $mut_name:ident ;) => {
-        impl $Child {
-            #[inline]
-            $v fn $ref_name(&self) -> &$Parent {
-                // SAFETY: macro contract — `self` is the `$field` field of a
-                // live `$Parent`; recovering the parent and reborrowing as `&`
-                // for the lifetime of `&self` is sound.
-                unsafe { &*$crate::from_field_ptr!($Parent, $field, ::core::ptr::from_ref(self)) }
-            }
-            #[inline]
-            $vm fn $mut_name(&mut self) -> *mut $Parent {
-                // SAFETY: macro contract — pointer arithmetic only; no
-                // reference is formed here.
-                unsafe { $crate::from_field_ptr!($Parent, $field, ::core::ptr::from_mut(self)) }
-            }
-        }
+    ($Child:ty => $Parent:ident . $field:ident ; $($arms:tt)+) => {
+        $crate::impl_field_parent!(@arm [$Child] [$Parent] [$field] $($arms)+);
     };
-    // ref-only
-    ($Child:ty => $Parent:ident . $field:ident ; $v:vis fn $ref_name:ident ;) => {
-        impl $Child {
-            #[inline]
-            $v fn $ref_name(&self) -> &$Parent {
-                // SAFETY: macro contract — see two-arm form above.
-                unsafe { &*$crate::from_field_ptr!($Parent, $field, ::core::ptr::from_ref(self)) }
-            }
-        }
-    };
-    // mut-only:  (&mut self) -> *mut $Parent
-    ($Child:ty => $Parent:ident . $field:ident ; $v:vis fn mut $name:ident ;) => {
+    (@arm [$Child:ty] [$Parent:ident] [$field:ident]) => {};
+    // (&mut self) -> *mut $Parent
+    (@arm [$Child:ty] [$Parent:ident] [$field:ident] $v:vis fn mut $name:ident ; $($rest:tt)*) => {
         impl $Child {
             #[inline]
             $v fn $name(&mut self) -> *mut $Parent {
-                // SAFETY: macro contract — pointer arithmetic only.
+                // SAFETY: macro contract — `self` is `$Parent.$field`.
                 unsafe { $crate::from_field_ptr!($Parent, $field, ::core::ptr::from_mut(self)) }
             }
         }
+        $crate::impl_field_parent!(@arm [$Child] [$Parent] [$field] $($rest)*);
     };
-    // nonnull:  (&mut self) -> NonNull<$Parent>
-    ($Child:ty => $Parent:ident . $field:ident ; $v:vis fn nonnull $name:ident ;) => {
+    // (&self) -> &$Parent, `$Child: !Freeze` enforced
+    (@arm [$Child:ty] [$Parent:ident] [$field:ident] $v:vis fn shared $name:ident ; $($rest:tt)*) => {
+        $crate::assert_not_freeze!($Child, $Parent);
         impl $Child {
             #[inline]
-            $v fn $name(&mut self) -> ::core::ptr::NonNull<$Parent> {
-                // SAFETY: macro contract — `self` is non-null, so the
-                // recovered parent pointer is too.
-                unsafe {
-                    ::core::ptr::NonNull::new_unchecked(
-                        $crate::from_field_ptr!($Parent, $field, ::core::ptr::from_mut(self)),
-                    )
-                }
+            $v fn $name(&self) -> &$Parent {
+                // SAFETY: macro contract — `self` is `$Parent.$field`; the
+                // assertion above guarantees `&self` carries no `readonly`.
+                unsafe { &*$crate::from_field_ptr!($Parent, $field, ::core::ptr::from_ref(self)) }
             }
         }
+        $crate::impl_field_parent!(@arm [$Child] [$Parent] [$field] $($rest)*);
     };
-    // raw:  (&self) -> *mut $Parent  (read-only receiver, raw out — for FFI
-    // callback shapes that round-trip through `*const Self` but need a
-    // `*mut Parent` without forming an aliased `&mut`)
-    ($Child:ty => $Parent:ident . $field:ident ; $v:vis fn raw $name:ident ;) => {
+    // (&self) -> *mut $Parent, `$Child: !Freeze` enforced. For `&self`
+    // methods that must reach non-cell parent state (`&mut $Parent` methods,
+    // plain fields): going through the `shared` arm's `&$Parent` first would
+    // freeze those bytes, so this hands back the pointer underived.
+    (@arm [$Child:ty] [$Parent:ident] [$field:ident] $v:vis fn raw $name:ident ; $($rest:tt)*) => {
+        $crate::assert_not_freeze!($Child, $Parent);
         impl $Child {
             #[inline]
             $v fn $name(&self) -> *mut $Parent {
-                // SAFETY: macro contract — pointer arithmetic only; the
-                // returned pointer is not dereferenced here.
+                // SAFETY: macro contract — `self` is `$Parent.$field`.
                 unsafe {
                     $crate::from_field_ptr!($Parent, $field, ::core::ptr::from_ref(self).cast_mut())
                 }
             }
         }
+        $crate::impl_field_parent!(@arm [$Child] [$Parent] [$field] $($rest)*);
     };
+    // (&mut self) -> &$Parent
+    (@arm [$Child:ty] [$Parent:ident] [$field:ident] $v:vis fn $name:ident ; $($rest:tt)*) => {
+        impl $Child {
+            #[inline]
+            $v fn $name(&mut self) -> &$Parent {
+                // SAFETY: macro contract — `self` is `$Parent.$field`; the
+                // returned borrow keeps `self` mutably borrowed, so no `&mut`
+                // to any part of `$Parent` is usable while it lives.
+                unsafe { &*$crate::from_field_ptr!($Parent, $field, ::core::ptr::from_mut(self)) }
+            }
+        }
+        $crate::impl_field_parent!(@arm [$Child] [$Parent] [$field] $($rest)*);
+    };
+}
+
+/// Compile-time `assert!($Child: !Freeze)`, for code that reaches a parent
+/// through a pointer derived from `&$Child` (see [`container_of`]). rustc
+/// passes a `&T` to a [`Freeze`](core::marker::Freeze) `T` as `noalias
+/// readonly`, so any store through such a pointer is deleted in release
+/// builds; this turns "someone removed the last `Cell` from `$Child`" into a
+/// build error at the site that depends on it instead of a heap corruption.
+#[macro_export]
+macro_rules! assert_not_freeze {
+    ($Child:ty, $Parent:ty $(,)?) => {
+        const _: () = {
+            #[allow(unused_imports)]
+            use $crate::__NotFreeze as _;
+            ::core::assert!(
+                !<$crate::__IsFreeze<$Child>>::IS_FREEZE,
+                concat!(
+                    "`",
+                    stringify!($Child),
+                    "` is Freeze, so `&self` is passed `noalias readonly` ",
+                    "and writes to `",
+                    stringify!($Parent),
+                    "` through a pointer derived from it ",
+                    "would be miscompiled. Put the methods that need the parent on `&",
+                    stringify!($Parent),
+                    "` instead, or derive the pointer from `&mut self`."
+                ),
+            );
+        };
+    };
+}
+
+#[doc(hidden)]
+pub struct __IsFreeze<T: ?Sized>(core::marker::PhantomData<T>);
+#[doc(hidden)]
+pub trait __NotFreeze {
+    const IS_FREEZE: bool = false;
+}
+impl<T: ?Sized> __NotFreeze for __IsFreeze<T> {}
+impl<T: ?Sized + core::marker::Freeze> __IsFreeze<T> {
+    // Inherent consts shadow trait consts, so this wins exactly when `T: Freeze`.
+    pub const IS_FREEZE: bool = true;
 }
 
 // ─── IntrusiveField<F> ──────────────────────────────────────────────────────
 
 /// Declares that `Self` embeds exactly one intrusive `F` field at byte
-/// [`OFFSET`](IntrusiveField::OFFSET). This is the single Rust analogue of
-/// Zig's `@fieldParentPtr` builtin: every per-module `const X_OFFSET: usize`
-/// trait the port grew (`TASK_OFFSET`, `MIXIN_OFFSET`,
+/// [`OFFSET`](IntrusiveField::OFFSET). Every per-module `const X_OFFSET: usize`
+/// trait (`MIXIN_OFFSET`,
 /// `CHANNEL_OFFSET`, `LazyBool<_, const OFFSET>`, `from_task`, …) is the same
 /// `(Parent, Field, OFFSET)` triple plus [`container_of`] arithmetic — this
 /// trait is exactly that triple, with both directions provided.
@@ -870,15 +770,9 @@ pub unsafe trait IntrusiveField<F>: Sized {
     const OFFSET: usize;
 
     /// Project `&mut self` → `&mut self.<field>`.
-    #[inline(always)]
-    fn field_mut(&mut self) -> &mut F {
-        // SAFETY: `OFFSET` is `offset_of!(Self, <field>)` per impl contract;
-        // `&mut self` covers the whole `Self`, so the field reborrow is in-bounds
-        // and uniquely borrowed for the returned lifetime.
-        unsafe { &mut *core::ptr::from_mut(self).byte_add(Self::OFFSET).cast::<F>() }
-    }
+    fn field_mut(&mut self) -> &mut F;
 
-    /// `*mut Self` → `*mut self.<field>` (Zig: `&self.<field>` from raw `*Self`).
+    /// `*mut Self` → `*mut self.<field>`.
     ///
     /// # Safety
     /// `this` must point at (or one-past) a valid `Self` allocation so the
@@ -889,8 +783,8 @@ pub unsafe trait IntrusiveField<F>: Sized {
         unsafe { this.byte_add(Self::OFFSET).cast::<F>() }
     }
 
-    /// Recover `*mut Self` from a pointer to its embedded `F` (Zig:
-    /// `@fieldParentPtr`). Thin wrapper over [`container_of`].
+    /// Recover `*mut Self` from a pointer to its embedded `F`. Thin
+    /// wrapper over [`container_of`].
     ///
     /// # Safety
     /// `field` must point at the `<field>` of a live `Self` with
@@ -902,7 +796,7 @@ pub unsafe trait IntrusiveField<F>: Sized {
     }
 }
 
-/// Stamp `unsafe impl IntrusiveField<$F> for $T { const OFFSET = offset_of!($T, $field); }`.
+/// Stamp `unsafe impl IntrusiveField<$F> for $T` over the field `$field`.
 ///
 /// ```ignore
 /// bun_core::intrusive_field!(ShellCpTask, task: ShellTask);
@@ -916,69 +810,45 @@ macro_rules! intrusive_field {
     ([$($gen:tt)*] $T:ty, $field:ident : $F:ty) => {
         unsafe impl<$($gen)*> $crate::IntrusiveField<$F> for $T {
             const OFFSET: usize = ::core::mem::offset_of!($T, $field);
+            #[inline(always)]
+            fn field_mut(&mut self) -> &mut $F {
+                // A reference would also accept a field that derefs to `$F`.
+                let _: *const $F = &raw const self.$field;
+                &mut self.$field
+            }
         }
     };
     ($T:ty, $field:ident : $F:ty) => {
-        unsafe impl $crate::IntrusiveField<$F> for $T {
-            const OFFSET: usize = ::core::mem::offset_of!($T, $field);
-        }
+        $crate::intrusive_field!([] $T, $field: $F);
     };
 }
 
 /// `bun_core::OOM` per PORTING.md type map (`OOM!T` → `Result<T, OOM>`).
 pub type OOM = AllocError;
 
-/// `bun.JSError` — the canonical JS error union (`error{JSError, OutOfMemory, JSTerminated}`
-/// in Zig). Tier-0 so every layer of the runtime can name it directly; `bun_jsc` re-exports
-/// it as `bun_jsc::JsError` and `bun_event_loop` re-exports it as `ErasedJsError` for
+/// `bun.JSError` — the canonical JS error union. Tier-0 so every layer of
+/// the runtime can name it directly; `bun_jsc` re-exports
+/// it as `bun_jsc::JsError` and `bun_event_loop` exposes it (tier-0) for
 /// historical call sites.
-///
-/// `#[repr(u8)]` with explicit discriminants: `AnyTask` stores
-/// `fn(*mut c_void) -> Result<(), JsError>` and the dispatcher relies on the 1-byte layout
-/// surviving the type-erased round-trip.
 #[repr(u8)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum JsError {
-    /// A JavaScript exception is pending in the VM's exception scope.
+    /// A JavaScript exception is pending in the VM's exception scope: unwind to the native/JS boundary.
+    /// (Beneath script, the VM's TerminationException is carried this way too — JSC unwinds it.)
     Thrown = 0,
     /// Allocation failure; caller must throw an `OutOfMemoryError`.
     OutOfMemory = 1,
-    /// The VM is terminating (worker shutdown / `process.exit`).
+    /// The VM has been terminated (a worker's `terminate()` / `process.exit()`), and its
+    /// TerminationException was taken where it unwound past the outermost script frame: nothing is
+    /// pending. Stand down — no more script runs on this VM.
     Terminated = 2,
 }
 
 bun_alloc::oom_from_alloc!(JsError);
 
-impl From<crate::Error> for JsError {
-    fn from(_: crate::Error) -> Self {
-        // PORT NOTE: Zig coerces arbitrary `anyerror` into the JS error union by
-        // throwing a generic Error; the throw happens at the call site. Mapping
-        // to `Thrown` here lets `?` propagate while the actual throw is handled
-        // by the host-fn wrapper.
-        JsError::Thrown
-    }
-}
-
-impl From<JsError> for crate::Error {
-    /// Widen a `bun.JSError` value back into the `anyerror` newtype. Preserves
-    /// the exact Zig tag (`@errorName`) so call sites that round-trip through
-    /// `bun_core::Error` (e.g. the `bun_bundler::dispatch::DevServerVTable`
-    /// boundary) keep `error.OutOfMemory` distinguishable from `error.JSError`.
-    #[inline]
-    fn from(e: JsError) -> Self {
-        match e {
-            JsError::OutOfMemory => crate::err!("OutOfMemory"),
-            // `Terminated` is a Rust-port addition (worker shutdown); it has no
-            // distinct Zig `error.` tag, so collapse into `JSError` like every
-            // other thrown JS exception.
-            JsError::Thrown | JsError::Terminated => crate::err!("JSError"),
-        }
-    }
-}
-
-/// Zig `bun.concat(T, dest, &.{ a, b, ... })` — write `parts` consecutively
+/// Write `parts` consecutively
 /// into `dest` and return the written prefix as a mutable slice. Panics if
-/// `sum(parts.len()) > dest.len()` (matches Zig `@memcpy` length assert).
+/// `sum(parts.len()) > dest.len()`.
 #[inline]
 pub fn concat_into<'b, T: Copy>(dest: &'b mut [T], parts: &[&[T]]) -> &'b mut [T] {
     let mut off = 0;
@@ -989,33 +859,12 @@ pub fn concat_into<'b, T: Copy>(dest: &'b mut [T], parts: &[&[T]]) -> &'b mut [T
     &mut dest[..off]
 }
 
-/// Zig `std.mem.concat(allocator, T, &.{...})` / `bun.strings.concat` — allocate
-/// a fresh `Box<[T]>` holding all `parts` joined. No zero-init: `extend_from_slice`
-/// is `memcpy`-specialized for `T: Copy`, so no `Default` bound is required.
-#[inline]
-pub fn concat_boxed<T: Copy>(parts: &[&[T]]) -> Box<[T]> {
-    let len: usize = parts.iter().map(|p| p.len()).sum();
-    let mut v: Vec<T> = Vec::with_capacity(len);
-    for p in parts {
-        v.extend_from_slice(p);
-    }
-    v.into_boxed_slice()
-}
-
-/// Back-compat alias for the original `u8`-only buffer-concat. New code should
-/// call [`concat_into`] directly.
-#[inline]
-pub fn concat<'b>(buf: &'b mut [u8], parts: &[&[u8]]) -> &'b [u8] {
-    concat_into(buf, parts)
-}
-
-/// Zig `union(enum)` field projection — `data.file`, `chunk.content.javascript`.
+/// Tagged-union field projection — `data.file`, `chunk.content.javascript`.
 ///
-/// In safety-checked Zig builds, reading a tagged-union field on the wrong
-/// active variant panics at runtime. The Rust port hand-wrote ~20 identical
+/// Consolidates ~20 identical
 /// `match self { Self::V(x) => x, _ => unreachable!() }` accessors across
-/// `jsc` / `bundler` / `ini` / `resolver` / `ast` / `install`; this macro is
-/// the 1:1 analogue. Invoke it *inside* an `impl Enum { ... }` block:
+/// `jsc` / `bundler` / `ini` / `resolver` / `ast` / `install` into one
+/// macro. Invoke it *inside* an `impl Enum { ... }` block:
 ///
 /// ```ignore
 /// impl Data {
@@ -1075,12 +924,9 @@ macro_rules! enum_unwrap {
     };
 }
 
-/// Zig: `bun.handleOom(expr)` — unwrap a `Result`, calling `outOfMemory()` on
-/// `Err`. The full multi-arm version (which narrows mixed error sets) lives in
-/// `bun_crash_handler::handle_oom`; that crate sits *above* `bun_core` in the
-/// dep graph, so this tier-0 alias is the OOM-only arm — sufficient for the
-/// `Result<T, AllocError>` / `Result<T, Error>` callers in `js_parser`,
-/// `bake/DevServer`, etc. that spell it `bun_core::handle_oom`.
+/// Unwrap a `Result`, calling `outOfMemory()` on **any** `Err`. The
+/// `AllocError`-only version lives in `bun_crash_handler::handle_oom` (that
+/// crate sits *above* `bun_core` in the dep graph).
 #[inline]
 #[track_caller]
 pub fn handle_oom<T, E>(r: core::result::Result<T, E>) -> T {
@@ -1091,16 +937,8 @@ pub fn handle_oom<T, E>(r: core::result::Result<T, E>) -> T {
 }
 
 /// Extension-method form of [`handle_oom`]: `.unwrap_or_oom()` on any
-/// `Result<T, E>`. Zig: `expr catch bun.outOfMemory()` — the *loose* idiom
-/// that panics on **any** `Err`, not just OOM-only error sets. For the
-/// Zig-faithful narrowing version (`bun.handleOom` with comptime error-set
-/// reflection) see `bun_crash_handler::HandleOom`.
-///
-/// PORT NOTE: this is intentionally a blanket `impl<T, E>` — it matches the
-/// existing `bun_core::handle_oom` free fn and the two pre-existing local
-/// blanket impls in `run_command.rs` / `valkey.rs`. Callers that want a strict
-/// `error{OutOfMemory}`-only whitelist should use `bun_crash_handler::HandleOom`
-/// instead.
+/// `Result<T, E>`, treating **any** `Err` as OOM. For the `AllocError`-only
+/// version see `bun_crash_handler::handle_oom`.
 pub trait UnwrapOrOom {
     type Output;
     fn unwrap_or_oom(self) -> Self::Output;
@@ -1114,10 +952,8 @@ impl<T, E> UnwrapOrOom for core::result::Result<T, E> {
     }
 }
 
-/// Zig: `bun.handleErrorReturnTrace(err, @errorReturnTrace())` — captures the
-/// Zig error-return trace for crash reporting. Rust has no `@errorReturnTrace()`
-/// builtin (panics already carry a backtrace), so this tier-0 shim is a no-op
-/// that keeps call-site shape; the real reporter lives above in
+/// No-op tier-0 shim that keeps call-site shape (panics already carry a
+/// backtrace); the real reporter lives above in
 /// `bun_crash_handler::handle_error_return_trace`.
 #[inline(always)]
 pub fn handle_error_return_trace<E>(_err: E) {}
@@ -1125,15 +961,18 @@ pub fn handle_error_return_trace<E>(_err: E) {}
 // Real `declare_scope!`/`scoped_log!`/`pretty*!`/`warn!`/`note!` are
 // `#[macro_export]`ed from output.rs.
 
-/// Zig: `bun.todoPanic(@src(), fmt, args)`. Intentional *runtime* "feature not
-/// yet implemented" path that the Zig source ships with — distinct from a
-/// porting placeholder. Captures file/line via `file!()`/`line!()` (the
-/// `@src()` equivalent) and routes through `Output::panic`.
-// TODO(port): wire `bun_analytics::Features::todo_panic` once the analytics
-// crate is reachable from bun_core without a dep cycle.
+/// Intentional *runtime* "feature not yet implemented" path — distinct from a
+/// placeholder. Captures file/line via `file!()`/`line!()`
+/// and routes through `Output::panic`.
 #[macro_export]
 macro_rules! todo_panic {
     ($($arg:tt)*) => {{
+        // Recorded in the tier-0 `Global::features` counter.
+        // `bun_analytics::features::todo_panic` — the set the crash report
+        // serializes via `packed_features()` — is a re-export of this same
+        // static (see `define_features!`'s `core =` entries in
+        // src/analytics/lib.rs), so the bit reaches crash reports.
+        $crate::Global::features::TODO_PANIC.store(1, ::core::sync::atomic::Ordering::Relaxed);
         $crate::output::panic(::core::format_args!(
             "TODO: {} ({}:{})",
             ::core::format_args!($($arg)*),
@@ -1143,41 +982,9 @@ macro_rules! todo_panic {
     }};
 }
 
-// `err!(Name)` / `err!("Name")` — Zig `error.Name` literal.
-//
-// Expands to a per-site `AtomicU16` slot that interns the stringified name on
-// first hit, then hands back the cached `NonZeroU16` forever after. Two
-// `err!(Foo)` at different sites resolve to the *same* code (the table is
-// process-global), so `e == err!(Foo)` is a plain u16 compare — the property
-// h2 `error_code_for`, install retry loops, etc. were blocked on.
-//
-// Layout: `AtomicU16::new(0)` is 2 bytes of all-zeros (vs `OnceLock<Error>` at
-// 8+), so the ~1.3k call-site statics shrink and land in `.bss` for free. On
-// ELF targets they're additionally clustered into a dedicated `.bun_err`
-// section so the whole set occupies one page. The cold miss path is a single
-// non-generic `#[cold]` function (`intern_cached`) — no per-closure
-// `get_or_init` monomorphization, one `.text` body instead of thousands.
-#[macro_export]
-macro_rules! err {
-    ($name:ident) => { $crate::err!(@__cached ::core::stringify!($name)) };
-    ($name:literal) => { $crate::err!(@__cached $name) };
-    // `err!(from e)` — convert a strum::IntoStaticStr enum error to bun_core::Error.
-    (from $e:expr) => { $crate::Error::intern(<&'static str>::from(&$e)) };
-    (@__cached $name:expr) => {{
-        #[cfg_attr(any(target_os = "linux", target_os = "android"), unsafe(link_section = ".bun_err"))]
-        static __E: ::core::sync::atomic::AtomicU16 = ::core::sync::atomic::AtomicU16::new(0);
-        let __v = __E.load(::core::sync::atomic::Ordering::Relaxed);
-        if __v != 0 {
-            $crate::Error::from_raw(__v)
-        } else {
-            $crate::intern_cached(&__E, $name)
-        }
-    }};
-}
 // `mark_binding!` and `zstr!` are defined in Global.rs / util.rs respectively.
 
 pub use env as Environment;
-/// Zig: `pub const FeatureFlags = @import("./bun_core/feature_flags.zig")`.
 pub use feature_flags as FeatureFlags;
 /// Process start time in nanoseconds. Written once during single-threaded
 /// startup (`main`/`Cli::start`) and read freely thereafter.
@@ -1191,15 +998,15 @@ pub fn set_start_time(ns: i128) {
     let _ = START_TIME.set(ns);
 }
 
-/// `bun.Timer` / `std.time.Timer` — minimal monotonic stopwatch. Mirrors Zig's
-/// `std.time.Timer.{start,read}` so callers ported verbatim (e.g.
+/// `bun.Timer` — minimal monotonic stopwatch so callers (e.g.
 /// `Lockfile::clean_with_logger`, `LifecycleScriptSubprocess`) compile against
 /// the tier-0 surface without pulling in `bun_perf`.
 pub mod time {
-    // `std.time.*` — defined in `util::time`; re-exported so `bun_core::time::*` resolves uniformly.
+    // Defined in `util::time`; re-exported so `bun_core::time::*` resolves uniformly.
     pub use crate::util::time::{
         MS_PER_DAY, MS_PER_S, NS_PER_DAY, NS_PER_HOUR, NS_PER_MIN, NS_PER_MS, NS_PER_S, NS_PER_US,
-        NS_PER_WEEK, S_PER_DAY, US_PER_MS, US_PER_S, milli_timestamp, nano_timestamp, timestamp,
+        NS_PER_WEEK, S_PER_DAY, US_PER_MS, US_PER_S, milli_timestamp,
+        milli_timestamp_allow_mocked_time, nano_timestamp, timestamp,
     };
 
     #[derive(Clone, Copy)]
@@ -1208,25 +1015,15 @@ pub mod time {
     }
     impl Timer {
         #[inline]
-        pub fn start() -> core::result::Result<Self, crate::Error> {
-            Ok(Self {
+        pub fn start() -> Self {
+            Self {
                 started: std::time::Instant::now(),
-            })
+            }
         }
         #[inline]
         pub fn read(&self) -> u64 {
             self.started.elapsed().as_nanos() as u64
         }
-    }
-}
-
-/// `bun.schema` — `src/options_types/schema.zig`. The full generated API
-/// types live in `bun_api` (tier-2); tier-0 only needs the namespace to
-/// exist so `bun_core::schema::api::StringPointer` etc. resolve as re-exports
-/// once that crate un-gates. For now expose the one type tier-0 itself owns.
-pub mod schema {
-    pub mod api {
-        pub use crate::util::StringPointer;
     }
 }
 
@@ -1240,60 +1037,33 @@ pub use fmt::{
 // ──────────────────────────────────────────────────────────────────────────
 // Flattened top-level string/fmt API.
 //
-// `string_immutable` is the full ported `bun.strings` namespace (was the
-// `bun_core::immutable` module before the crate merge). The former
-// `pub mod strings { … }` cycle-breaker shim is now an internal
-// `strings_impl` module whose items are glob-re-exported at crate root, and
-// `pub mod strings { pub use super::*; }` keeps `bun_core::strings::X`
-// resolving for callers that haven't been rewritten yet.
+// `crate::string::immutable` (aliased as `bun_core::strings`, see below) is
+// the canonical `bun.strings` namespace. A subset is additionally flattened
+// to the crate root here for the `bun_core::X` spelling.
 // ──────────────────────────────────────────────────────────────────────────
-pub use crate::string::immutable as string_immutable;
-
 pub use crate::string::immutable::{
-    CodePoint, DecodeHexError, LineRange, OptionalUsize, PercentEncodeError,
-    QuoteEscapeFormatFlags, SplitIterator, StringOrTinyString, UNICODE_REPLACEMENT,
-    UNICODE_REPLACEMENT_STR, UUID_LEN, WHITESPACE_CHARS, append, cat, concat_alloc_t,
-    concat_with_length, contains_char, contains_scalar, copy, count_char, decode_hex_to_bytes,
+    CodePoint, DecodeHexError, LineRange, PercentEncodeError, QuoteEscapeFormatFlags,
+    SplitIterator, StringOrTinyString, UNICODE_REPLACEMENT, WHITESPACE_CHARS, append, cat,
+    concat_with_length, contains_char, copy, count_char, decode_hex_to_bytes,
     decode_hex_to_bytes_truncate, encode_bytes_to_hex, ends_with_any, ends_with_char,
-    ends_with_char_or_is_zero_length, ends_with_comptime, eql_any_comptime, eql_comptime,
-    eql_comptime_utf16, format_escapes, has_prefix, has_prefix_case_insensitive,
-    has_prefix_comptime, has_prefix_comptime_utf16, has_suffix_comptime, index_of, index_of_scalar,
-    index_of_t, is_all_whitespace, is_ip_address, is_npm_package_name,
+    eql_any_comptime, eql_comptime, eql_comptime_utf16, format_escapes, has_prefix,
+    has_prefix_case_insensitive, has_prefix_comptime, has_prefix_comptime_utf16,
+    has_suffix_comptime, index_of, index_of_scalar, is_all_whitespace, is_npm_package_name,
     is_npm_package_name_ignore_length, is_on_char_boundary, is_utf8_char_boundary, is_valid_utf8,
-    join, last_index_of, last_index_of_t, length_of_leading_whitespace_ascii, memmem, order,
-    order_t, percent_encode_write, sort_asc, sort_desc, split, starts_with_case_insensitive_ascii,
+    last_index_of, last_index_of_utf16, length_of_leading_whitespace_ascii, memmem, order, order_t,
+    percent_encode_write, sort_asc, sort_desc, split, starts_with_case_insensitive_ascii,
     starts_with_char, str_utf8, to_ascii_hex_value, to_utf16_alloc, trim_leading_char, trim_prefix,
-    trim_prefix_comptime, trim_spaces, trim_suffix, trim_suffix_comptime,
-    utf8_byte_sequence_length, utf16_eql_string, without_prefix, without_prefix_comptime,
-    without_suffix_comptime, without_utf8_bom,
+    trim_suffix, utf8_byte_sequence_length, utf16_eql_string, without_prefix,
+    without_prefix_comptime, without_suffix_comptime, without_utf8_bom,
 };
 
-#[allow(deprecated)]
-pub use crate::fmt::{
-    DigitCount, DoubleFormatter, FormatDouble, FormatOSPath, FormatUTF8, FormatUTF16,
-    HEX_DECODE_TABLE, HEX_INVALID, LOWER_HEX_TABLE, PathFormatOptions, QuotedFormatter, Raw,
-    SizeFormatter, SizeFormatterOptions, SliceCursor, TruncatedHash32, UPPER_HEX_TABLE, VecWriter,
-    buf_print, buf_print_infallible, buf_print_len, buf_print_z, buf_print_z_infallible, bytes,
-    bytes_to_hex_lower, bytes_to_hex_lower_string, count, count_float, count_int, digit_count,
-    digit_count_i64, digit_count_u64, double, fast_digit_count, fmt_os_path, fmt_path, fmt_path_u8,
-    fmt_path_u16, format_ip, format_latin1, format_utf16_type, hex_byte_lower, hex_byte_upper,
-    hex_char_lower, hex_char_upper, hex_digit_value, hex_lower, hex_pair_value, hex_u8, hex_u16,
-    hex_upper, hex2_lower, hex2_upper, hex4_lower, hex4_upper, int_as_bytes, parse_ascii,
-    parse_f32, parse_f64, parse_hex_prefix, parse_hex_to_int, parse_hex4,
-    parse_int as parse_int_radix, parse_num, print_int, quote, raw, s, size, size_f64, size_i64,
-    truncated_hash32, truncated_hash32_bytes, utf16,
-};
-
-/// Surrogate/transcode primitives + scalar-fallback string helpers that
-/// predate the `string::immutable` merge. Glob-re-exported at crate root so
-/// `crate::strings::X` (via the alias module below) and `bun_core::X` both
-/// resolve. Do NOT add a `pub use string::immutable::*` glob here — several
-/// names (`first_non_ascii`, `index_of_char`, `Encoding`, `CodepointIterator`)
-/// have intentionally-different signatures in the two layers.
+/// Tier-0 surrogate/transcode primitives that [`crate::string::immutable`]
+/// (the public `bun.strings` namespace) wraps or re-exports. Nothing here
+/// duplicates an `immutable` scanner; when both layers need the same helper,
+/// the single implementation lives here and `immutable` re-exports it.
 pub(crate) mod strings_impl {
     // ─── UTF-16 surrogate-pair encoding (ICU U16_LEAD / U16_TRAIL) ─────────────
-    // Zig parity: src/string/immutable/unicode.zig:1480 `u16Lead`/`u16Trail`,
-    // re-exported as `strings.u16Lead`/`strings.u16Trail`. Defined here in
+    // Defined here in
     // bun_core (not bun_string) so the WTF-8 fallback transcoder below and any
     // other tier-0 caller can use it without a dep cycle.
     //
@@ -1331,51 +1101,25 @@ pub(crate) mod strings_impl {
         }
     }
 
-    #[inline]
-    pub fn includes(h: &[u8], n: &[u8]) -> bool {
-        ::bstr::ByteSlice::find(h, n).is_some()
-    }
-    #[inline]
-    pub fn contains(h: &[u8], n: &[u8]) -> bool {
-        includes(h, n)
-    }
-    #[inline]
-    pub fn index_of_char(h: &[u8], c: u8) -> Option<usize> {
-        h.iter().position(|&b| b == c)
-    }
-    #[inline]
-    pub fn starts_with(h: &[u8], p: &[u8]) -> bool {
-        h.starts_with(p)
-    }
-    #[inline]
-    pub fn ends_with(h: &[u8], p: &[u8]) -> bool {
-        h.ends_with(p)
-    }
-    #[inline]
-    pub fn eql(a: &[u8], b: &[u8]) -> bool {
-        a == b
-    }
-    pub use ::bun_alloc::{
-        ascii_lowercase_buf, copy_lowercase, copy_lowercase_if_needed, trim, trim_left, trim_right,
-    };
+    pub use ::bun_alloc::{ascii_lowercase_buf, copy_lowercase, trim, trim_left, trim_right};
 
-    /// `std.mem.replacementSize` — byte length of `input` after replacing every
+    /// Byte length of `input` after replacing every
     /// occurrence of `needle` with `replacement`. Empty `needle` ⇒ `input.len()`
-    /// (lenient vs Zig's assert; matches every existing Rust caller's expectation).
+    /// (matches every existing caller's expectation).
     pub fn replacement_size(input: &[u8], needle: &[u8], replacement: &[u8]) -> usize {
         if needle.is_empty() {
             return input.len();
         }
         let mut size = input.len();
         let mut i = 0usize;
-        while let Some(pos) = ::bstr::ByteSlice::find(&input[i..], needle) {
+        while let Some(pos) = ::bun_highway::memmem(&input[i..], needle) {
             size = size - needle.len() + replacement.len();
             i += pos + needle.len();
         }
         size
     }
 
-    /// `std.mem.replace` — write `input` into `output` replacing every `needle`
+    /// Write `input` into `output` replacing every `needle`
     /// with `replacement`; returns the number of replacements made. `output`
     /// must be at least [`replacement_size`]`(input, needle, replacement)` bytes.
     pub fn replace(input: &[u8], needle: &[u8], replacement: &[u8], output: &mut [u8]) -> usize {
@@ -1387,7 +1131,7 @@ pub(crate) mod strings_impl {
         let mut o = 0usize;
         let mut count = 0usize;
         loop {
-            match ::bstr::ByteSlice::find(&input[i..], needle) {
+            match ::bun_highway::memmem(&input[i..], needle) {
                 Some(pos) => {
                     output[o..o + pos].copy_from_slice(&input[i..i + pos]);
                     o += pos;
@@ -1404,7 +1148,7 @@ pub(crate) mod strings_impl {
         }
     }
 
-    /// Allocating replace-all — `std.mem.replacementSize` + `std.mem.replace`
+    /// Allocating replace-all — [`replacement_size`] + [`replace`]
     /// fused. Returns a fresh `Vec` (sized exactly to the result; no realloc).
     pub fn replace_owned(input: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
         if needle.is_empty() {
@@ -1412,7 +1156,7 @@ pub(crate) mod strings_impl {
         }
         let mut out = Vec::with_capacity(replacement_size(input, needle, replacement));
         let mut i = 0usize;
-        while let Some(pos) = ::bstr::ByteSlice::find(&input[i..], needle) {
+        while let Some(pos) = ::bun_highway::memmem(&input[i..], needle) {
             out.extend_from_slice(&input[i..i + pos]);
             out.extend_from_slice(replacement);
             i += pos + needle.len();
@@ -1420,10 +1164,37 @@ pub(crate) mod strings_impl {
         out.extend_from_slice(&input[i..]);
         out
     }
-    /// Zig: `strings.eqlCaseInsensitiveASCII` (src/string/immutable.zig).
-    /// Spec-faithful port: defers to libc `strncasecmp`/`_strnicmp` for the
-    /// hot path (CSS parser, HTTP header matching). Unlike Zig's NUL-terminated
-    /// literals, Rust slices have no terminator, so a `b` shorter than `a` is
+
+    #[inline]
+    pub fn replace_char_in_place<T: PathByte>(text: &mut [T], from: u8, to: u8) {
+        let (from, to) = (T::from_u8(from), T::from_u8(to));
+        // An unconditional store is what lets this be vectorized.
+        let replace = |unit: T| if unit == from { to } else { unit };
+        let Some(&last) = text.last_chunk::<16>() else {
+            return text.iter_mut().for_each(|unit| *unit = replace(*unit));
+        };
+        for chunk in text.as_chunks_mut::<16>().0 {
+            *chunk = chunk.map(replace);
+        }
+        // Overlaps the chunk before it, in place of a scalar loop.
+        if let Some(end) = text.last_chunk_mut() {
+            *end = last.map(replace);
+        }
+    }
+
+    /// [`replace_char_in_place`] on a copy, if there is anything to replace.
+    #[inline]
+    pub fn replace_char(text: &[u8], from: u8, to: u8) -> std::borrow::Cow<'_, [u8]> {
+        if !crate::strings::contains_char(text, from) {
+            return text.into();
+        }
+        let mut text = text.to_vec();
+        replace_char_in_place(&mut text, from, to);
+        text.into()
+    }
+
+    /// Defers to libc `strncasecmp`/`_strnicmp` for the
+    /// hot path (CSS parser, HTTP header matching). A `b` shorter than `a` is
     /// rejected instead of read past.
     #[inline]
     pub fn eql_case_insensitive_ascii(a: &[u8], b: &[u8], check_len: bool) -> bool {
@@ -1441,13 +1212,18 @@ pub(crate) mod strings_impl {
         debug_assert!(!b.is_empty());
         debug_assert!(!a.is_empty());
 
+        // Miri has no shim for either libc call, and `bun_url`'s unit tests reach this.
+        #[cfg(miri)]
+        {
+            a.eq_ignore_ascii_case(&b[..a.len()])
+        }
         // SAFETY: a.len() <= b.len() here; strncasecmp reads at most a.len() bytes from each.
-        #[cfg(not(windows))]
+        #[cfg(all(not(miri), not(windows)))]
         unsafe {
             libc::strncasecmp(a.as_ptr().cast(), b.as_ptr().cast(), a.len()) == 0
         }
         // Windows MSVC libc has no `strncasecmp`; `_strnicmp` is the equivalent.
-        #[cfg(windows)]
+        #[cfg(all(not(miri), windows))]
         unsafe {
             unsafe extern "C" {
                 fn _strnicmp(
@@ -1459,10 +1235,9 @@ pub(crate) mod strings_impl {
             _strnicmp(a.as_ptr().cast(), b.as_ptr().cast(), a.len()) == 0
         }
     }
-    /// Zig: `strings.containsCaseInsensitiveASCII` — naive O(n·m) windowed
-    /// case-insensitive ASCII substring search (matches the Zig scalar impl;
-    /// callers are cold path-lookup on macOS/Windows where the FS is
-    /// case-insensitive).
+    /// Naive O(n·m) windowed
+    /// case-insensitive ASCII substring search (callers are cold path-lookup
+    /// on macOS/Windows where the FS is case-insensitive).
     #[inline]
     pub fn contains_case_insensitive_ascii(haystack: &[u8], needle: &[u8]) -> bool {
         if needle.len() > haystack.len() {
@@ -1477,71 +1252,10 @@ pub(crate) mod strings_impl {
         }
         false
     }
-    /// `bun.strings.isWindowsAbsolutePathMissingDriveLetter` (immutable/paths.zig)
-    /// — true for `\foo`-style absolute paths that lack a `C:` / `\\?\` /
-    /// `\\server\` prefix and therefore need the cwd's drive prepended.
-    /// Generic over `u8`/`u16` to mirror the Zig comptime `T: type` param.
-    pub fn is_windows_absolute_path_missing_drive_letter<T: crate::strings::PathByte>(
-        chars: &[T],
-    ) -> bool {
-        // Zig asserts non-empty + windows-absolute; release-mode callers may
-        // still pass `""`, so bail instead of indexing OOB.
-        debug_assert!(!chars.is_empty());
-        if chars.is_empty() {
-            return false;
-        }
-        let sep = crate::path_sep::is_sep_any_t::<T>;
-
-        // 'C:\hello' -> false — most common case, check first.
-        if !sep(chars[0]) {
-            debug_assert!(chars.len() > 2);
-            debug_assert!(chars[1] == T::from_u8(b':'));
-            return false;
-        }
-
-        if chars.len() > 4 {
-            // '\??\hello' -> false (NT object prefix)
-            if chars[1] == T::from_u8(b'?') && chars[2] == T::from_u8(b'?') && sep(chars[3]) {
-                return false;
-            }
-            // '\\?\hello' -> false (other NT object prefix)
-            // '\\.\hello' -> false (NT device prefix)
-            if sep(chars[1])
-                && (chars[2] == T::from_u8(b'?') || chars[2] == T::from_u8(b'.'))
-                && sep(chars[3])
-            {
-                return false;
-            }
-        }
-
-        // Zig: `bun.path.windowsFilesystemRootT(T, chars).len == 1`. With
-        // `chars[0]` already known to be a separator, that fn returns len > 1
-        // only via its UNC/device branch (`len >= 5 && sep[0] && sep[1] &&
-        // !sep[2]`); every other separator-led path resolves to a single-char
-        // root. Inlined here because `bun_paths` would be a tier-0 cycle.
-        //
-        // '\\Server\Share'  -> false (UNC)
-        // '\\Server\\Share' -> true  (extra separator — not UNC)
-        // '\Server\Share'   -> true  (posix-style)
-        !(chars.len() >= 5 && sep(chars[1]) && !sep(chars[2]))
-    }
-    /// `strings.eqlComptimeIgnoreLen` — caller has already checked `a.len() ==
-    /// b.len()` (the "ignore len" means "don't re-check"). PERF(port): the Zig
-    /// version generates length-specialized SWAR loads at comptime; this scalar
-    /// fallback is fine for the only T0/T1 caller (ComptimeStringMap, where
-    /// `b` is a small static).
-    #[inline]
-    pub fn eql_comptime_ignore_len(a: &[u8], b: &'static [u8]) -> bool {
-        debug_assert_eq!(a.len(), b.len());
-        a == b
-    }
-
     /// `const fn` byte-slice equality — slice `==` is not `const` on stable, so
     /// const-context callers (clap param-name lookup, MultiArrayList field-name
     /// reflection, host-fn error-set parsing) need the manual len-check + while
-    /// loop. Zig precedent: a single `std.mem.eql(u8, a, b)`; the per-crate
-    /// duplication was a Rust-port artifact, not a design choice. Runtime
-    /// callers should prefer plain `==` (lowers to `memcmp`).
+    /// loop. Runtime callers should prefer plain `==` (lowers to `memcmp`).
     #[inline]
     pub const fn const_bytes_eq(a: &[u8], b: &[u8]) -> bool {
         if a.len() != b.len() {
@@ -1564,11 +1278,12 @@ pub(crate) mod strings_impl {
     }
 
     // ──────────────────────────────────────────────────────────────────────
-    // Transcoding (from src/string/immutable/unicode.zig). Lives in T0 so
+    // Transcoding. Lives in T0 so
     // collections::Vec<u8> can call it without depending on bun_string.
     // Allocator params dropped per PORTING.md §Allocators.
     // ──────────────────────────────────────────────────────────────────────
-    use bun_simdutf_sys::simdutf;
+    use crate::vec::BorrowedBuf;
+    use bun_simdutf_sys::simdutf::{self, WithUtf8Len};
 
     #[inline]
     pub fn is_all_ascii(slice: &[u8]) -> bool {
@@ -1580,13 +1295,15 @@ pub(crate) mod strings_impl {
         if slice.len() <= 32 {
             return slice.iter().all(|&b| b < 0x80);
         }
-        // SAFETY: FFI reads exactly slice.len() bytes.
-        unsafe { simdutf::simdutf__validate_ascii(slice.as_ptr(), slice.len()) }
+        simdutf::validate::ascii(slice)
     }
 
-    /// Index of first non-ASCII byte, or None if all-ASCII. simdutf-backed.
+    /// Byte index of the first non-ASCII byte, or None if all-ASCII.
+    /// simdutf-backed. The canonical `bun.strings.firstNonASCII` is
+    /// [`crate::strings::first_non_ascii`] (`Option<u32>`), a thin view over
+    /// this; `_usize` is the raw form for callers that index with the result.
     #[inline]
-    pub fn first_non_ascii(slice: &[u8]) -> Option<usize> {
+    pub(crate) fn first_non_ascii_usize(slice: &[u8]) -> Option<usize> {
         // Short-string fast path: see is_all_ascii() above for the FFI-dispatch
         // cost rationale. position() autovectorizes; ≤32B beats the shim.
         if slice.len() <= 32 {
@@ -1653,12 +1370,6 @@ pub(crate) mod strings_impl {
         (c & 0xFC00) == 0xDC00
     }
 
-    /// ICU `U16_IS_SURROGATE` — either half, `0xD800..=0xDFFF`.
-    #[inline]
-    pub const fn u16_is_surrogate(c: u16) -> bool {
-        (c & 0xF800) == 0xD800
-    }
-
     /// ICU `U16_GET_SUPPLEMENTARY` — combine a *known-valid* lead+trail into a
     /// supplementary code point. Caller must have already checked
     /// [`u16_is_lead`]/[`u16_is_trail`].
@@ -1720,52 +1431,33 @@ pub(crate) mod strings_impl {
         [0xC0 | (cp >> 6) as u8, 0x80 | (cp & 0x3F) as u8]
     }
 
+    fn append_latin1_as_utf8(list: &mut Vec<u8>, latin1: WithUtf8Len<'_, u8>) {
+        list.reserve(latin1.utf8_len());
+        crate::vec::append_with(list, usize::MAX, |out| {
+            simdutf::convert::latin1::to::utf8(latin1, out)
+        });
+    }
+
     /// Port of `allocateLatin1IntoUTF8WithList`.
-    /// PERF(port): Zig hand-rolls a SWAR/@Vector ASCII-span scanner; here we use
-    /// `first_non_ascii` (simdutf SIMD) for the span scan — equivalent throughput.
     pub fn allocate_latin1_into_utf8_with_list(
         mut list: Vec<u8>,
         offset_into_list: usize,
         latin1: &[u8],
     ) -> Vec<u8> {
         list.truncate(offset_into_list);
-        list.reserve(latin1.len());
-        let mut rest = latin1;
-        while !rest.is_empty() {
-            match first_non_ascii(rest) {
-                None => {
-                    list.extend_from_slice(rest);
-                    break;
-                }
-                Some(i) => {
-                    list.extend_from_slice(&rest[..i]);
-                    rest = &rest[i..];
-                    while let Some(&c) = rest.first() {
-                        if c < 0x80 {
-                            break;
-                        }
-                        list.reserve(2);
-                        let [a, b] = latin1_to_codepoint_bytes_assume_not_ascii(c);
-                        list.push(a);
-                        list.push(b);
-                        rest = &rest[1..];
-                    }
-                }
-            }
-        }
+        append_latin1_as_utf8(&mut list, WithUtf8Len::latin1(latin1));
         list
     }
 
     /// Port of `toUTF8FromLatin1` — None if input is already ASCII.
     pub fn to_utf8_from_latin1(latin1: &[u8]) -> Option<Vec<u8>> {
-        if is_all_ascii(latin1) {
+        let input = WithUtf8Len::latin1(latin1);
+        if input.utf8_len() == latin1.len() {
             return None;
         }
-        Some(allocate_latin1_into_utf8_with_list(
-            Vec::with_capacity(latin1.len()),
-            0,
-            latin1,
-        ))
+        let mut utf8 = Vec::new();
+        append_latin1_as_utf8(&mut utf8, input);
+        Some(utf8)
     }
 
     /// Slow-path fallback for unpaired surrogates (port of `toUTF8ListWithTypeBun` core loop).
@@ -1781,43 +1473,59 @@ pub(crate) mod strings_impl {
         }
     }
 
-    /// Port of `convertUTF16ToUTF8Append`. Caller must reserve
-    /// `simdutf::length::utf8::from::utf16::le(utf16)` spare bytes for the fast path.
-    pub fn convert_utf16_to_utf8_append(list: &mut Vec<u8>, utf16: &[u16]) {
-        // SAFETY: simdutf writes only initialized bytes into the spare slice and
-        // reports the count; on SURROGATE we commit 0 and fall back below.
-        let r = unsafe {
-            crate::vec::fill_spare(list, 0, |spare| {
-                let r = simdutf::simdutf__convert_utf16le_to_utf8_with_errors(
-                    utf16.as_ptr(),
-                    utf16.len(),
-                    spare.as_mut_ptr(),
-                );
-                (
-                    if r.status == simdutf::Status::SURROGATE {
-                        0
-                    } else {
-                        r.count
-                    },
-                    r,
-                )
-            })
-        };
-        if r.status == simdutf::Status::SURROGATE {
-            append_wtf8_from_utf16(list, utf16);
+    pub(crate) fn append_utf16_as_utf8(list: &mut Vec<u8>, utf16: WithUtf8Len<'_, u16>) {
+        list.reserve(utf16.utf8_len());
+        let result = crate::vec::append_with(list, usize::MAX, |out| {
+            simdutf::convert::utf16::to::utf8::with_errors::le(utf16, out)
+        });
+        if !result.is_successful() {
+            append_wtf8_from_utf16(list, utf16.slice());
         }
     }
 
-    pub fn convert_utf16_to_utf8(mut list: Vec<u8>, utf16: &[u16]) -> Vec<u8> {
-        let need = simdutf::length::utf8::from::utf16::le(utf16);
-        list.reserve(need + 16);
-        convert_utf16_to_utf8_append(&mut list, utf16);
-        list
+    /// Unpaired surrogates become U+FFFD.
+    pub fn convert_utf16_to_utf8_append(list: &mut Vec<u8>, utf16: &[u16]) {
+        let input = WithUtf8Len::utf16_worst_case(utf16, list.capacity() - list.len())
+            .unwrap_or_else(|| WithUtf8Len::utf16(utf16));
+        append_utf16_as_utf8(list, input);
     }
 
-    #[inline]
+    /// `None` without memory for it. A surrogate pair split between two of the Latin-1 and UTF-16 `parts` is two unpaired surrogates.
+    pub fn try_concat_to_utf8(parts: &[crate::StringView<'_>]) -> Option<Vec<u8>> {
+        enum Part<'a> {
+            Latin1(WithUtf8Len<'a, u8>),
+            Utf16(WithUtf8Len<'a, u16>),
+        }
+        let mut utf8_len = 0;
+        let mut measured = Vec::with_capacity(parts.len());
+        for part in parts {
+            debug_assert!(!part.is_utf8());
+            measured.push(if part.is_8bit() {
+                let input = WithUtf8Len::latin1(part.latin1());
+                utf8_len += input.utf8_len();
+                Part::Latin1(input)
+            } else {
+                let input = WithUtf8Len::utf16_with_replacement(part.utf16());
+                utf8_len += input.utf8_len();
+                Part::Utf16(input)
+            });
+        }
+        let mut list = Vec::new();
+        list.try_reserve_exact(utf8_len + 16).ok()?;
+        for part in measured {
+            match part {
+                Part::Latin1(input) => append_latin1_as_utf8(&mut list, input),
+                Part::Utf16(input) => append_utf16_as_utf8(&mut list, input),
+            }
+        }
+        Some(list)
+    }
+
     pub fn to_utf8_alloc(utf16: &[u16]) -> Vec<u8> {
-        convert_utf16_to_utf8(Vec::new(), utf16)
+        let input = WithUtf8Len::utf16(utf16);
+        let mut list = Vec::with_capacity(input.utf8_len() + 16);
+        append_utf16_as_utf8(&mut list, input);
+        list
     }
 
     /// Transcode raw UTF-16-LE *bytes* (no alignment requirement) to a fresh
@@ -1830,52 +1538,38 @@ pub(crate) mod strings_impl {
     /// `Vec<u8>` / `&[u8]` of LE bytes (e.g. BOM-stripping a file buffer) MUST
     /// route through this helper instead of casting.
     ///
-    /// The bytes are first copied into a freshly-allocated, properly-aligned
-    /// `Vec<u16>` via a raw byte `memcpy` (no per-element decode — simdutf
-    /// interprets the buffer as little-endian and Bun targets only LE hosts),
-    /// then handed to `to_utf8_alloc`. An odd trailing byte is dropped, which
-    /// matches the prior `len() / 2` truncation.
+    /// An odd trailing byte is dropped.
     pub fn to_utf8_alloc_from_le_bytes(le_bytes: &[u8]) -> Vec<u8> {
-        let n_u16 = le_bytes.len() / 2;
-        if n_u16 == 0 {
+        let (units, _) = le_bytes.as_chunks::<2>();
+        if units.is_empty() {
             return Vec::new();
         }
-        let mut aligned: Vec<u16> = Vec::with_capacity(n_u16);
-        // SAFETY: `aligned.as_mut_ptr()` is a fresh `Vec<u16>` allocation, so it
-        // is 2-byte-aligned and has `n_u16 * 2` writable bytes of capacity. We
-        // copy exactly that many bytes from `le_bytes` (which has at least
-        // `n_u16 * 2` readable bytes) into it as raw `u8`, then expose them as
-        // initialized `u16` via `set_len`. No `&[u16]` is ever formed over the
-        // possibly-misaligned source.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                le_bytes.as_ptr(),
-                aligned.as_mut_ptr().cast::<u8>(),
-                n_u16 * 2,
-            );
-            aligned.set_len(n_u16);
-        }
+        let aligned: Vec<u16> = units.iter().map(|&unit| u16::from_le_bytes(unit)).collect();
         to_utf8_alloc(&aligned)
     }
 
     pub fn to_utf8_append_to_list(list: &mut Vec<u8>, utf16: &[u16]) {
-        let need = simdutf::length::utf8::from::utf16::le(utf16);
-        list.reserve(need + 16);
-        convert_utf16_to_utf8_append(list, utf16);
+        let input = WithUtf8Len::utf16(utf16);
+        list.reserve(input.utf8_len() + 16);
+        append_utf16_as_utf8(list, input);
     }
 
     /// Result of an encode-into-fixed-buffer operation. Port of `EncodeIntoResult`.
+    /// `written` can be exactly 2^32, JSC's max ArrayBuffer size.
+    /// The C++ mirror is `TextEncoderEncodeIntoResult` in `headers-handwritten.h`.
+    #[repr(C)]
     #[derive(Clone, Copy, Default, Debug)]
     pub struct EncodeIntoResult {
-        pub read: u32,
-        pub written: u32,
+        pub read: usize,
+        pub written: usize,
     }
 
-    /// Port of `elementLengthUTF16IntoUTF8` — exact UTF-8 byte length of a UTF-16
-    /// (LE) input. simdutf-backed; falls back to scalar would be in unicode_draft.
+    /// Port of `elementLengthUTF16IntoUTF8`: the exact UTF-8 byte length of a
+    /// UTF-16 (LE) input, charging 3 bytes (U+FFFD) per unpaired surrogate,
+    /// which is exactly what `copy_utf16_into_utf8` / `to_utf8_alloc` write.
     #[inline]
     pub fn element_length_utf16_into_utf8(utf16: &[u16]) -> usize {
-        simdutf::length::utf8::from::utf16::le(utf16)
+        simdutf::length::utf8::from::utf16::le_with_replacement(utf16)
     }
 
     /// Port of `elementLengthLatin1IntoUTF8`.
@@ -1893,38 +1587,36 @@ pub(crate) mod strings_impl {
         if utf16.is_empty() || buf.is_empty() {
             return EncodeIntoResult::default();
         }
-        let worst_case = utf16.len().saturating_mul(3);
-        let utf8_len = if worst_case <= buf.len() {
-            worst_case
-        } else {
-            simdutf::length::utf8::from::utf16::le(utf16)
-        };
-        copy_utf16_into_utf8_with_utf8_len(buf, utf16, utf8_len)
+        let utf16 = utf16_within_reach(utf16, buf);
+        let input = WithUtf8Len::utf16_worst_case(utf16, buf.len())
+            .unwrap_or_else(|| WithUtf8Len::utf16_with_replacement(utf16));
+        copy_utf16_into_utf8_with_utf8_len(buf, input)
+    }
+
+    /// A unit takes at least a byte, so no more can be written to `buf`. One more can complete a surrogate pair.
+    #[inline]
+    pub(crate) fn utf16_within_reach<'a>(utf16: &'a [u16], buf: &[u8]) -> &'a [u16] {
+        &utf16[..utf16.len().min(buf.len() + 1)]
     }
 
     pub fn copy_utf16_into_utf8_with_utf8_len(
         buf: &mut [u8],
-        utf16: &[u16],
-        utf8_len: usize,
+        input: WithUtf8Len<'_, u16>,
     ) -> EncodeIntoResult {
-        debug_assert!(utf8_len >= element_length_utf16_into_utf8(utf16));
+        let utf16 = input.slice();
         if utf16.is_empty() || buf.is_empty() {
             return EncodeIntoResult::default();
         }
         // Fast path: if buf can definitely hold the whole conversion, try simdutf.
-        if utf8_len > 0 && utf8_len <= buf.len() {
-            // SAFETY: buf has `utf8_len` writable bytes; simdutf reads exactly utf16.len() u16.
-            let r = unsafe {
-                simdutf::simdutf__convert_utf16le_to_utf8_with_errors(
-                    utf16.as_ptr(),
-                    utf16.len(),
-                    buf.as_mut_ptr(),
-                )
-            };
-            if r.status == simdutf::Status::SUCCESS {
+        if input.utf8_len() <= buf.len() {
+            let r = simdutf::convert::utf16::to::utf8::with_errors::le(
+                input,
+                BorrowedBuf::from(&mut *buf).unfilled(),
+            );
+            if r.is_successful() {
                 return EncodeIntoResult {
-                    read: utf16.len() as u32,
-                    written: r.count as u32,
+                    read: utf16.len(),
+                    written: r.count,
                 };
             }
         }
@@ -1942,16 +1634,63 @@ pub(crate) mod strings_impl {
             written += n;
             read += adv as usize;
         }
-        EncodeIntoResult {
-            read: read as u32,
-            written: written as u32,
-        }
+        EncodeIntoResult { read, written }
     }
 
     /// Port of `copyLatin1IntoUTF8` — encode Latin-1 into a fixed-size UTF-8 buffer.
     #[inline]
     pub fn copy_latin1_into_utf8(buf: &mut [u8], latin1: &[u8]) -> EncodeIntoResult {
+        if latin1.len() <= 16 && latin1.len() <= buf.len() && copy_short_ascii(buf, latin1) {
+            return EncodeIntoResult {
+                read: latin1.len(),
+                written: latin1.len(),
+            };
+        }
+        const MIN_LEN_FOR_SIMDUTF: usize = 64;
+        if (MIN_LEN_FOR_SIMDUTF..=buf.len()).contains(&latin1.len()) {
+            let input = WithUtf8Len::latin1(latin1);
+            if buf.len() >= input.utf8_len() {
+                let mut out = BorrowedBuf::from(buf);
+                simdutf::convert::latin1::to::utf8(input, out.unfilled());
+                return EncodeIntoResult {
+                    read: latin1.len(),
+                    written: out.len(),
+                };
+            }
+        }
         copy_latin1_into_utf8_stop_on_non_ascii::<false>(buf, latin1)
+    }
+
+    /// Copies at most 16 bytes with two loads and two stores that overlap. Writes nothing and
+    /// returns false unless all of `src` is ASCII. `dst` is at least as long as `src`.
+    #[inline(always)]
+    fn copy_short_ascii(dst: &mut [u8], src: &[u8]) -> bool {
+        let n = src.len();
+        debug_assert!(n <= 16);
+        let dst = &mut dst[..n];
+        if let (Some(&first), Some(&last)) = (src.first_chunk::<8>(), src.last_chunk()) {
+            if (u64::from_ne_bytes(first) | u64::from_ne_bytes(last)) & 0x8080_8080_8080_8080 != 0 {
+                return false;
+            }
+            *dst.first_chunk_mut().unwrap() = first;
+            *dst.last_chunk_mut().unwrap() = last;
+        } else if let (Some(&first), Some(&last)) = (src.first_chunk::<4>(), src.last_chunk()) {
+            if (u32::from_ne_bytes(first) | u32::from_ne_bytes(last)) & 0x8080_8080 != 0 {
+                return false;
+            }
+            *dst.first_chunk_mut().unwrap() = first;
+            *dst.last_chunk_mut().unwrap() = last;
+        } else if n > 0 {
+            // The first, the middle and the last of one, two or three bytes are all of them.
+            let (first, middle, last) = (src[0], src[n / 2], src[n - 1]);
+            if (first | middle | last) >= 0x80 {
+                return false;
+            }
+            dst[0] = first;
+            dst[n / 2] = middle;
+            dst[n - 1] = last;
+        }
+        true
     }
 
     #[inline]
@@ -1964,24 +1703,32 @@ pub(crate) mod strings_impl {
         }
 
         const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+        let n = src.len();
+        assert!(dst.len() >= n);
+        let (from, to) = (src.as_ptr(), dst.as_mut_ptr());
         let mut copied = 0usize;
-        for (d, s) in dst.chunks_exact_mut(8).zip(src.chunks_exact(8)) {
-            let word = u64::from_ne_bytes(s.try_into().expect("infallible: size matches"));
-            let mask = word & HIGH_BITS;
-            if mask != 0 {
-                let ascii = (mask.trailing_zeros() / 8) as usize;
-                d[..ascii].copy_from_slice(&s[..ascii]);
-                return copied + ascii;
+        // SAFETY: every access below lies in the first `n` bytes of `src` or of `dst`.
+        unsafe {
+            while copied + 8 <= n {
+                let word = from.add(copied).cast::<u64>().read_unaligned();
+                if word & HIGH_BITS != 0 {
+                    break;
+                }
+                to.add(copied).cast::<u64>().write_unaligned(word);
+                copied += 8;
             }
-            d.copy_from_slice(&word.to_ne_bytes());
-            copied += 8;
-        }
-        for (d, &s) in dst[copied..].iter_mut().zip(&src[copied..]) {
-            if s >= 0x80 {
-                return copied;
+            // The last word overlaps the one before it.
+            if copied + 8 > n && n >= 8 {
+                let word = from.add(n - 8).cast::<u64>().read_unaligned();
+                if word & HIGH_BITS == 0 {
+                    to.add(n - 8).cast::<u64>().write_unaligned(word);
+                    return n;
+                }
             }
-            *d = s;
-            copied += 1;
+            while copied < n && *from.add(copied) < 0x80 {
+                *to.add(copied) = *from.add(copied);
+                copied += 1;
+            }
         }
         copied
     }
@@ -2007,8 +1754,8 @@ pub(crate) mod strings_impl {
             debug_assert!(latin1_[read] >= 0x80);
             if STOP {
                 return EncodeIntoResult {
-                    written: u32::MAX,
-                    read: u32::MAX,
+                    written: usize::MAX,
+                    read: usize::MAX,
                 };
             }
             if buf_.len() - written < 2 {
@@ -2020,14 +1767,11 @@ pub(crate) mod strings_impl {
             read += 1;
         }
 
-        EncodeIntoResult {
-            written: written as u32,
-            read: read as u32,
-        }
+        EncodeIntoResult { written, read }
     }
 
     /// Null-terminated variant of `to_utf8_from_latin1`. Returns `ZBox` so
-    /// `.len()` excludes the sentinel (Zig `[:0]u8` semantics).
+    /// `.len()` excludes the sentinel.
     pub fn to_utf8_from_latin1_z(latin1: &[u8]) -> Option<crate::ZBox> {
         let v = to_utf8_from_latin1(latin1)?;
         Some(crate::ZBox::from_vec_with_nul(v))
@@ -2039,21 +1783,10 @@ pub(crate) mod strings_impl {
         crate::ZBox::from_vec_with_nul(to_utf8_alloc(utf16))
     }
 
-    /// Port of `firstNonASCII16`: index of the first u16 codeunit `>= 0x80`, or
-    /// `None` if all-ASCII. Single SIMD-upgrade target — Zig uses `@Vector(8,u16)`
-    /// max-reduce + `@ctz` bitmask (immutable.zig:1720); simdutf exposes no
-    /// u16-ASCII-index fn and WTF's `charactersAreAllASCII<UChar>` is bool-only,
-    /// so scalar until portable_simd lands.
-    #[inline]
-    pub fn first_non_ascii16(utf16: &[u16]) -> Option<usize> {
-        utf16.iter().position(|&u| u >= 0x80)
-    }
-
     /// Narrow ASCII-only `src` into `dst`. Returns `Some(&mut dst[..src.len()])`
     /// iff every unit is `< 0x80` and `dst.len() >= src.len()`; otherwise `None`
     /// (partial writes to `dst` are not rolled back). Composes `firstNonASCII16`
-    /// + `copyU16IntoU8` — Zig has no single helper and open-codes this per site
-    /// (e.g. string.zig `inMapCaseInsensitive`).
+    /// + `copyU16IntoU8`.
     #[inline]
     pub fn narrow_ascii_u16<'a>(src: &[u16], dst: &'a mut [u8]) -> Option<&'a mut [u8]> {
         let dst = dst.get_mut(..src.len())?;
@@ -2066,58 +1799,12 @@ pub(crate) mod strings_impl {
         Some(dst)
     }
 
-    // ──────────────────────────────────────────────────────────────────────
-    // Generic-T helpers used by bun_paths (must live at T0).
-    // ──────────────────────────────────────────────────────────────────────
-
-    #[inline]
-    pub fn index_of_any_t<T: Copy + Eq>(s: &[T], chars: &[T]) -> Option<usize> {
-        s.iter().position(|c| chars.contains(c))
-    }
-
-    // Bound relaxed Eq → PartialEq to match core::slice::<[T]>::starts_with /
-    // ends_with exactly. Bodies are semantically identical to the stdlib
-    // methods; kept as named free fns so Zig-port call sites that read
-    // `strings::has_prefix_t(a, b)` stay 1:1 with `bun.strings.hasPrefixComptime`
-    // / `std.mem.startsWith`. Rust already lowers slice `==` on integer T to
-    // memcmp, so the `eql_long`/`reinterpret_to_u8` perf path from
-    // immutable.rs is unnecessary.
-    #[inline]
-    pub fn has_prefix_t<T: PartialEq>(s: &[T], prefix: &[T]) -> bool {
-        s.len() >= prefix.len() && s[..prefix.len()] == *prefix
-    }
-
-    #[inline]
-    pub fn has_suffix_t<T: PartialEq>(s: &[T], suffix: &[T]) -> bool {
-        s.len() >= suffix.len() && s[s.len() - suffix.len()..] == *suffix
-    }
-
-    /// `std.mem.lastIndexOfScalar(T, slice, value)` — generic reverse scan.
-    /// For `T = u8` prefer `bun_core::strings::last_index_of_char` (glibc
-    /// `memrchr` on Linux).
-    #[inline]
-    pub fn last_index_of_char_t<T: Copy + Eq>(s: &[T], c: T) -> Option<usize> {
-        s.iter().rposition(|x| *x == c)
-    }
-    #[doc(hidden)]
-    #[inline]
-    pub fn last_index_of_char<T: Copy + Eq>(s: &[T], c: T) -> Option<usize> {
-        last_index_of_char_t(s, c)
-    }
-
-    #[inline]
-    pub fn eql_long(a: &[u8], b: &[u8]) -> bool {
-        a == b
-    }
-
     #[inline]
     pub fn eql_case_insensitive_ascii_check_length(a: &[u8], b: &[u8]) -> bool {
         eql_case_insensitive_ascii(a, b, true)
     }
 
-    /// Zig: open-coded `or`-chains over `eqlCaseInsensitiveASCII` at every site
-    /// (custom.zig:1526, ident.zig:278, WebSocketUpgradeClient.zig:1426 — the
-    /// `css.todo_stuff.match_ignore_ascii_case` markers). Haystacks are 6-12
+    /// Haystacks are 6-12
     /// const literals; `#[inline]` lets LLVM unroll back to the original
     /// short-circuit chain. For key→value dispatch use `in_map_case_insensitive`.
     #[inline]
@@ -2127,59 +1814,7 @@ pub(crate) mod strings_impl {
             .any(|h| eql_case_insensitive_ascii(needle, h, true))
     }
 
-    // ──────────────────────────────────────────────────────────────────────
-    // Scanners / sniffers used by fmt.rs (URL redaction, path quoting, etc.).
-    // Formerly a duplicate `mod strings` in fmt.rs; merged here so the crate
-    // has a single `bun_core::strings` and fmt.rs picks up the simdutf-backed
-    // `first_non_ascii`/`is_all_ascii` instead of scalar shims.
-    // ──────────────────────────────────────────────────────────────────────
-
-    #[inline]
-    pub fn index_of_any(s: &[u8], chars: &[u8]) -> Option<usize> {
-        s.iter().position(|b| chars.contains(b))
-    }
-
-    // ──────────────────────────────────────────────────────────────────────
-    // IP-literal predicates. Spec (immutable.zig:1984-2004) calls
-    // `bun.c_ares.ares_inet_pton`, the vendored c-ares implementation.
-    // Do NOT call the system `inet_pton` here: on Windows that resolves into
-    // ws2_32.dll and fails with WSANOTINITIALISED whenever it runs before
-    // `WSAStartup()`, which URL/host parsing can. c-ares' impl is pure C, no
-    // preconditions. bun_core sits below bun_cares_sys in the dep graph, so we
-    // re-declare the extern locally (zero new deps; `libc` is already here).
-    // ──────────────────────────────────────────────────────────────────────
-    unsafe extern "C" {
-        pub fn ares_inet_pton(
-            af: core::ffi::c_int,
-            src: *const core::ffi::c_char,
-            dst: *mut core::ffi::c_void,
-        ) -> core::ffi::c_int;
-    }
-    // dep-graph: bun_core < bun_sys, so cannot import the canonical
-    // `bun_sys::posix::AF`. Keep a thin libc/ws2def passthrough instead. The
-    // previous hand-rolled cfg ladder hardcoded `10` for the BSD fallback,
-    // which is wrong (FreeBSD AF_INET6 == 28); routing through `libc` fixes that.
-    #[cfg(not(windows))]
-    const AF_INET6: core::ffi::c_int = libc::AF_INET6 as core::ffi::c_int;
-    #[cfg(windows)]
-    const AF_INET6: core::ffi::c_int = 23; // ws2def.h
-
-    /// Zig: `bun.strings.isIPV6Address` — `ares_inet_pton(AF_INET6, …) > 0`.
-    /// Must be a strict parse, not a `contains(':')` heuristic: on Windows a
-    /// unix-socket path like `C:/Windows/Temp/…` contains a colon and the old
-    /// heuristic mis-bracketed it as `unix://[C:/…]`, which fails URL parsing.
-    pub fn is_ipv6_address(input: &[u8]) -> bool {
-        let mut buf = [0u8; 512];
-        if input.len() >= buf.len() {
-            return false;
-        }
-        buf[..input.len()].copy_from_slice(input);
-        let mut dst = [0u8; 28];
-        // SAFETY: buf is NUL-terminated; dst ≥ sizeof(in6_addr).
-        unsafe { ares_inet_pton(AF_INET6, buf.as_ptr().cast(), dst.as_mut_ptr().cast()) > 0 }
-    }
-
-    pub fn starts_with_uuid(s: &[u8]) -> bool {
+    pub(crate) fn starts_with_uuid(s: &[u8]) -> bool {
         // 8-4-4-4-12 hex with dashes
         if s.len() < 36 {
             return false;
@@ -2196,11 +1831,11 @@ pub(crate) mod strings_impl {
         true
     }
     #[inline]
-    pub fn is_uuid(s: &[u8]) -> bool {
+    pub(crate) fn is_uuid(s: &[u8]) -> bool {
         s.len() == 36 && starts_with_uuid(s)
     }
-    pub fn starts_with_npm_secret(s: &[u8]) -> usize {
-        // Port of bun.strings.startsWithNpmSecret (immutable.zig): case-insensitive
+    pub(crate) fn starts_with_npm_secret(s: &[u8]) -> usize {
+        // Case-insensitive
         // `npm`, then `_` or `s_`/`S_`, then 36..=48 alnum. Returns consumed length or 0.
         if s.len() < 3 {
             return 0;
@@ -2256,7 +1891,10 @@ pub(crate) mod strings_impl {
         // newline if anything is unexpected
         if cont {
             let rest = &text[offset..];
-            return Some((offset, index_of_char(rest, b'\n').unwrap_or(rest.len())));
+            return Some((
+                offset,
+                crate::strings::index_of_char_usize(rest, b'\n').unwrap_or(rest.len()),
+            ));
         }
         offset += 1;
 
@@ -2290,17 +1928,23 @@ pub(crate) mod strings_impl {
                 }
 
                 let rest = &text[offset..];
-                Some((offset, index_of_char(rest, b'\n').unwrap_or(rest.len())))
+                Some((
+                    offset,
+                    crate::strings::index_of_char_usize(rest, b'\n').unwrap_or(rest.len()),
+                ))
             }
             _ => {
                 let rest = &text[offset..];
-                Some((offset, index_of_char(rest, b'\n').unwrap_or(rest.len())))
+                Some((
+                    offset,
+                    crate::strings::index_of_char_usize(rest, b'\n').unwrap_or(rest.len()),
+                ))
             }
         }
     }
 
     /// Returns offset and length of first secret found.
-    pub fn starts_with_secret(str: &[u8]) -> Option<(usize, usize)> {
+    pub(crate) fn starts_with_secret(str: &[u8]) -> Option<(usize, usize)> {
         if let Some(r) = starts_with_redacted_item(str, b"_auth") {
             return Some(r);
         }
@@ -2311,6 +1955,9 @@ pub(crate) mod strings_impl {
             return Some(r);
         }
         if let Some(r) = starts_with_redacted_item(str, b"_password") {
+            return Some(r);
+        }
+        if let Some(r) = starts_with_redacted_item(str, b"password") {
             return Some(r);
         }
         if let Some(r) = starts_with_redacted_item(str, b"token") {
@@ -2326,49 +1973,68 @@ pub(crate) mod strings_impl {
             return Some((0, npm_secret_len));
         }
 
-        if let Some(r) = find_url_password(str) {
+        if let Some(r) = find_url_userinfo(str) {
             return Some(r);
         }
 
         None
     }
 
-    /// Port of `bun.fmt.URLFormatter.findUrlPassword` — returns
-    /// `(offset, len)` of the password segment, or None.
-    /// Zig only matches http:// and https:// schemes and rejects empty pw.
-    pub fn find_url_password(s: &[u8]) -> Option<(usize, usize)> {
-        // Zig uses case-sensitive `hasPrefixComptime` and truncates the search
-        // region at the first '\n' before scanning for '@'/':'.
-        let scheme_end = if s.starts_with(b"http://") {
-            7
-        } else if s.starts_with(b"https://") {
-            8
-        } else {
-            return None;
-        };
-        let mut rest = &s[scheme_end..];
-        if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
-            rest = &rest[..nl];
-        }
-        let at = rest.iter().position(|&b| b == b'@')?;
-        let userinfo = &rest[..at];
-        let colon = userinfo.iter().position(|&b| b == b':')?;
-        // Reject empty password (`user:@host`).
-        if colon == at - 1 {
+    /// Returns the `(offset, len)` of the URL's userinfo (`user:password`) that must be redacted
+    /// before printing, or None. `s` must start with a URL (`https://`, `git+ssh://`, ...).
+    pub(crate) fn find_url_userinfo(s: &[u8]) -> Option<(usize, usize)> {
+        // RFC 3986 scheme (`git+https` is one scheme) followed by `://`.
+        if !s.first().is_some_and(u8::is_ascii_alphabetic) {
             return None;
         }
-        Some((scheme_end + colon + 1, at - colon - 1))
+        let scheme_len = s.iter().take_while(|&&b| is_url_scheme_byte(b)).count();
+        if !s[scheme_len..].starts_with(b"://") {
+            return None;
+        }
+        let scheme_end = scheme_len + b"://".len();
+        let (offset, len) = find_authority_userinfo(&s[scheme_end..])?;
+        Some((scheme_end + offset, len))
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub enum Encoding {
-        Ascii,
-        Latin1,
-        Utf8,
-        Utf16,
+    fn is_url_scheme_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
     }
 
-    /// Port of `bun.strings.utf8ByteSequenceLength` (unicode.zig:1509).
+    /// Same as [`find_url_userinfo`], but `rest` starts right after `scheme://`. The userinfo ends
+    /// at the last '@'. All of it is redacted, user name included, unless it is the ssh user `git`.
+    pub(crate) fn find_authority_userinfo(mut rest: &[u8]) -> Option<(usize, usize)> {
+        // The URL ends at whitespace, so a `name@version` later in the message is not part of it.
+        if let Some(end) = crate::strings::index_of_any(rest, b"/?# \t\r\n") {
+            rest = &rest[..end];
+        }
+        let at = crate::strings::last_index_of_char(rest, b'@')?;
+        (at > 0 && &rest[..at] != b"git").then_some((0, at))
+    }
+
+    /// Runs [`find_url_userinfo`] on each URL at or after `from` and returns the first match. The
+    /// returned offset is relative to the start of `s`.
+    pub(crate) fn next_url_userinfo(s: &[u8], mut from: usize) -> Option<(usize, usize)> {
+        while let Some(separator) = crate::strings::index_of(&s[from..], b"://") {
+            let separator = from + separator;
+            let scheme_len = s[from..separator]
+                .iter()
+                .rev()
+                .take_while(|&&b| is_url_scheme_byte(b))
+                .count();
+            // A scheme starts with a letter.
+            let not_letters = s[separator - scheme_len..separator]
+                .iter()
+                .take_while(|b| !b.is_ascii_alphabetic())
+                .count();
+            let start = separator - scheme_len + not_letters;
+            if let Some((offset, len)) = find_url_userinfo(&s[start..]) {
+                return Some((start + offset, len));
+            }
+            from = separator + b"://".len();
+        }
+        None
+    }
+
     /// Returns the UTF-8/WTF-8 sequence length implied by a *leading* byte,
     /// or **0** if the byte is not a valid lead (continuation 0x80-0xBF, or 0xF8-0xFF).
     #[inline]
@@ -2382,7 +2048,6 @@ pub(crate) mod strings_impl {
         }
     }
 
-    /// Port of `bun.strings.wtf8ByteSequenceLength` (unicode.zig:1954).
     /// Same table as [`utf8_byte_sequence_length`] but returns **1** for an invalid
     /// lead byte, so callers can always advance ≥1 (replacement-char semantics).
     #[inline]
@@ -2396,80 +2061,19 @@ pub(crate) mod strings_impl {
         }
     }
 
-    /// Zig: `wtf8ByteSequenceLengthWithInvalid` — alias of
+    /// Alias of
     /// [`wtf8_byte_sequence_length`] (kept distinct for spec-faithful naming).
     #[inline]
     pub const fn wtf8_byte_sequence_length_with_invalid(first_byte: u8) -> u8 {
         wtf8_byte_sequence_length(first_byte)
     }
 
-    /// Port of `bun.strings.codepointSize` — UTF-8 byte length for an
-    /// already-decoded code point (NOT a lead byte). Returns 0 for >U+10FFFF.
-    #[inline]
-    pub fn codepoint_size<R: Into<u32> + Copy>(r: R) -> u8 {
-        match r.into() {
-            0x0000..=0x007F => 1,
-            0x0080..=0x07FF => 2,
-            0x0800..=0xFFFF => 3,
-            0x1_0000..=0x10_FFFF => 4,
-            _ => 0,
-        }
-    }
-
-    // ─── CodepointIterator (fmt.rs identifier formatter) ──────────────────
-    #[derive(Default, Clone, Copy)]
-    pub struct CodepointIteratorCursor {
-        pub i: usize,
-        pub c: i32,
-        pub width: u8,
-    }
-    pub struct CodepointIterator<'a> {
-        bytes: &'a [u8],
-    }
-    impl<'a> CodepointIterator<'a> {
-        #[inline]
-        pub fn init(bytes: &'a [u8]) -> Self {
-            Self { bytes }
-        }
-        pub fn next(&self, cursor: &mut CodepointIteratorCursor) -> bool {
-            let i = cursor.i + cursor.width as usize;
-            if i >= self.bytes.len() {
-                return false;
-            }
-            let tail = &self.bytes[i..];
-            let b = tail[0];
-            cursor.i = i;
-            if b < 0x80 {
-                cursor.c = b as i32;
-                cursor.width = 1;
-                return true;
-            }
-            // Multi-byte: defer to the canonical WTF-8 decoder so this stub
-            // stays in lockstep with `strings::CodepointIterator::next`.
-            let len = wtf8_byte_sequence_length(b);
-            let take = (len as usize).min(tail.len());
-            let mut buf = [0u8; 4];
-            buf[..take].copy_from_slice(&tail[..take]);
-            let cp = crate::string::immutable::decode_wtf8_rune_t::<i32>(buf, len, -1);
-            if cp == -1 {
-                cursor.c = crate::string::immutable::UNICODE_REPLACEMENT as i32;
-                cursor.width = 1;
-            } else {
-                cursor.c = cp;
-                cursor.width = len;
-            }
-            true
-        }
-    }
-
     /// `strings.convertUTF16ToUTF8InBuffer` — write UTF-8 into `out`, return
-    /// the written sub-slice. Infallible: Zig's `![]const u8` has an empty
-    /// inferred error set, so every `catch` at call sites is dead code. The
+    /// the written sub-slice. Empty if `utf16` has an unpaired surrogate. The
     /// caller is responsible for sizing `out` for the worst case (≤ 3× input
     /// code units).
     ///
-    /// PORT NOTE: Zig passes `out` straight to simdutf with no bounds check
-    /// (UB if undersized). We assert in release too — one extra SIMD length
+    /// We assert the sizing in release too — one extra SIMD length
     /// scan is cheap, and a panic beats heap corruption if a future caller
     /// gets the sizing wrong. All current callers (~10, Windows wide-path
     /// code) size `out` at `3 * utf16.len()` or `MAX_PATH * 3`, so this never
@@ -2478,26 +2082,57 @@ pub(crate) mod strings_impl {
         if utf16.is_empty() {
             return &mut out[..0];
         }
-        let need = simdutf::length::utf8::from::utf16::le(utf16);
+        let input = WithUtf8Len::utf16(utf16);
+        let need = input.utf8_len();
         assert!(
             need <= out.len(),
             "convert_utf16_to_utf8_in_buffer: out too small (need {need}, have {})",
             out.len(),
         );
-        let result = simdutf::convert::utf16::to::utf8::le(utf16, out);
-        &mut out[..result]
+        let mut out = BorrowedBuf::from(out);
+        simdutf::convert::utf16::to::utf8::with_errors::le(input, out.unfilled());
+        out.into_filled_mut()
     }
-    // ─── path basename (std.fs.path.basename{Posix,Windows}) ──────────────────
+    // ─── path basename ─────────────────────────────────────────────────────
     // Minimal code-unit trait so the generic basename impls can live at T0
-    // without pulling `bun_paths::PathChar` (T1) down. `PathChar` and
-    // `PathUnit` both add `: PathByte` as a supertrait and inherit `from_u8`.
-    pub trait PathByte: Copy + Eq + 'static {
+    // without depending on `bun_paths::PathChar` (T1), which extends it.
+    pub trait PathByte: Eq + crate::Pod {
         fn from_u8(b: u8) -> Self;
+        /// `s` as the concrete slice it is, for code with a different kernel per width.
+        fn units(s: &[Self]) -> CodeUnits<'_>;
+        fn units_mut(s: &mut [Self]) -> CodeUnitsMut<'_>;
+        fn index_of_unit(s: &[Self], unit: Self) -> Option<usize>;
+        fn last_index_of_unit(s: &[Self], unit: Self) -> Option<usize>;
+    }
+    #[derive(Clone, Copy)]
+    pub enum CodeUnits<'a> {
+        U8(&'a [u8]),
+        U16(&'a [u16]),
+    }
+    pub enum CodeUnitsMut<'a> {
+        U8(&'a mut [u8]),
+        U16(&'a mut [u16]),
     }
     impl PathByte for u8 {
         #[inline(always)]
         fn from_u8(b: u8) -> Self {
             b
+        }
+        #[inline(always)]
+        fn units(s: &[u8]) -> CodeUnits<'_> {
+            CodeUnits::U8(s)
+        }
+        #[inline(always)]
+        fn units_mut(s: &mut [u8]) -> CodeUnitsMut<'_> {
+            CodeUnitsMut::U8(s)
+        }
+        #[inline(always)]
+        fn index_of_unit(s: &[u8], unit: u8) -> Option<usize> {
+            bun_highway::index_of_char(s, unit)
+        }
+        #[inline(always)]
+        fn last_index_of_unit(s: &[u8], unit: u8) -> Option<usize> {
+            bun_highway::last_index_of_char(s, unit)
         }
     }
     impl PathByte for u16 {
@@ -2505,83 +2140,25 @@ pub(crate) mod strings_impl {
         fn from_u8(b: u8) -> Self {
             b as u16
         }
+        #[inline(always)]
+        fn units(s: &[u16]) -> CodeUnits<'_> {
+            CodeUnits::U16(s)
+        }
+        #[inline(always)]
+        fn units_mut(s: &mut [u16]) -> CodeUnitsMut<'_> {
+            CodeUnitsMut::U16(s)
+        }
+        #[inline(always)]
+        fn index_of_unit(s: &[u16], unit: u16) -> Option<usize> {
+            bun_highway::memmem16(s, &[unit])
+        }
+        #[inline(always)]
+        fn last_index_of_unit(s: &[u16], unit: u16) -> Option<usize> {
+            bun_highway::memrmem16(s, &[unit])
+        }
     }
 
-    /// `std.fs.path.basenamePosix` — strip trailing `/` then return the final
-    /// component. `\` is NOT a separator. Empty / all-`/` input → `&[]`.
-    pub fn basename_posix<T: PathByte>(p: &[T]) -> &[T] {
-        let mut end = p.len();
-        while end > 0 && p[end - 1] == T::from_u8(b'/') {
-            end -= 1;
-        }
-        if end == 0 {
-            return &p[..0];
-        }
-        let mut start = end;
-        while start > 0 && p[start - 1] != T::from_u8(b'/') {
-            start -= 1;
-        }
-        &p[start..end]
-    }
-
-    /// `std.fs.path.basenameWindows` — strips trailing `/`/`\`, treats a drive
-    /// designator `X:` at index 1 as a root delimiter (`"C:"` → `""`,
-    /// `"C:foo"` → `"foo"`, `"C:\\"` → `""`), then returns the final component.
-    pub fn basename_windows<T: PathByte>(p: &[T]) -> &[T] {
-        if p.is_empty() {
-            return &p[..0];
-        }
-        let mut end = p.len();
-        loop {
-            let c = p[end - 1];
-            if c == T::from_u8(b'/') || c == T::from_u8(b'\\') {
-                end -= 1;
-                if end == 0 {
-                    return &p[..0];
-                }
-                continue;
-            }
-            if c == T::from_u8(b':') && end == 2 {
-                return &p[..0];
-            }
-            break;
-        }
-        let mut start = end;
-        while start > 0
-            && p[start - 1] != T::from_u8(b'/')
-            && p[start - 1] != T::from_u8(b'\\')
-            && !(p[start - 1] == T::from_u8(b':') && start - 1 == 1)
-        {
-            start -= 1;
-        }
-        &p[start..end]
-    }
-
-    /// `bun.strings.basename` — comptime-dispatches to `basenameWindows` on
-    /// Windows and `basenamePosix` elsewhere.
-    #[inline]
-    pub fn basename(path: &[u8]) -> &[u8] {
-        if cfg!(windows) {
-            basename_windows(path)
-        } else {
-            basename_posix(path)
-        }
-    }
-    /// `bun.strings.removeLeadingDotSlash` (immutable/paths.zig). Hosted at T0
-    /// so `crate::string` (and `bun_paths::string_paths`) can reach it
-    /// without a `bun_paths` edge.
-    #[inline(always)]
-    pub fn remove_leading_dot_slash(slice: &[u8]) -> &[u8] {
-        if slice.len() >= 2 {
-            // PERF(port): Zig bitcast slice[0..2] to u16; direct 2-byte slice
-            // comparison compiles to the same thing.
-            if &slice[..2] == b"./" || (cfg!(windows) && &slice[..2] == b".\\") {
-                return &slice[2..];
-            }
-        }
-        slice
-    }
-
+    /// Removes `/` and `\` on every platform. A native path has `bun_paths::without_trailing_sep`.
     pub fn without_trailing_slash(s: &[u8]) -> &[u8] {
         let mut e = s.len();
         while e > 1 && (s[e - 1] == b'/' || s[e - 1] == b'\\') {
@@ -2593,69 +2170,18 @@ pub(crate) mod strings_impl {
 pub use crate::string::immutable::convert_utf8_to_utf16_in_buffer;
 pub use strings_impl::*;
 
-/// Back-compat alias: `bun_core::strings::X` → `bun_core::X`. The full
-/// `bun.strings` namespace is `bun_core::immutable` (formerly
-/// `bun_core::strings`); this alias keeps the ~200 existing
-/// `bun_core::strings::` / `crate::strings::` call sites compiling.
-///
-/// NOTE: a handful of names (`index_of_char`, `eql_long`, `first_non_ascii`,
-/// `Encoding`, `CodepointIterator`) have a different signature here than in
-/// `bun_core::immutable`. Callers that need the Zig-spec
-/// `bun.strings.*` form import `bun_core::immutable as strings` instead.
-pub mod strings {
-    // `bun_core::strings` is the union of the crate-root surface (`super::*`,
-    // which carries the scalar-fallback `strings_impl::*` glob plus every
-    // `bun_core::Foo`) and the full Zig-spec `bun.strings.*` namespace
-    // (`string::immutable::*`). Names that exist in BOTH layers — same
-    // identifier, different signature — are explicitly disambiguated below
-    // in favour of `immutable` (matches every former `bun_core::strings::X`
-    // caller). Internal `bun_core` code that needs the scalar form spells
-    // `crate::strings_impl::X` directly.
-    pub use super::*;
-    pub use crate::string::immutable::*;
-    pub use crate::string::immutable::{
-        CodepointIterator, Cursor, Encoding, codepoint_size, concat, contains,
-        contains_newline_or_non_ascii_or_quote, convert_utf8_to_utf16_in_buffer,
-        convert_utf16_to_utf8_in_buffer, ends_with, eql, eql_case_insensitive_ascii,
-        eql_comptime_ignore_len, eql_long, first_non_ascii, first_non_ascii16, includes,
-        index_of_char, index_of_newline_or_non_ascii_or_ansi, is_ipv6_address, last_index_of_char,
-        last_index_of_char_t, remove_leading_dot_slash, starts_with, without_trailing_slash,
-    };
-    // Disambiguate vs the scalar tier-0 versions in `crate::strings_impl` (now
-    // dedup-hoisted) — `immutable` is the Zig-spec impl callers expect.
-    pub use crate::string::immutable::{ares_inet_pton, copy_lowercase_if_needed};
-    // `index_of_any{,_t}` keep the scalar `Option<usize>` form (Zig-spec
-    // `immutable` returns `Option<OptionalUsize>` which no caller wants here).
-    pub use crate::strings_impl::{index_of_any, index_of_any_t};
-}
+/// `bun.strings` — the canonical SIMD-backed `&[u8]` namespace
+/// ([`crate::string::immutable`]). Tier-0 transcoding/scanning primitives that
+/// `immutable` itself depends on live in [`strings_impl`] and are re-exported
+/// from `immutable`, so this is the only public path.
+pub use crate::string::immutable as strings;
 
 // `true` when mimalloc is the `#[global_allocator]`; `false` under ASAN where
 // `std::alloc::System` is installed instead. Mirrors `bun_alloc::USE_MIMALLOC`.
 pub const USE_MIMALLOC: bool = cfg!(not(bun_asan));
-pub mod debug_allocator_data {
-    /// Only referenced from `debug_assert!` — dead in release builds.
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn deinit_ok() -> bool {
-        true
-    }
-}
 
-/// `bun.feature_flag.*` runtime env-var getters (real impl in env_var.rs, still gated).
-/// feature_flags.rs (compile-time consts) is now real; this stub provides the
-/// `.get()` accessor surface that env_var.rs will replace.
-pub mod feature_flag {
-    macro_rules! flag { ($($name:ident),* $(,)?) => { $(
-        #[allow(non_camel_case_types)] pub struct $name;
-        impl $name { #[inline] pub fn get(&self) -> bool { false } }
-    )* } }
-    flag!(
-        BUN_FEATURE_FLAG_NO_LIBDEFLATE,
-        BUN_FEATURE_FLAG_EXPERIMENTAL_BAKE
-    );
-}
-/// Port of `bun.linuxKernelVersion()` (src/bun.zig) → `analytics.GeneratePlatform.kernelVersion()`.
-/// Lives in T1 because `bun_sys` calls it from feature probes (copy_file_range,
+pub use env_var::feature_flag;
+/// `bun.linuxKernelVersion()`. Lives in T1 because `bun_sys` calls it from feature probes (copy_file_range,
 /// ioctl_ficlone, RWF_NONBLOCK) and cannot depend on `bun_analytics`. Parses
 /// `uname(2).release` major.minor.patch directly; the full Semver parse with
 /// pre/build tags stays in `bun_analytics`.
@@ -2701,7 +2227,7 @@ pub fn linux_kernel_version() -> Version {
 /// `catch_unwind` always returns `Ok` and the wrapper was dead weight. JSC does
 /// not throw C++ exceptions across its public API, so there is no foreign
 /// unwind to catch either. Macro-generated `extern "C"` thunks now call the
-/// user body directly (same end state as Zig `@panic` → `bun.crash_handler`).
+/// user body directly.
 pub mod ffi {
     // `core`-only primitives shared with the freestanding `bun_shim_impl` PE
     // (which cannot link `bun_core`'s `#[no_mangle]` C-ABI surface). Single
@@ -2710,13 +2236,23 @@ pub mod ffi {
     // unchanged.
     pub use bun_opaque::ffi::{slice, slice_mut, wcslen, wstr_units};
 
+    unsafe extern "C" {
+        #[cfg(unix)]
+        pub safe fn access(path: crate::CStrRef<'_>, mode: core::ffi::c_int) -> core::ffi::c_int;
+        pub safe fn getpid() -> core::ffi::c_int;
+        #[cfg(unix)]
+        pub safe fn clock_gettime(
+            clk_id: libc::clockid_t,
+            tp: &mut libc::timespec,
+        ) -> core::ffi::c_int;
+    }
+
     /// Borrow a NUL-terminated C string from an FFI pointer.
     ///
     /// Single audited wrapper over `CStr::from_ptr` so the ~180 raw call
     /// sites in the tree funnel through one `unsafe` block. Adds a
-    /// `debug_assert!(!p.is_null())` — `CStr::from_ptr(null)` is instant UB
-    /// and the Zig originals (`bun.span`, `std.mem.span`) likewise assume a
-    /// valid sentinel pointer, so a null here is always a caller bug.
+    /// `debug_assert!(!p.is_null())` — `CStr::from_ptr(null)` is instant UB,
+    /// so a null here is always a caller bug.
     ///
     /// # Safety
     /// `p` must be non-null, point to a valid NUL-terminated byte sequence,
@@ -2741,18 +2277,42 @@ pub mod ffi {
         UTSNAME.get_or_init(uname)
     }
 
-    /// Slice up to (excluding) the first NUL byte. Port of Zig `bun.sliceTo(b, 0)`;
+    /// A borrowed `&'a [T]` in C layout (`struct { const T* ptr; size_t len; }`)
+    /// for passing slices *into* `extern "C"` functions by value. Carries the
+    /// borrow's lifetime, so an import taking `FfiSlice<'_, T>` can be declared
+    /// `safe fn`: the callee may read `len` elements at `ptr` for the duration
+    /// of the call and nothing else.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct FfiSlice<'a, T = u8> {
+        ptr: *const T,
+        len: usize,
+        _borrow: core::marker::PhantomData<&'a [T]>,
+    }
+
+    impl<'a, T> FfiSlice<'a, T> {
+        #[inline]
+        pub const fn new(s: &'a [T]) -> Self {
+            Self {
+                ptr: s.as_ptr(),
+                len: s.len(),
+                _borrow: core::marker::PhantomData,
+            }
+        }
+    }
+
+    impl<'a, T> From<&'a [T]> for FfiSlice<'a, T> {
+        #[inline]
+        fn from(s: &'a [T]) -> Self {
+            Self::new(s)
+        }
+    }
+
+    /// Slice up to (excluding) the first NUL byte;
     /// re-exported as `bun_core::slice_to_nul`.
     #[inline]
     pub fn slice_to_nul(buf: &[u8]) -> &[u8] {
-        &buf[..buf.iter().position(|&b| b == 0).unwrap_or(buf.len())]
-    }
-
-    /// Mutable variant of [`slice_to_nul`].
-    #[inline]
-    pub fn slice_to_nul_mut(buf: &mut [u8]) -> &mut [u8] {
-        let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        &mut buf[..n]
+        &buf[..crate::strings::index_of_char_usize(buf, 0).unwrap_or(buf.len())]
     }
 
     /// Heap-allocate a `T` filled with zero bytes. Safe by virtue of the
@@ -2763,34 +2323,18 @@ pub mod ffi {
         unsafe { Box::<T>::new_zeroed().assume_init() }
     }
 
-    /// Heap-allocate a `T` filled with zero bytes without the [`Zeroable`]
-    /// bound. Prefer [`boxed_zeroed`]; this is for orphan-rule cases where the
-    /// caller cannot `unsafe impl Zeroable` for a foreign type.
-    ///
-    /// # Safety
-    /// `T` must be valid at the all-zero bit pattern.
-    #[inline]
-    pub unsafe fn boxed_zeroed_unchecked<T>() -> Box<T> {
-        // SAFETY: caller guarantees T is valid at the all-zero bit pattern.
-        unsafe { Box::<T>::new_zeroed().assume_init() }
-    }
-
     /// Safe `uname(2)` wrapper: zero-init a `utsname`, call `libc::uname`, return
     /// it by value. On the (theoretical) error path the struct stays all-zero,
     /// so every `c_char[]` field reads as an empty NUL-terminated string.
+    /// Goes through the `libc` crate rather than binding the symbol by name:
+    /// on FreeBSD the exported `uname` is a compat entry with 32-byte fields and
+    /// the real call is `__xuname(256, buf)`, which the crate already handles.
     #[cfg(unix)]
     #[inline]
     pub fn uname() -> libc::utsname {
-        // `&mut libc::utsname` is ABI-identical to libc's `struct utsname *`
-        // (thin non-null pointer to a `#[repr(C)]` struct); the type encodes
-        // the only pointer-validity precondition, so `safe fn` discharges the
-        // link-time proof and the call needs no `unsafe` block.
-        unsafe extern "C" {
-            #[link_name = "uname"]
-            safe fn libc_uname(buf: &mut libc::utsname) -> core::ffi::c_int;
-        }
         let mut u: libc::utsname = zeroed();
-        let _ = libc_uname(&mut u);
+        // SAFETY: `u` is a valid, writable utsname for the duration of the call.
+        let _ = unsafe { libc::uname(&raw mut u) };
         u
     }
 
@@ -2799,53 +2343,16 @@ pub mod ffi {
     /// of [`cstr_bytes`] for inline arrays like `utsname::release`.
     #[inline]
     pub fn c_field_bytes(s: &[core::ffi::c_char]) -> &[u8] {
-        // `c_char` is a type alias for `i8`/`u8`; both are `bytemuck::Pod`, so
-        // the byte-sized reinterpretation is a safe `cast_slice`.
-        let b: &[u8] = bytemuck::cast_slice(s);
-        &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]
+        let b = crate::slice_as_bytes(s);
+        &b[..crate::strings::index_of_char_usize(b, 0).unwrap_or(b.len())]
     }
 
-    /// All-bits-zero value of `T` for `#[repr(C)]` FFI structs.
-    ///
-    /// Single audited wrapper over `core::mem::zeroed()` so libc/uv/c-ares
-    /// out-param init sites (`let mut x: libc::sigaction = zeroed();`) don't
-    /// each open-code an `unsafe` block. This is the Rust spelling of Zig's
-    /// `std.mem.zeroes(T)` / `= .{}` for `extern struct`.
-    ///
-    /// The `T: Zeroable` bound discharges the `mem::zeroed` safety obligation
-    /// once per type (at the `unsafe impl`), so callers need no `unsafe`
-    /// block. Prefer `T::default()` when `T` implements (or can derive)
-    /// `Default` — reserve this for foreign POD where the orphan rule blocks a
-    /// `Default` impl (libc, bindgen output) or where `Default` would be wrong
-    /// but zero-init matches the C API contract.
-    #[inline(always)]
-    pub const fn zeroed<T: Zeroable>() -> T {
-        // SAFETY: `T: Zeroable` is exactly the assertion that the all-zero bit
-        // pattern is a valid `T` (no `NonNull`/`NonZero`/ref/fn-ptr fields, no
-        // niche enums). `core::mem::zeroed` is therefore sound for `T`.
-        unsafe { core::mem::zeroed() }
-    }
-
-    /// Marker: the all-zero bit pattern is a valid value of `Self`.
-    ///
-    /// Local re-spelling of `bytemuck::Zeroable` so we can blanket-`impl` it
-    /// for foreign `libc` POD (orphan rule blocks impl-ing the upstream trait
-    /// on `libc::sigaction` et al.). Once a type carries this marker,
-    /// [`zeroed`] is a *safe* call — the audit happens once at the `unsafe
-    /// impl`, not at every out-param init site.
-    ///
-    /// # Safety
-    /// `Self` must be inhabited at the all-zero bit pattern: no non-nullable
-    /// pointers (`&T`, `Box<T>`, `NonNull<T>`, fn ptrs), no `bool`/`char`
-    /// outside their valid range, no niche-optimised enums. `#[repr(C)]`
-    /// structs of integers, raw pointers, and nested `Zeroable` POD satisfy
-    /// this. Padding bytes are fine (zero is a valid padding value).
-    pub unsafe trait Zeroable: Sized {}
+    pub use bun_pod::{Zeroable, zeroed};
 
     /// Unchecked all-bits-zero — escape hatch for types not yet proven
-    /// [`Zeroable`] (libuv handles, bindgen structs in `_sys` crates that
+    /// [`Zeroable`] (bindgen structs in `_sys` crates that
     /// don't depend on `bun_core`, generic `T` where the bound can't be
-    /// threaded). Prefer [`zeroed`] + an `unsafe impl Zeroable` whenever the
+    /// threaded). Prefer [`zeroed`] + `impl_zeroable!` whenever the
     /// type is reachable.
     ///
     /// # Safety
@@ -2857,172 +2364,6 @@ pub mod ffi {
         unsafe { core::mem::zeroed() }
     }
 
-    // ── Zeroable impls ──────────────────────────────────────────────────────
-    // Primitives, raw pointers, arrays — match `bytemuck::Zeroable` blankets.
-    macro_rules! zeroable_prim {
-        ($($t:ty),* $(,)?) => { $(
-            // SAFETY: primitive numeric/unit type — the all-zero bit pattern is
-            // a valid value (`0`, `0.0`, or `()`).
-            unsafe impl Zeroable for $t {}
-        )* };
-    }
-    zeroable_prim!(
-        (),
-        u8,
-        u16,
-        u32,
-        u64,
-        u128,
-        usize,
-        i8,
-        i16,
-        i32,
-        i64,
-        i128,
-        isize,
-        f32,
-        f64,
-    );
-    // SAFETY: null is a valid raw pointer.
-    unsafe impl<T: ?Sized> Zeroable for *const T {}
-    // SAFETY: null is a valid raw pointer.
-    unsafe impl<T: ?Sized> Zeroable for *mut T {}
-    // SAFETY: array of zero-valid elements is zero-valid.
-    unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {}
-
-    // libc POD — every field is an integer / raw pointer / nested C POD; the
-    // C API contract for each is "zero-init before the kernel/libc fills it".
-    // SAFETY: each `unsafe impl` below was audited against the libc crate's
-    // struct definition for that target; none contain `NonNull`/`NonZero`/
-    // references/fn-ptrs (bare `extern fn` fields in `sigaction` are stored as
-    // `usize` sighandler_t on every libc target).
-    #[cfg(unix)]
-    unsafe impl Zeroable for libc::sigaction {}
-    // `sigset_t` is a `u32` typedef on Darwin (covered by the primitive
-    // blanket → E0119 if re-impl'd) but a real struct on Linux/Android
-    // (`__val: [c_ulong; 16]`) and FreeBSD (`__bits: [u32; 4]`). Gate the
-    // explicit impl to everywhere it's NOT already a primitive.
-    // SAFETY: integer-array struct on the gated targets; all-zero is valid.
-    #[cfg(all(unix, not(target_vendor = "apple")))]
-    unsafe impl Zeroable for libc::sigset_t {}
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    #[cfg(unix)]
-    unsafe impl Zeroable for libc::utsname {}
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    #[cfg(unix)]
-    unsafe impl Zeroable for libc::winsize {}
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    #[cfg(unix)]
-    unsafe impl Zeroable for libc::rlimit {}
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    #[cfg(unix)]
-    unsafe impl Zeroable for libc::passwd {}
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    #[cfg(unix)]
-    unsafe impl Zeroable for libc::stat {}
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    #[cfg(unix)]
-    unsafe impl Zeroable for libc::rusage {}
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    #[cfg(unix)]
-    unsafe impl Zeroable for libc::timespec {}
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    #[cfg(unix)]
-    unsafe impl Zeroable for libc::timeval {}
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    #[cfg(unix)]
-    unsafe impl Zeroable for libc::pollfd {}
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    #[cfg(unix)]
-    unsafe impl Zeroable for libc::Dl_info {}
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    #[cfg(unix)]
-    unsafe impl Zeroable for libc::sockaddr {}
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    #[cfg(unix)]
-    unsafe impl Zeroable for libc::sockaddr_in {}
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    #[cfg(unix)]
-    unsafe impl Zeroable for libc::sockaddr_in6 {}
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    #[cfg(unix)]
-    unsafe impl Zeroable for libc::sockaddr_storage {}
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    #[cfg(unix)]
-    unsafe impl Zeroable for libc::addrinfo {}
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    unsafe impl Zeroable for libc::sysinfo {}
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    unsafe impl Zeroable for libc::epoll_event {}
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    unsafe impl Zeroable for libc::signalfd_siginfo {}
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "freebsd"
-    ))]
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    unsafe impl Zeroable for libc::statfs {}
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    unsafe impl Zeroable for libc::kevent {}
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    unsafe impl Zeroable for libc::kevent64_s {}
-    #[cfg(target_os = "freebsd")]
-    // SAFETY: C POD (integer/array/raw-pointer fields only); all-zero is valid.
-    unsafe impl Zeroable for libc::_umtx_time {}
-
-    // Windows POD — `bun_windows_sys` `#[repr(C)]` out-param structs that are
-    // zero-init before the kernel fills them. All fields are integers / raw
-    // pointers / nested POD; audited against the Win32 SDK headers (S016).
-    #[cfg(windows)]
-    unsafe impl Zeroable for bun_windows_sys::externs::IO_STATUS_BLOCK {}
-    #[cfg(windows)]
-    unsafe impl Zeroable for bun_windows_sys::externs::FILE_BASIC_INFORMATION {}
-    #[cfg(windows)]
-    unsafe impl Zeroable for bun_windows_sys::externs::BY_HANDLE_FILE_INFORMATION {}
-    #[cfg(windows)]
-    unsafe impl Zeroable for bun_windows_sys::externs::WIN32_FILE_ATTRIBUTE_DATA {}
-    #[cfg(windows)]
-    unsafe impl Zeroable for bun_windows_sys::externs::OBJECT_ATTRIBUTES {}
-    #[cfg(windows)]
-    unsafe impl Zeroable for bun_windows_sys::externs::UNICODE_STRING {}
-    #[cfg(windows)]
-    unsafe impl Zeroable for bun_windows_sys::externs::SECURITY_ATTRIBUTES {}
-    #[cfg(windows)]
-    unsafe impl Zeroable for bun_windows_sys::externs::FILETIME {}
-    #[cfg(windows)]
-    unsafe impl Zeroable for bun_windows_sys::externs::ws2_32::WSADATA {}
-    #[cfg(windows)]
-    unsafe impl Zeroable for bun_windows_sys::externs::ws2_32::sockaddr_storage {}
-    #[cfg(windows)]
-    unsafe impl Zeroable for bun_windows_sys::externs::ws2_32::sockaddr_in {}
-    #[cfg(windows)]
-    unsafe impl Zeroable for bun_windows_sys::externs::ws2_32::sockaddr_in6 {}
-    #[cfg(windows)]
-    unsafe impl Zeroable for bun_windows_sys::externs::ws2_32::addrinfo {}
-    #[cfg(windows)]
-    unsafe impl Zeroable for bun_windows_sys::externs::IO_COUNTERS {}
-    #[cfg(windows)]
-    unsafe impl Zeroable for bun_windows_sys::externs::JOBOBJECT_BASIC_LIMIT_INFORMATION {}
-    #[cfg(windows)]
-    unsafe impl Zeroable for bun_windows_sys::externs::JOBOBJECT_EXTENDED_LIMIT_INFORMATION {}
-    #[cfg(windows)]
-    unsafe impl Zeroable for bun_windows_sys::externs::OVERLAPPED {}
-    #[cfg(windows)]
-    unsafe impl Zeroable for bun_windows_sys::externs::PROCESS_INFORMATION {}
-
     /// Conjure a value of a zero-sized type without `unsafe` at the call site.
     ///
     /// This is the monomorphised-ZST-handler trick: a fn item or capture-less
@@ -3033,9 +2374,10 @@ pub mod ffi {
     ///
     /// Replaces the `// SAFETY: H is a ZST → mem::zeroed()` comment repeated
     /// at every callback trampoline that smuggles a generic `H: Fn*` through C
-    /// (`uws_sys::thunk`, `sql_jsc::IntoJSHostFn`, `server_body::route_thunk`).
+    /// (`uws_sys::thunk`, `server_body::route_thunk`).
+    /// `Copy` keeps the opaque FFI handles out: they are ZSTs too.
     #[inline(always)]
-    pub fn conjure_zst<H>() -> H {
+    pub fn conjure_zst<H: Copy>() -> H {
         const {
             assert!(
                 core::mem::size_of::<H>() == 0,
@@ -3050,7 +2392,7 @@ pub mod ffi {
         unsafe { core::mem::zeroed() }
     }
 
-    /// Pointer to the calling thread's libc `errno` (Zig: `std.c._errno()`).
+    /// Pointer to the calling thread's libc `errno`.
     ///
     /// Single audited cfg-ladder over the per-libc TLS accessor symbol so the
     /// tree has ONE place that knows glibc/musl spell it `__errno_location()`,
@@ -3101,7 +2443,7 @@ pub mod ffi {
         errno_location()
     }
 
-    /// Read the calling thread's libc `errno` (Zig: `std.c._errno().*`).
+    /// Read the calling thread's libc `errno`.
     /// Safe wrapper over `*errno_ptr()`.
     #[inline(always)]
     pub fn errno() -> core::ffi::c_int {
@@ -3112,7 +2454,7 @@ pub mod ffi {
 }
 
 pub mod asan {
-    //! Low-tier mirror of `src/safety/asan.zig`. `bun_safety` depends on
+    //! ASAN/LSAN runtime hooks. `bun_safety` depends on
     //! `bun_core`, so the implementation lives here and `bun_safety::asan`
     //! re-uses the same `cfg(bun_asan)` gate. Callers in `bun_jsc`,
     //! `bun_runtime`, and `bun_collections` reach the real LSAN/ASAN runtime
@@ -3138,6 +2480,8 @@ pub mod asan {
         safe fn __asan_describe_address(ptr: *const c_void);
         safe fn __lsan_register_root_region(ptr: *const c_void, size: usize);
         safe fn __lsan_unregister_root_region(ptr: *const c_void, size: usize);
+        safe fn __lsan_ignore_object(ptr: *const c_void);
+        safe fn __lsan_disable();
     }
 
     #[inline]
@@ -3153,14 +2497,6 @@ pub mod asan {
         __asan_unpoison_memory_region(ptr.cast(), size);
         #[cfg(not(bun_asan))]
         let _ = (ptr, size);
-    }
-    #[inline]
-    pub fn poison_slice<T>(s: &[T]) {
-        poison(s.as_ptr().cast(), core::mem::size_of_val(s))
-    }
-    #[inline]
-    pub fn unpoison_slice<T>(s: &[T]) {
-        unpoison(s.as_ptr().cast(), core::mem::size_of_val(s))
     }
     #[inline]
     pub fn assert_unpoisoned<T>(ptr: *const T) {
@@ -3191,20 +2527,35 @@ pub mod asan {
         #[cfg(not(bun_asan))]
         let _ = (ptr, size);
     }
+    /// Exclude the allocation at `ptr` from leak reports.
+    #[inline]
+    pub fn ignore_object(ptr: *const c_void) {
+        #[cfg(bun_asan)]
+        __lsan_ignore_object(ptr);
+        #[cfg(not(bun_asan))]
+        let _ = ptr;
+    }
+    /// Exclude all future allocations on the calling thread from leak reports.
+    /// For threads that are never joined and never free their state.
+    #[inline]
+    pub fn disable_leak_checks_on_current_thread() {
+        #[cfg(bun_asan)]
+        __lsan_disable();
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// glibc-compat / link wraps. Zig: src/workaround_missing_symbols.zig.
+// glibc-compat / link wraps.
 // build.ninja links with `-Wl,--wrap=gettid` so libc/std references land here.
 // ────────────────────────────────────────────────────────────────────────────
 #[cfg(target_os = "linux")]
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn __wrap_gettid() -> libc::pid_t {
+extern "C" fn __wrap_gettid() -> libc::pid_t {
     // SAFETY: SYS_gettid takes no arguments and never fails.
     unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t }
 }
 
-/// `bun.getTotalMemorySize()` (bun.zig:3498) — process-wide RAM budget,
+/// `bun.getTotalMemorySize()` — process-wide RAM budget,
 /// cgroup/jetsam-aware. Backed by the linked C++ `Bun__ramSize()`
 /// (src/jsc/bindings/c-bindings.cpp). Lives in `bun_core` so both
 /// `bun_runtime` (node:fs preallocation guard) and the binary root can
@@ -3225,7 +2576,7 @@ pub fn capture_stack_trace(begin: usize, addrs: &mut [usize]) -> usize {
     debug::capture_current(first, addrs)
 }
 
-/// Zig `@returnAddress()`: a PC inside the caller's caller. `#[inline(always)]`
+/// A PC inside the caller's caller. `#[inline(always)]`
 /// so this has no frame of its own — `frame_address()` reads the caller's fp,
 /// and `[fp + PC_OFFSET]` is the caller's saved return address. Used as the
 /// `first_address` trim point for `capture_current` (which falls back to the
@@ -3238,12 +2589,18 @@ pub fn capture_stack_trace(begin: usize, addrs: &mut [usize]) -> usize {
 /// silently degrades to the full untrimmed trace.
 #[inline(always)]
 pub fn return_address() -> usize {
+    // Miri cannot execute `frame_address`'s inline asm, and an address read out
+    // of a register is not a pointer it can dereference. 0 = "no trim", the
+    // same value the arches without an asm! mapping return. `cfg!` rather than
+    // `#[cfg]` so the read below stays compiled.
+    if cfg!(miri) {
+        return 0;
+    }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        let fp = debug::frame_address();
-        // SAFETY: `fp` is this function's own valid frame pointer; the
-        // return-address slot at `[fp + PC_OFFSET]` is always mapped.
-        unsafe { *((fp + debug::PC_OFFSET) as *const usize) }
+        // SAFETY: this is inlined, so the frame pointer is the address of the
+        // caller's frame record.
+        unsafe { debug::return_address_of_frame(debug::frame_address()) }
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {

@@ -22,9 +22,9 @@
 
 import { quote } from "../shell.ts";
 import type { Dependency, DirectBuild } from "../source.ts";
-import { depSourceDir } from "../source.ts";
+import { LIBC_ALLOCATION_SYMBOLS, depSourceDir } from "../source.ts";
 
-const BORINGSSL_COMMIT = "0c5fce43b7ed5eb6001487ee48ac65766f5ddcd1";
+const BORINGSSL_COMMIT = "fe703e9faa3bfd22b04eb192066856557b7e015c";
 
 export const boringssl: Dependency = {
   name: "boringssl",
@@ -35,6 +35,8 @@ export const boringssl: Dependency = {
     repo: "oven-sh/boringssl",
     commit: BORINGSSL_COMMIT,
   }),
+
+  patches: ["patches/boringssl/ip-name-constraints.patch", "patches/boringssl/credentials-inherit-sigalgs.patch"],
 
   build: cfg => {
     // win-x64 uses NASM-syntax .asm; everything else (including win-aarch64)
@@ -48,6 +50,17 @@ export const boringssl: Dependency = {
       includes: ["include"],
       defines: {
         BORINGSSL_IMPLEMENTATION: true,
+        // The fork (oven-sh/boringssl#11) binds OPENSSL_memory_* as plain externs
+        // on every object format, not just as ELF weak symbols, and routes the
+        // sites upstream keeps on libc malloc (TLS record buffers, error queue,
+        // thread-local tables) through OPENSSL_system_*; src/boringssl/lib.rs
+        // defines all of them. Off under ASAN so BoringSSL stays on the
+        // intercepted libc heap instead of mimalloc.
+        ...(!cfg.asan && { BORINGSSL_REQUIRE_MEMORY_HOOKS: true }),
+        // Certificates/CRLs/public keys in PEM decode through simdutf
+        // (src/simdutf_sys/bun-simdutf.cpp) instead of the constant-time path
+        // that private keys keep.
+        BORINGSSL_PEM_FAST_PUBLIC_BASE64: true,
         ...(cfg.windows && {
           _HAS_EXCEPTIONS: 0,
           WIN32_LEAN_AND_MEAN: true,
@@ -77,6 +90,10 @@ export const boringssl: Dependency = {
         "-gcv8",
         `-I${quote(depSourceDir(cfg, "boringssl") + "/gen/", cfg.host.os === "windows")}`,
       ],
+      // With the hooks on, nothing in BoringSSL may allocate from libc any
+      // more (mem.cc's fallback is dead code the compiler drops); under ASAN
+      // the fallbacks are live and libc is the point.
+      ...(!cfg.asan && { forbidUndefined: LIBC_ALLOCATION_SYMBOLS }),
     };
     return spec;
   },
@@ -122,7 +139,7 @@ const CRYPTO_SRCS = [
   "crypto/cpu_aarch64_fuchsia.cc", "crypto/cpu_aarch64_linux.cc", "crypto/cpu_aarch64_openbsd.cc",
   "crypto/cpu_aarch64_sysreg.cc", "crypto/cpu_aarch64_win.cc", "crypto/cpu_arm_freebsd.cc",
   "crypto/cpu_arm_linux.cc", "crypto/cpu_intel.cc", "crypto/crypto.cc",
-  "crypto/curve25519/curve25519.cc", "crypto/curve25519/curve25519_64_adx.cc",
+  "crypto/curve25519/cpace.cc", "crypto/curve25519/curve25519.cc", "crypto/curve25519/curve25519_64_adx.cc",
   "crypto/curve25519/spake25519.cc", "crypto/des/des.cc", "crypto/dh/dh_asn1.cc",
   "crypto/dh/params.cc", "crypto/digest/digest_extra.cc", "crypto/dsa/dsa.cc",
   "crypto/dsa/dsa_asn1.cc", "crypto/ec/ec_asn1.cc", "crypto/ec/ec_derive.cc",
@@ -130,10 +147,11 @@ const CRYPTO_SRCS = [
   "crypto/ecdsa/ecdsa_p1363.cc", "crypto/engine/engine.cc", "crypto/err/err.cc",
   "crypto/evp/evp.cc", "crypto/evp/evp_asn1.cc", "crypto/evp/evp_ctx.cc", "crypto/evp/evp_kem.cc",
   "crypto/evp/p_dh.cc", "crypto/evp/p_dsa.cc", "crypto/evp/p_ec.cc", "crypto/evp/p_ed25519.cc",
-  "crypto/evp/p_hkdf.cc", "crypto/evp/p_mldsa.cc", "crypto/evp/p_mlkem.cc", "crypto/evp/p_rsa.cc",
-  "crypto/evp/p_x25519.cc", "crypto/evp/pbkdf.cc", "crypto/evp/print.cc", "crypto/evp/scrypt.cc",
+  "crypto/evp/p_hkdf.cc", "crypto/evp/p_keccak.cc", "crypto/evp/p_mldsa.cc", "crypto/evp/p_mlkem.cc",
+  "crypto/evp/p_rsa.cc", "crypto/evp/p_slhdsa.cc", "crypto/evp/p_x25519.cc", "crypto/evp/p_xwing.cc",
+  "crypto/evp/pbkdf.cc", "crypto/evp/print.cc", "crypto/evp/scrypt.cc",
   "crypto/evp/sign.cc", "crypto/ex_data.cc", "crypto/fipsmodule/fips_shared_support.cc",
-  "crypto/fuzzer_mode.cc", "crypto/hpke/hpke.cc", "crypto/hrss/hrss.cc", "crypto/kyber/kyber.cc",
+  "crypto/fuzzer_mode.cc", "crypto/hpke/hpke.cc", "crypto/hrss/hrss.cc",
   "crypto/lhash/lhash.cc", "crypto/md4/md4.cc", "crypto/md5/md5.cc", "crypto/mem.cc",
   "crypto/mldsa/mldsa.cc", "crypto/mlkem/mlkem.cc", "crypto/obj/obj.cc", "crypto/obj/obj_xref.cc",
   "crypto/pem/pem_all.cc", "crypto/pem/pem_info.cc", "crypto/pem/pem_lib.cc",
@@ -143,7 +161,7 @@ const CRYPTO_SRCS = [
   "crypto/pkcs8/pkcs8_x509.cc", "crypto/poly1305/poly1305.cc", "crypto/poly1305/poly1305_arm.cc",
   "crypto/poly1305/poly1305_vec.cc", "crypto/pool/pool.cc", "crypto/rand/deterministic.cc",
   "crypto/rand/fork_detect.cc", "crypto/rand/forkunsafe.cc", "crypto/rand/getentropy.cc",
-  "crypto/rand/ios.cc", "crypto/rand/passive.cc", "crypto/rand/rand.cc", "crypto/rand/trusty.cc",
+  "crypto/rand/ios.cc", "crypto/rand/rand.cc", "crypto/rand/trusty.cc",
   "crypto/rand/urandom.cc", "crypto/rand/windows.cc", "crypto/rc4/rc4.cc", "crypto/refcount.cc",
   "crypto/ripemd/ripemd.cc", "crypto/rsa/rsa_asn1.cc", "crypto/rsa/rsa_crypt.cc",
   "crypto/rsa/rsa_extra.cc", "crypto/rsa/rsa_print.cc", "crypto/sha/sha1.cc",
@@ -166,7 +184,7 @@ const CRYPTO_SRCS = [
   "crypto/x509/v3_purp.cc", "crypto/x509/v3_skey.cc", "crypto/x509/v3_utl.cc",
   "crypto/x509/x509.cc", "crypto/x509/x509_att.cc", "crypto/x509/x509_cmp.cc",
   "crypto/x509/x509_d2.cc", "crypto/x509/x509_def.cc", "crypto/x509/x509_ext.cc",
-  "crypto/x509/x509_lu.cc", "crypto/x509/x509_obj.cc", "crypto/x509/x509_req.cc",
+  "crypto/x509/x509_lu.cc", "crypto/x509/x509_mtc.cc", "crypto/x509/x509_obj.cc", "crypto/x509/x509_req.cc",
   "crypto/x509/x509_set.cc", "crypto/x509/x509_trs.cc", "crypto/x509/x509_txt.cc",
   "crypto/x509/x509_v3.cc", "crypto/x509/x509_vfy.cc", "crypto/x509/x509_vpm.cc",
   "crypto/x509/x509cset.cc", "crypto/x509/x509name.cc", "crypto/x509/x509rset.cc",

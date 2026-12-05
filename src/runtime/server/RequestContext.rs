@@ -1,239 +1,204 @@
+use core::cell::Cell;
 use core::ffi::{c_uint, c_void};
 use core::ptr::NonNull;
 
-use bun_sys::FdExt as _;
-
+use bun_collections::HiveSlot;
 use bun_core::String as BunString;
 use bun_http_types::Method::Method;
+use bun_jsc::bindgen::{JsLocal, JsScope};
+use bun_jsc::{JsCell, JsClass as _, WrapperGuard};
+use bun_ptr::{AliasableBox, AnyRefCounted, RefPtr};
 use bun_uws::{self as uws, WebSocketUpgradeContext};
 
-use crate::server::jsc::{self, JSGlobalObject, JSValue, JsResult, VirtualMachine};
-use crate::server::{RangeRequest, ServerLike};
+use crate::server::jsc::{self, JSGlobalObject, JSValue, JsResult};
+use crate::server::{NewServer, PendingRequest, RangeRequest};
 use crate::webcore::{
-    self as WebCore, AbortSignal, AnyBlob, ByteStream, CookieMap, CookieMapRef, FetchHeaders,
-    Request, Response, blob::SizeType as BlobSizeType, body, readable_stream, request, response,
+    self as WebCore, AnyBlob, ByteStream, CookieMap, CookieMapRef, FetchHeaders, Request, Response,
+    blob::SizeType as BlobSizeType, body, readable_stream, request, response,
 };
 
-/// Q: Why is this needed?
-/// A: The dev server needs to attach its own callback when the request is
-///    aborted.
-///
-/// Q: Why can't the dev server just call `.setAbortHandler(...)` then?
-/// A: It can't, because that is *already* called by the RequestContext, setting
-///    the callback and the user data context pointer.
-///
-///    If it did, it would *overwrite* the user data context pointer (this
-///    is what it did before), causing segfaults.
-pub struct AdditionalOnAbortCallback {
-    pub cb: fn(*mut c_void),
-    pub data: NonNull<c_void>,
-    pub deref_fn: fn(*mut c_void),
-}
-
-impl AdditionalOnAbortCallback {
-    pub fn deref(&self) {
-        (self.deref_fn)(self.data.as_ptr());
-    }
-}
-
-// PORT NOTE (transport selection): Zig `NewRequestContext` is a comptime
-// type-function over `(ssl_enabled, debug_mode, ThisServer, http3)` and picks
-// `Resp = uws.H3.Response | uws.NewApp(ssl).Response` / `Req = uws.H3.Request |
-// uws.Request` at comptime. Stable Rust cannot drive an associated type from a
+// NOTE (transport selection): the response/request handle types vary with
+// `(ssl_enabled, http3)`. Stable Rust cannot drive an associated type from a
 // const-generic `bool` without specialization, and an early `Transport`
-// helper-trait approach forced `where TransportFor<SSL,H3>: Transport` bounds
+// helper-trait approach forced `where TransportFor<SSL,MUX>: Transport` bounds
 // onto every generic that named `RequestContext` (which Rust then *cannot*
-// discharge for a generic `const SSL: bool` — only the four concrete combos
-// have impls). So instead the `resp` field stores `uws::AnyResponse` (a Copy
-// enum over the three concrete handles) and dispatches at runtime — same shape
-// as `AnyRequestContext` / `AnyServer`. The const params still pick which
-// variant `create()` constructs and gate H3-specific code paths.
-pub type Req<const SSL_ENABLED: bool, const HTTP3: bool> = c_void;
-pub type Resp<const SSL_ENABLED: bool, const HTTP3: bool> = c_void;
+// discharge for a generic `const SSL: bool` — only the concrete combos have
+// impls). So instead the `resp` field stores `uws::AnyResponse` (a Copy enum
+// over the concrete handles) and dispatches at runtime — same shape as
+// `AnyRequestContext` / `AnyServer`.
+//
+// `MUX` = the request arrived on a stream-multiplexed transport (HTTP/2 or
+// HTTP/3): headers come pre-decoded as a list (`uws::H3::Request` serves
+// both), the body ends at END_STREAM/FIN rather than by Content-Length or
+// chunking, a response never owns the connection (no `Connection: close`,
+// no `Transfer-Encoding`, no upgrade), and the response handle stays valid
+// after `end()` until its `onAborted` fires to say the stream is gone.
+pub(crate) type Req<const SSL_ENABLED: bool, const MUX: bool> = c_void;
 
-// Surface gaps `AnyResponse` doesn't expose yet — hand-dispatched here so the
-// state machine can call them without touching `bun_uws_sys`.
-pub trait AnyResponseExt {
-    fn has_responded(self) -> bool;
-    fn override_write_offset(self, offset: u64);
-}
-
-/// Extract the raw FFI pointer from an `AnyResponse` for C-ABI shims that
-/// take `*mut c_void` (e.g. `FetchHeaders::to_uws_response`, `CookieMap::write`).
-#[inline]
-fn any_response_as_ptr(r: uws::AnyResponse) -> *mut c_void {
-    match r {
-        uws::AnyResponse::SSL(p) => p.cast::<c_void>(),
-        uws::AnyResponse::TCP(p) => p.cast::<c_void>(),
-        uws::AnyResponse::H3(p) => p.cast::<c_void>(),
-    }
-}
-
-impl AnyResponseExt for uws::AnyResponse {
-    #[inline]
-    fn has_responded(self) -> bool {
-        // S012: variant payloads are ZST opaques (`Response<SSL>` / `H3Response`);
-        // route the `*mut → &mut` deref through the const-asserted
-        // `bun_opaque::opaque_deref_mut` so dispatch is `unsafe`-free.
-        match self {
-            uws::AnyResponse::SSL(p) => bun_opaque::opaque_deref_mut(p).has_responded(),
-            uws::AnyResponse::TCP(p) => bun_opaque::opaque_deref_mut(p).has_responded(),
-            uws::AnyResponse::H3(p) => bun_opaque::opaque_deref_mut(p).has_responded(),
-        }
-    }
-    #[inline]
-    fn override_write_offset(self, offset: u64) {
-        match self {
-            uws::AnyResponse::SSL(p) => {
-                bun_opaque::opaque_deref_mut(p).override_write_offset(offset)
-            }
-            uws::AnyResponse::TCP(p) => {
-                bun_opaque::opaque_deref_mut(p).override_write_offset(offset)
-            }
-            uws::AnyResponse::H3(p) => {
-                bun_opaque::opaque_deref_mut(p).override_write_offset(offset)
-            }
-        }
-    }
-}
-
-/// Back-reference to a stack-local "should this RequestContext defer its
-/// deinit until the JS callback returns" flag. The dispatching frame owns the
-/// `Cell<bool>`; `RequestContext` stores a `BackRef` to it (cleared before the
-/// frame unwinds), so reads/writes are safe `Cell` ops — no raw `*mut bool`.
-pub type DeferDeinitFlag = bun_ptr::BackRef<core::cell::Cell<bool>>;
-
-// `jsc.WebCore.HTTPServerWritable(ssl_enabled, http3)` — comptime type fn.
-pub type ResponseStream<const SSL_ENABLED: bool, const HTTP3: bool> =
-    crate::webcore::streams::HTTPServerWritable<SSL_ENABLED, HTTP3>;
-pub type ResponseStreamJSSink<const SSL_ENABLED: bool, const HTTP3: bool> =
-    crate::webcore::streams::HTTPServerWritableJSSink<SSL_ENABLED, HTTP3>;
+pub(crate) type ResponseStream<const SSL_ENABLED: bool> =
+    crate::webcore::streams::HTTPServerWritable<SSL_ENABLED>;
 
 /// This pre-allocates up to 2,048 RequestContext structs.
 /// It costs about 655,632 bytes.
-// TODO(port): bun.HiveArray(RequestContext, if (bun.heap_breakdown.enabled) 0 else 2048).Fallback
-pub type RequestContextStackAllocator<
-    ThisServer,
-    const SSL: bool,
-    const DBG: bool,
-    const H3: bool,
-> = bun_collections::hive_array::Fallback<RequestContext<ThisServer, SSL, DBG, H3>, 2048>;
+// Capacity 0 when heap-breakdown is enabled routes every allocation through
+// the fallback heap path.
+const REQUEST_CONTEXT_POOL_CAPACITY: usize = if bun_alloc::heap_breakdown::ENABLED {
+    0
+} else {
+    2048
+};
 
-thread_local! {
-    // TODO(port): Zig `pub threadlocal var pool: ?*RequestContextStackAllocator = null;` is
-    // per-monomorphization. Rust thread_local! cannot be generic; Phase B: move into ThisServer
-    // or use a per-instantiation static via macro.
-    static POOL: core::cell::Cell<*mut c_void> = const { core::cell::Cell::new(core::ptr::null_mut()) };
+pub(crate) type RequestContextStackAllocator<const SSL: bool, const DBG: bool, const MUX: bool> =
+    bun_collections::hive_array::Fallback<
+        RequestContext<SSL, DBG, MUX>,
+        REQUEST_CONTEXT_POOL_CAPACITY,
+    >;
+
+#[derive(Clone, Copy)]
+pub(crate) enum UpgradeState {
+    /// Plain HTTP request, or a handshake that was answered with an HTTP response.
+    None,
+    /// WebSocket handshake waiting for `server.upgrade()`. The app owns the
+    /// context and it outlives the request.
+    Pending(bun_ptr::BackRef<WebSocketUpgradeContext>),
+    /// `server.upgrade()` handed the socket over to a `ServerWebSocket`.
+    Upgraded,
 }
 
-pub struct RequestContext<
-    ThisServer,
-    const SSL_ENABLED: bool,
-    const DEBUG_MODE: bool,
-    const HTTP3: bool,
-> {
-    /// BACKREF to the embedding `Server` — the server owns this request
-    /// context (allocated from its `HiveArray` pool) and outlives it, so the
-    /// pointee is live for the holder's entire lifetime. `None` once detached.
-    pub server: Option<bun_ptr::BackRef<ThisServer>>,
-    pub resp: Option<uws::AnyResponse>,
-    pub req: Option<*mut Req<SSL_ENABLED, HTTP3>>,
-    pub request_weakref: request::WeakRef,
-    // PORT NOTE: Zig `?*AbortSignal`. `Arc<AbortSignal>` was wrong —
-    // `AbortSignal` is an opaque ZST FFI handle; an `Arc` of a ZST never owns
-    // the C++ allocation. Store the raw pointer. The request holds TWO counts:
-    // the intrusive C++ `RefPtr` (+1 from `AbortSignal::new()`/`ref_()`) and a
-    // pending-activity count for GC visibility. Both are released together via
-    // `shim::signal_release` in `on_abort`/`finalize_without_deinit`.
-    pub signal: Option<NonNull<AbortSignal>>,
+/// The root on the Response being rendered. A plain Blob body is read in the frame that returned it, so it is left unrooted (see `response_weakref`); a file or streaming body is read after that frame, so [`set_rooted`](Self::set_rooted) roots it.
+#[derive(Default)]
+pub(crate) struct ResponseRoot(JsCell<bun_jsc::strong::Optional>);
+
+impl ResponseRoot {
+    pub(crate) fn set_rooted(&self, value: JSValue, global: &JSGlobalObject) {
+        self.0.set(bun_jsc::strong::Optional::create(value, global));
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.set(bun_jsc::strong::Optional::empty());
+    }
+}
+
+/// The response until it ends, aborts or upgrades, with the base ref: what keeps the context alive for uWS.
+pub(crate) struct AttachedResponse<T: AnyRefCounted>(JsCell<Option<(uws::AnyResponse, RefPtr<T>)>>);
+
+impl<T: AnyRefCounted> AttachedResponse<T> {
+    pub(crate) fn get(&self) -> Option<uws::AnyResponse> {
+        self.0.get().as_ref().map(|(resp, _)| *resp)
+    }
+
+    #[must_use = "dropping it releases the base ref"]
+    pub(crate) fn take(&self) -> Option<(uws::AnyResponse, RefPtr<T>)> {
+        self.0.take()
+    }
+}
+
+/// `align(16)`: `NativePromiseContext`'s deferred-deref task packs a 4-bit
+/// type tag into the low bits of a pointer to this.
+#[repr(align(16))]
+pub(crate) struct RequestContext<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool> {
+    /// BACKREF to the `Server`, which outlives its requests. `None` once detached.
+    server: JsCell<Option<PendingRequest<bun_ptr::BackRef<NewServer<SSL_ENABLED, DEBUG_MODE>>>>>,
+    pub(crate) resp: AttachedResponse<Self>,
+    pub(crate) req: Cell<Option<*mut Req<SSL_ENABLED, MUX>>>,
+    pub(crate) request_weakref: JsCell<request::WeakRef>,
+    pub(crate) signal: JsCell<Option<jsc::PendingAbortSignal>>,
     pub method: Method,
     /// Owned `+1` ref on a C++ `CookieMap` (taken in `set_cookies`, released
     /// when the field is dropped/replaced — `CookieMapRef` handles the unref).
-    pub cookies: Option<CookieMapRef>,
+    pub(crate) cookies: JsCell<Option<CookieMapRef>>,
 
-    pub flags: Flags<DEBUG_MODE>,
+    pub(crate) flags: Flags<DEBUG_MODE>,
 
-    pub upgrade_context: Option<*mut WebSocketUpgradeContext>,
+    pub(crate) upgrade_context: Cell<UpgradeState>,
 
     /// We can only safely free once the request body promise is finalized
     /// and the response is rejected
-    // TODO(port): bare JSValue heap field — kept alive via manual protect()/unprotect()
-    // (response_protected flag); revisit bun_jsc::Strong in Phase B.
-    pub response_jsvalue: JSValue,
-    pub ref_count: u8,
+    pub(crate) response_root: ResponseRoot,
+    root: Cell<*mut Self>,
+    pub(crate) ref_count: Cell<u8>,
+    pub(crate) pin_count: Cell<u8>,
+    /// The [`Dispatch`]es on the stack.
+    dispatch_count: Cell<u8>,
 
     /// Weak: for plain Blob/InternalBlob bodies the Response JSValue is
     /// not protected (hot path), so GC may finalize it while we're parked
     /// on tryEnd() backpressure. onAbort / handleResolveStream /
     /// handleRejectStream only use this for best-effort readable-stream
     /// cleanup and safely observe null instead of UAF. File/.Locked
-    /// bodies still protect() response_jsvalue, so the pointer stays
+    /// bodies still root it through `response_root`, so the pointer stays
     /// valid for renderMetadata() on those paths.
-    pub response_weakref: response::WeakRef,
-    pub blob: AnyBlob,
+    pub(crate) response_weakref: JsCell<response::WeakRef>,
+    pub(crate) blob: JsCell<AnyBlob>,
 
-    pub sendfile: SendfileContext,
-    pub range: RangeRequest::Raw,
+    pub(crate) sendfile: Cell<SendfileContext>,
+    pub(crate) range: RangeRequest::Raw,
+    /// The request's `If-Range`, for `do_sendfile`. `None` when `range` is.
+    pub(crate) if_range: Option<Box<[u8]>>,
 
-    pub request_body_readable_stream_ref: readable_stream::Strong,
+    pub(crate) request_body_readable_stream_ref: JsCell<readable_stream::Strong>,
     /// Owning `+1` handle into the per-VM `Body::Value` hive pool. Shared with
-    /// `Request.body` (each holds its own `+1`). `Drop` releases the count.
-    pub request_body: Option<body::BodyHiveHandle>,
-    pub request_body_buf: Vec<u8>,
-    pub request_body_content_len: usize,
-    /// Total bytes forwarded to the request-body `ReadableStream`. The
-    /// up-front `maxRequestBodySize` check only sees Content-Length, so
-    /// chunked / H3 bodies consumed as a stream are capped against this.
-    pub request_body_streamed_len: usize,
+    /// `Request.body` (each holds its own `+1`). Released at the last chunk, or in `deinit`.
+    pub(crate) request_body: JsCell<Option<body::BodyHiveHandle>>,
+    pub(crate) request_body_buf: JsCell<Vec<u8>>,
+    pub(crate) request_body_content_len: Cell<usize>,
 
-    pub sink: Option<NonNull<ResponseStreamJSSink<SSL_ENABLED, HTTP3>>>,
-    pub byte_stream: Option<NonNull<ByteStream>>,
+    sink: JsCell<Option<AliasableBox<ResponseStream<SSL_ENABLED>>>>,
+    pub(crate) byte_stream: Cell<Option<NonNull<ByteStream>>>,
     /// This keeps the Response body's ReadableStream alive.
-    pub response_body_readable_stream_ref: readable_stream::Strong,
+    pub(crate) response_body_readable_stream_ref: JsCell<readable_stream::Strong>,
 
     /// Used in errors
-    pub pathname: BunString,
+    pub(crate) pathname: JsCell<bun_core::String>,
 
     /// Used either for temporary blob data or fallback
     /// When the response body is a temporary value
-    pub response_buf_owned: Vec<u8>,
+    pub(crate) response_buf_owned: JsCell<Vec<u8>>,
 
-    /// Defer finalization until after the request handler task is completed?
-    ///
-    /// BORROW_PARAM: points at a `Cell<bool>` on the dispatching frame's
-    /// stack. `BackRef` encodes the outlives-holder invariant (the field is
-    /// always cleared before that frame returns) so reads/writes are safe
-    /// `Cell::get`/`set` instead of raw `*mut bool` deref.
-    pub defer_deinit_until_callback_completes: Option<DeferDeinitFlag>,
+    /// The dev server's record of this request. The response has room for one abort handler only.
+    pub(crate) deferred_request: Cell<Option<crate::bake::dev_server::deferred_request::Handle>>,
 
-    pub additional_on_abort: Option<AdditionalOnAbortCallback>,
+    /// The error and default status that `error()` returned a pending promise for.
+    deferred_error: JsCell<Option<(bun_jsc::strong::Optional, u16)>>,
+
+    /// The `NativePromiseContext` cell whose claim (one ref on this context)
+    /// is still outstanding, or `ZERO`. Not visited by GC: the promise
+    /// reaction keeps the cell alive, and the cell's destructor clears this
+    /// field before the value can dangle. `on_abort` reclaims the ref through
+    /// it so an aborted request is torn down without waiting for GC.
+    promise_cell: Cell<JSValue>,
     // TODO: support builtin compression
 }
 
-impl<ThisServer, const SSL_ENABLED: bool, const DEBUG_MODE: bool, const HTTP3: bool>
-    RequestContext<ThisServer, SSL_ENABLED, DEBUG_MODE, HTTP3>
-where
-    ThisServer: ServerLike + 'static,
+impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
+    RequestContext<SSL_ENABLED, DEBUG_MODE, MUX>
 {
-    pub const IS_H3: bool = HTTP3;
+    pub(crate) const IS_MUX: bool = MUX;
 
-    pub fn memory_cost(&self) -> usize {
-        // The Sink and ByteStream aren't owned by this.
+    #[inline]
+    pub(crate) fn as_ctx_ptr(&self) -> *mut Self {
+        let p = self.root.get();
+        debug_assert!(!p.is_null(), "RequestContext root not recorded");
+        p
+    }
+
+    pub(crate) fn memory_cost(&self) -> usize {
+        // Not the sink, nor the ByteStream.
         core::mem::size_of::<Self>()
-            + self.request_body_buf.capacity()
-            + self.response_buf_owned.capacity()
-            + self.blob.memory_cost()
+            + self.request_body_buf.get().capacity()
+            + self.response_buf_owned.get().capacity()
+            + self.if_range.as_deref().map_or(0, <[u8]>::len)
+            + self.blob.get().memory_cost()
     }
 
     #[inline]
-    pub fn is_async(&self) -> bool {
-        self.defer_deinit_until_callback_completes.is_none()
+    pub(crate) fn is_async(&self) -> bool {
+        self.dispatch_count.get() == 0
     }
 
-    pub fn dev_server(&self) -> Option<&crate::bake::DevServer::DevServer> {
-        // `server` is a `BackRef` (BACKREF — server outlives `self`); safe
-        // `Deref` ties the borrow to `&self.server`, which is `&'self`.
-        self.server.as_ref()?.dev_server()
+    /// The context of the script that made the server, for what answering the request starts.
+    pub(crate) fn script_context<'r>(&self) -> &'r bun_jsc::ScriptExecutionContext {
+        self.server().context()
     }
 }
 
@@ -241,165 +206,185 @@ where
 // Everything below until the helper structs at the bottom is the request
 // state machine: render(), on_abort(), on_resolve(), do_render_*, sendfile,
 // stream handling, error handling.
-use bun_collections::VecExt;
+use crate::api::native_promise_context;
+use crate::node::types::PathLikeExt as _;
+use crate::server::{AnyRequestContext, FileResponseStream, HTTPStatusText, file_response_stream};
+use crate::webcore::blob::BodyFacts;
+use crate::webcore::sink::ReadableSinkController;
+use crate::webcore::{Blob, ReadableStream, body as Body};
 use bun_core::Output;
+use bun_core::strings;
 use bun_http_types as HTTP;
 use bun_http_types::MimeType::MimeType;
-use bun_paths::PathBuffer;
+use bun_jsc::SysErrorJsc as _;
 use std::io::Write as _;
-// Forward to the real module (now declared in `crate::api`). `take` is reshaped
-// from `Option<NonNull<T>>` to an unbounded exclusive borrow so call sites can invoke
-// methods directly; the borrow is scoped by the caller's `scopeguard` + deref().
-#[allow(non_snake_case)]
-mod NativePromiseContext {
-    use super::{JSGlobalObject, JSValue};
-    use crate::api::native_promise_context as npc;
-    pub(super) use npc::NativePromiseContextType;
+
+/// A ref on a [`RequestContext`] for the frame of a callback.
+///
+/// Every uWS handler that can reach a `deref()` constructs one of these from its raw entry
+/// pointer as the first statement: the guard's ref keeps the pooled context
+/// alive for the whole frame even if the body drops the base ref, and the
+/// actual pool release happens here at drop.
+struct RequestContextRef<const SSL: bool, const DBG: bool, const MUX: bool> {
+    ctx: RefPtr<RequestContext<SSL, DBG, MUX>>,
+}
+
+impl<const SSL: bool, const DBG: bool, const MUX: bool> RequestContextRef<SSL, DBG, MUX> {
+    #[inline]
+    fn pin(this: *mut RequestContext<SSL, DBG, MUX>) -> Self {
+        // SAFETY: `this` is a live context registered as the callback's
+        // user-data; the base ref cannot be released before this returns.
+        let ctx = unsafe { RefPtr::init_ref(this) };
+        ctx.pin_count.set(ctx.pin_count.get() + 1);
+        Self { ctx }
+    }
 
     #[inline]
-    pub(super) fn create<T: NativePromiseContextType>(
-        global: &JSGlobalObject,
-        ctx: *mut T,
-    ) -> JSValue {
-        npc::create(global, ctx)
-    }
-    #[inline]
-    pub(super) fn take<T>(cell: JSValue) -> Option<&'static mut T> {
-        // SAFETY: the cell carried a +1 ref on `ctx`; ownership transfers back
-        // to the caller, who immediately scopes it with a deref-on-drop guard.
-        npc::take::<T>(cell).map(|p| unsafe { &mut *p.as_ptr() })
+    fn ctx(&self) -> &RequestContext<SSL, DBG, MUX> {
+        &self.ctx
     }
 }
-use crate::node::types::PathLikeExt as _;
-use crate::server::jsc::CallFrame;
-use crate::server::{AnyRequestContext, FileResponseStream, HTTPStatusText, file_response_stream};
-use crate::webcore::blob::BlobExt as _;
-use crate::webcore::{Blob, ReadableStream, body as Body, s3 as S3};
-use bun_jsc::SysErrorJsc as _;
 
-/// RAII: releases one intrusive ref on a [`RequestContext`] at scope exit.
-///
-/// Replaces the Zig `defer ctx.deref()` pattern in promise-callback host
-/// functions — `NativePromiseContext::take` hands back a +1 ref, and the
-/// callback must drop it on every exit path. Holds the raw pointer (not
-/// `&mut`) so the body can keep using its own `&mut Self` view without
-/// borrowck conflict; the `&mut` is formed only at drop time.
-struct RequestContextRef<ThisServer, const SSL: bool, const DBG: bool, const H3: bool>(
-    *mut RequestContext<ThisServer, SSL, DBG, H3>,
-)
-where
-    ThisServer: ServerLike + 'static;
-
-impl<ThisServer, const SSL: bool, const DBG: bool, const H3: bool> Drop
-    for RequestContextRef<ThisServer, SSL, DBG, H3>
-where
-    ThisServer: ServerLike + 'static,
-{
+impl<const SSL: bool, const DBG: bool, const MUX: bool> Drop for RequestContextRef<SSL, DBG, MUX> {
     #[inline]
     fn drop(&mut self) {
-        // SAFETY: pointer was live when wrapped (caller owns one ref) and
-        // `deref()` itself handles the final destroy when count hits zero.
-        unsafe { (*self.0).deref() };
+        self.ctx.pin_count.set(self.ctx.pin_count.get() - 1);
     }
 }
 
-// `Response` doesn't yet implement `JsClass` (codegen-gated). Route the
-// downcast through the codegen stub so the call sites type-check; the stub
-// returns `None` until codegen lands.
-//
-/// # Safety
-/// `from_js` returns the C++-owned cell pointer for `value`. The caller must
-/// guarantee that:
-/// - no other Rust `&mut Response` aliasing this cell is live for the
-///   lifetime of the returned reference (the .zig spec returns a raw
-///   `?*Response` with no exclusivity claim — the `&mut` here is a port-side
-///   upgrade), and
-/// - `value` is kept GC-rooted (ensure_still_alive / protect()) for as long
-///   as the returned reference is used, so the JSC-owned allocation outlives
-///   the borrow.
-#[inline]
-unsafe fn as_response(value: JSValue) -> Option<&'static mut Response> {
-    response::from_js(value).map(|p| {
-        // SAFETY: see the fn-level safety doc — caller guarantees no live
-        // aliasing `&mut Response` and keeps `value` GC-rooted for the borrow.
-        unsafe { &mut *p.cast::<Response>() }
-    })
+/// A handler's frame. A context that completes under it keeps its pool slot until this drops.
+pub(crate) struct Dispatch<const SSL: bool, const DBG: bool, const MUX: bool>(
+    bun_ptr::BackRef<RequestContext<SSL, DBG, MUX>>,
+);
+
+impl<const SSL: bool, const DBG: bool, const MUX: bool> Dispatch<SSL, DBG, MUX> {
+    pub(crate) fn new(ctx: &RequestContext<SSL, DBG, MUX>) -> Self {
+        ctx.dispatch_count.update(|count| count + 1);
+        Self(bun_ptr::BackRef::new(ctx))
+    }
+}
+
+impl<const SSL: bool, const DBG: bool, const MUX: bool> core::ops::Deref
+    for Dispatch<SSL, DBG, MUX>
+{
+    type Target = RequestContext<SSL, DBG, MUX>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<const SSL: bool, const DBG: bool, const MUX: bool> Drop for Dispatch<SSL, DBG, MUX> {
+    fn drop(&mut self) {
+        self.dispatch_count.update(|count| count - 1);
+        if self.flags.has_marked_complete() {
+            self.deinit();
+        }
+    }
+}
+
+impl<const SSL: bool, const DBG: bool, const MUX: bool> AnyRefCounted
+    for RequestContext<SSL, DBG, MUX>
+{
+    unsafe fn rc_ref(this: *mut Self) {
+        // SAFETY: caller contract.
+        unsafe { (*this).ref_() }
+    }
+    unsafe fn rc_deref(this: *mut Self) {
+        // SAFETY: caller contract.
+        unsafe { (*this).deref() }
+    }
+    unsafe fn rc_has_one_ref(this: *const Self) -> bool {
+        // SAFETY: caller contract.
+        unsafe { (*this).ref_count.get() == 1 }
+    }
+}
+
+/// Reports an error that no `error()` handled. The server keeps running, so a
+/// Worker prints it like the main thread does. Its own handler ends the Worker.
+fn report_unhandled_error(vm: &jsc::VirtualMachine, global: &JSGlobalObject, value: JSValue) {
+    if vm.worker.get().is_some() {
+        jsc::VirtualMachine::default_on_unhandled_rejection(vm, global, value);
+    } else {
+        (vm.on_unhandled_rejection.get())(vm, global, value);
+    }
+}
+
+/// Rejects reads of a request body that outgrew `maxRequestBodySize`.
+fn request_body_too_large() -> Body::ValueError {
+    Body::ValueError::Message(BunString::static_(
+        "Request body exceeded maxRequestBodySize",
+    ))
+}
+
+/// Fails an unread body that outgrew `maxRequestBodySize`, or a first read from an abort listener would find it empty.
+#[cold]
+#[inline(never)]
+fn fail_unread_oversized_body(body: Option<&mut Body::Value>, global_this: &JSGlobalObject) {
+    if let Some(body) = body {
+        let untouched = match body {
+            Body::Value::Locked(locked) => !locked.has_consumer() && !locked.readable.has(),
+            _ => false,
+        };
+        if untouched {
+            let _ = body.to_error_instance(request_body_too_large(), global_this);
+        }
+    }
+}
+
+/// Not to be held across script or a JS allocation unless the wrapper is rooted.
+fn live_response<'r>(weak: &JsCell<response::WeakRef>) -> Option<&'r mut Response> {
+    // SAFETY: the weak handle just reported the value live.
+    weak.with_mut(|w| w.get())
+        .map(|mut p| unsafe { p.as_mut() })
+}
+
+/// Release the body's hold on a stream the sink is done with, and mark a
+/// `Locked` body used. Non-generic and out of line: the eight `RequestContext`
+/// monomorphizations share one copy.
+#[inline(never)]
+fn release_body_stream(weak: &JsCell<response::WeakRef>, global_this: &JSGlobalObject) {
+    let Some(mut response) = live_response(weak) else {
+        return;
+    };
+    if let Body::Value::Locked(locked) = response.get_body_value()
+        && locked.has_consumer()
+    {
+        return;
+    }
+    if let Some(stream) = response.get_body_readable_stream() {
+        stream.value.ensure_still_alive();
+        response.detach_readable_stream(global_this);
+        stream.done();
+        // Settling a pending read allocates, which can collect the Response.
+        let Some(live) = live_response(weak) else {
+            return;
+        };
+        response = live;
+    }
+    // Read after the stream calls: the check observes the post-detach state.
+    let body_value = response.get_body_value();
+    if matches!(body_value, Body::Value::Locked(_)) {
+        *body_value = Body::Value::Used;
+    }
 }
 
 // ─── sibling-subtree shims ───────────────────────────────────────────────────
 // These forward to methods that exist in webcore/ but are currently inside
-// impl blocks that fail to compile (codegen gc-slot stubs, opaque AbortSignal,
-// duplicate InternalJSEventCallback). Adapt on this side per phase-d rules.
+// impl blocks that fail to compile (codegen gc-slot stubs, opaque AbortSignal).
+// Adapt on this side per phase-d rules.
 mod shim {
     use super::*;
 
     #[inline]
-    pub(super) fn response_body_stream(
-        r: &mut Response,
-        g: &JSGlobalObject,
-    ) -> Option<ReadableStream> {
-        r.get_body_readable_stream(g)
+    pub(super) fn response_body_stream(r: &mut Response) -> Option<ReadableStream> {
+        r.get_body_readable_stream()
     }
     #[inline]
     pub(super) fn response_detach_stream(r: &mut Response, g: &JSGlobalObject) {
         r.detach_readable_stream(g)
     }
-    #[inline]
-    pub(super) fn signal_aborted(s: NonNull<AbortSignal>) -> bool {
-        // `signal` is kept alive by the intrusive C++ refcount (+1 from
-        // `AbortSignal::new()` / `ref_()`) plus `pending_activity_ref()` until
-        // `signal_release` drops both — satisfies the `BackRef` outlives-holder
-        // invariant for the duration of this call.
-        bun_ptr::BackRef::from(s).aborted()
-    }
-    #[inline]
-    pub(super) fn signal_fire(
-        s: NonNull<AbortSignal>,
-        g: &JSGlobalObject,
-        r: jsc::CommonAbortReason,
-    ) {
-        // See `signal_aborted` — counted ref keeps pointee live.
-        bun_ptr::BackRef::from(s).signal(g, r)
-    }
-    /// Release BOTH refcounts the request holds on its AbortSignal, mirroring
-    /// the Zig `defer { signal.pendingActivityUnref(); signal.unref(); }` pair.
-    /// `pending_activity_unref()` drops the GC-visibility count and `unref()`
-    /// drops the intrusive C++ `RefPtr` count taken at creation. `s` must not
-    /// be dereferenced after this call.
-    #[inline]
-    pub(super) fn signal_release(s: NonNull<AbortSignal>) {
-        // See `signal_aborted`. Order matches Zig: pending-activity first,
-        // then the owning intrusive ref (which may free). `BackRef` is dropped
-        // before `unref()` returns, so no dangling deref.
-        let signal = bun_ptr::BackRef::from(s);
-        signal.pending_activity_unref();
-        signal.unref();
-    }
-    #[inline]
-    pub(super) fn iec_trigger(
-        cb: &bun_jsc::JsCell<request::InternalJSEventCallback>,
-        ev: request::EventType,
-        g: &JSGlobalObject,
-    ) -> bool {
-        cb.with_mut(|cb| cb.trigger(ev, g))
-    }
-    #[inline]
-    pub(super) fn iec_deinit(cb: &bun_jsc::JsCell<request::InternalJSEventCallback>) {
-        cb.with_mut(|cb| cb.deinit())
-    }
-    #[inline]
-    pub(super) fn iec_has_callback(cb: &bun_jsc::JsCell<request::InternalJSEventCallback>) -> bool {
-        cb.get().has_callback()
-    }
-    /// `Blob::is_s3()` / `Blob::needs_to_read_file()` have duplicate impls
-    /// (E0034); inline the body here.
-    #[inline]
-    pub(super) fn blob_is_s3(b: &Blob) -> bool {
-        b.store
-            .get()
-            .as_ref()
-            .is_some_and(|s| matches!(s.data, crate::webcore::blob::store::Data::S3(_)))
-    }
+    /// `Blob::needs_to_read_file()` has duplicate impls (E0034); inline the body here.
     #[inline]
     pub(super) fn blob_needs_to_read_file(b: &Blob) -> bool {
         b.store
@@ -407,44 +392,16 @@ mod shim {
             .as_ref()
             .is_some_and(|s| matches!(s.data, crate::webcore::blob::store::Data::File(_)))
     }
+    /// The response is done with its natively piped body. A body still mid-stream is
+    /// cancelled: it stayed locked to this response, so nothing else can read it.
     #[inline]
     pub(super) fn byte_stream_unpipe(s: NonNull<ByteStream>) {
-        // The lone caller has just `take()`n the pointer out of
-        // `self.byte_stream`; the allocation is kept alive by
-        // `response_body_readable_stream_ref` (BackRef invariant: pointee
-        // outlives this temporary). R-2: `unpipe_without_deref` takes `&self`
-        // (interior-mutable `JsCell<Pipe>`), so shared deref is sufficient.
-        bun_ptr::BackRef::from(s).unpipe_without_deref()
+        // The caller has just `take()`n `self.byte_stream` and still holds
+        // `response_body_readable_stream_ref`, which keeps the pointee alive.
+        bun_ptr::BackRef::from(s).detach_finished_sink()
     }
 }
-// `Api::FallbackMessageContainer`/`JsException`/`Problems`/`Fallback::render_backend`
-// live in `bun_options_types::schema::api` + `bun_ast::runtime`; both are
-// still being filled in by concurrent ports. The DEBUG_MODE error-page paths
-// that use them stay ``-gated below.
-
-use bun_options_types::schema::api as Api;
-
-use bun_js_parser::parser::Runtime::Fallback;
-
-/// PORT NOTE: `Api.JsException` is split across two crates in the Rust port —
-/// `bun_jsc::schema_api::JsException` (carries `stack`, used by
-/// `VirtualMachine::run_error_handler`) and `bun_options_types::schema::api::
-/// JsException` (peechy-encodable, `stack` omitted to break the dep cycle). In
-/// Zig these are the *same* struct, so `runErrorHandler` populates the list and
-/// `Problems.exceptions` consumes it directly. Bridge the two here so the
-/// fallback page actually carries the captured exceptions instead of an empty
-/// array (react-response.test.ts asserts `exceptions[0].message`).
-fn jsc_exceptions_to_api(list: jsc::ExceptionList) -> Vec<Api::JsException> {
-    list.into_iter()
-        .map(|ex| Api::JsException {
-            name: (!ex.name.is_empty()).then_some(ex.name),
-            message: (!ex.message.is_empty()).then_some(ex.message),
-            runtime_type: Some(ex.runtime_type),
-            // jsc copy widened `code` to u16 (from `u16::from(u8)`); spec is u8.
-            code: Some(ex.code as u8),
-        })
-        .collect()
-}
+use crate::server::DevErrorPage;
 
 bun_core::declare_scope!(RequestContext, visible);
 bun_core::declare_scope!(ReadableStream, visible);
@@ -452,331 +409,320 @@ bun_core::declare_scope!(ReadableStream, visible);
 macro_rules! ctx_log { ($($t:tt)*) => { bun_core::scoped_log!(RequestContext, $($t)*) }; }
 macro_rules! stream_log { ($($t:tt)*) => { bun_core::scoped_log!(ReadableStream, $($t)*) }; }
 
-/// Per-monomorphization C-ABI shim table for the four promise-reaction host
-/// fns. Zig's `toJSHostFn(onResolve)` mints a fresh `extern fn` per comptime
-/// instantiation **and `@export`s the same pointer**, so the value passed to
-/// `then_with_value` is identical to the `Bun__HTTPRequestContext*__on*`
-/// symbol that C++'s `GlobalObject::promiseHandlerID` compares against.
-///
-/// In Rust the `#[no_mangle]` exports cannot live on a generic fn, so they are
-/// emitted as concrete wrappers by `request_ctx_exports!` below. The trait
-/// impls — also emitted by that macro — point at those *exported* wrappers
-/// (not the inner generic shims), so `Self::ON_RESOLVE` and the C++ side agree
-/// on the function-pointer identity and `promiseHandlerID` resolves.
-///
-/// PORT NOTE (layering): expressed as a trait (not inherent consts) so
-/// downstream `where`-clauses that already name it keep type-checking.
-pub trait RequestContextHostFns {
-    const ON_RESOLVE: bun_jsc::JSHostFn;
-    const ON_REJECT: bun_jsc::JSHostFn;
-    const ON_RESOLVE_STREAM: bun_jsc::JSHostFn;
-    const ON_REJECT_STREAM: bun_jsc::JSHostFn;
+/// One instantiation's `Bun__HTTPRequestContext*__on*`, which C++'s `promiseHandlerID` knows by address.
+impl<const SSL: bool, const DBG: bool, const MUX: bool> RequestContext<SSL, DBG, MUX> {
+    const ON_RESOLVE: bun_jsc::JSHostFn = exported_host_fns(SSL, DBG, MUX).0;
+    const ON_REJECT: bun_jsc::JSHostFn = exported_host_fns(SSL, DBG, MUX).1;
+    const ON_RESOLVE_STREAM: bun_jsc::JSHostFn = exported_host_fns(SSL, DBG, MUX).2;
+    const ON_REJECT_STREAM: bun_jsc::JSHostFn = exported_host_fns(SSL, DBG, MUX).3;
 }
 
-// Plain safe Rust helpers — only ever called Rust→Rust by the `#[no_mangle]`
-// ABI wrappers in `request_ctx_exports!`, so they need no `extern` ABI and
-// have no caller preconditions (bodies use safe `opaque_deref`). The wrappers
-// carry `#[bun_jsc::host_call]` for the C++-visible symbol.
-fn host_on_resolve<ThisServer, const SSL: bool, const DBG: bool, const H3: bool>(
-    g: *mut JSGlobalObject,
-    f: *mut CallFrame,
-) -> JSValue
-where
-    ThisServer: ServerLike + 'static,
+impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
+    RequestContext<SSL_ENABLED, DEBUG_MODE, MUX>
 {
-    // S008: `JSGlobalObject`/`CallFrame` are `opaque_ffi!` ZST handles —
-    // safe `*mut → &` via `opaque_deref` (JSC guarantees non-null/live).
-    let (g, f) = (bun_opaque::opaque_deref(g), bun_opaque::opaque_deref(f));
-    bun_jsc::to_js_host_fn_result(
-        g,
-        RequestContext::<ThisServer, SSL, DBG, H3>::on_resolve(g, f),
-    )
-}
-fn host_on_reject<ThisServer, const SSL: bool, const DBG: bool, const H3: bool>(
-    g: *mut JSGlobalObject,
-    f: *mut CallFrame,
-) -> JSValue
-where
-    ThisServer: ServerLike + 'static,
-{
-    // S008: `JSGlobalObject`/`CallFrame` are `opaque_ffi!` ZST handles —
-    // safe `*mut → &` via `opaque_deref` (JSC guarantees non-null/live).
-    let (g, f) = (bun_opaque::opaque_deref(g), bun_opaque::opaque_deref(f));
-    bun_jsc::to_js_host_fn_result(
-        g,
-        RequestContext::<ThisServer, SSL, DBG, H3>::on_reject(g, f),
-    )
-}
-fn host_on_resolve_stream<ThisServer, const SSL: bool, const DBG: bool, const H3: bool>(
-    g: *mut JSGlobalObject,
-    f: *mut CallFrame,
-) -> JSValue
-where
-    ThisServer: ServerLike + 'static,
-{
-    // S008: `JSGlobalObject`/`CallFrame` are `opaque_ffi!` ZST handles —
-    // safe `*mut → &` via `opaque_deref` (JSC guarantees non-null/live).
-    let (g, f) = (bun_opaque::opaque_deref(g), bun_opaque::opaque_deref(f));
-    bun_jsc::to_js_host_fn_result(
-        g,
-        RequestContext::<ThisServer, SSL, DBG, H3>::on_resolve_stream(g, f),
-    )
-}
-fn host_on_reject_stream<ThisServer, const SSL: bool, const DBG: bool, const H3: bool>(
-    g: *mut JSGlobalObject,
-    f: *mut CallFrame,
-) -> JSValue
-where
-    ThisServer: ServerLike + 'static,
-{
-    // S008: `JSGlobalObject`/`CallFrame` are `opaque_ffi!` ZST handles —
-    // safe `*mut → &` via `opaque_deref` (JSC guarantees non-null/live).
-    let (g, f) = (bun_opaque::opaque_deref(g), bun_opaque::opaque_deref(f));
-    bun_jsc::to_js_host_fn_result(
-        g,
-        RequestContext::<ThisServer, SSL, DBG, H3>::on_reject_stream(g, f),
-    )
-}
-
-impl<ThisServer, const SSL: bool, const DBG: bool, const H3: bool> RequestContextHostFns
-    for RequestContext<ThisServer, SSL, DBG, H3>
-where
-    ThisServer: ServerLike + 'static,
-{
-    // These consts must resolve to the *exported* `#[no_mangle]` symbols
-    // (`Bun__HTTPRequestContext*__on*`), not the inner generic
-    // `host_on_*::<..>` shims: the function-pointer value is what C++'s
-    // `GlobalObject::promiseHandlerID` compares against (ZigGlobalObject.cpp),
-    // and the exported wrapper has a different address from the generic it
-    // forwards to. The Zig spec gets this for free because `@export` re-labels
-    // the existing fn; in Rust we route through a const-fn lookup keyed on the
-    // (SSL, DEBUG, H3) tuple so the blanket impl can name concrete exports.
-    const ON_RESOLVE: bun_jsc::JSHostFn = exported_host_fns(SSL, DBG, H3).0;
-    const ON_REJECT: bun_jsc::JSHostFn = exported_host_fns(SSL, DBG, H3).1;
-    const ON_RESOLVE_STREAM: bun_jsc::JSHostFn = exported_host_fns(SSL, DBG, H3).2;
-    const ON_REJECT_STREAM: bun_jsc::JSHostFn = exported_host_fns(SSL, DBG, H3).3;
-}
-
-impl<ThisServer, const SSL_ENABLED: bool, const DEBUG_MODE: bool, const HTTP3: bool>
-    RequestContext<ThisServer, SSL_ENABLED, DEBUG_MODE, HTTP3>
-where
-    ThisServer: ServerLike + 'static,
-{
-    const RESP_KIND: uws::ResponseKind = uws::ResponseKind::from(SSL_ENABLED, HTTP3);
-
-    /// Reborrow the owning server. `server` is a BACKREF (LIFETIMES.tsv): set
-    /// at construction in `init()` from the `NewServer` that owns the request
-    /// pool, never null while the `RequestContext` is live, and the server
-    /// outlives every `RequestContext` it allocates. Centralises the
-    /// per-call-site backref deref behind the `bun_ptr::BackRef` field.
-    ///
-    /// Returned lifetime is **decoupled** from `&self` (unbounded `'r`): the
-    /// server is not a sub-field of `RequestContext` (it owns the pool the
-    /// context lives in), so callers may hold `&ThisServer` across `&mut self`
-    /// reborrows of disjoint `RequestContext` fields — exactly the pattern the
-    /// raw `*const ThisServer` field was used for.
+    /// The lifetime is decoupled from `&self`: the server outlives calls that recycle this context.
     #[inline]
-    pub fn server<'r>(&self) -> &'r ThisServer {
+    pub(crate) fn server<'r>(&self) -> &'r NewServer<SSL_ENABLED, DEBUG_MODE> {
         // SAFETY: BACKREF — `server` is `Some(non-null)` after `init()` and
-        // the pointee `NewServer` outlives this context (it owns the pool).
+        // the pointee `NewServer` outlives this context.
         // `'r` may exceed `&self` because the server is not borrowed from
         // `*self`; it lives independently and outlives every context.
-        unsafe { &*self.server.expect("infallible: server bound").as_ptr() }
+        unsafe {
+            &*self
+                .try_server()
+                .expect("infallible: server bound")
+                .as_const_ptr()
+        }
+    }
+
+    pub(crate) fn try_server(
+        &self,
+    ) -> Option<bun_ptr::BackRef<NewServer<SSL_ENABLED, DEBUG_MODE>>> {
+        self.server.get().as_deref().copied()
     }
 
     /// Mutably borrow the pooled request-body slot, if attached.
     ///
     /// Returns an unbounded `&'r mut` because the slot is a separate
     /// `HiveArray` allocation, **not** a sub-field of `*self`, so callers may
-    /// hold it across disjoint `&self`/`&mut self` reborrows of other
-    /// `RequestContext` fields (same pattern as [`server()`]).
+    /// hold it across disjoint reborrows of other `RequestContext` fields
+    /// (same pattern as [`server()`]).
     #[inline]
-    fn request_body_mut<'r>(&mut self) -> Option<&'r mut Body::Value> {
+    #[allow(
+        clippy::mut_from_ref,
+        reason = "the body slot is a separate pooled allocation, not a field of *self (R-2)"
+    )]
+    fn request_body_mut(&self) -> Option<&mut Body::Value> {
         // SAFETY: R-2 invariant — the slot is shared with `Request.body` but
         // never `&mut`-borrowed concurrently (single-threaded event loop).
         self.request_body
+            .get()
             .as_ref()
             .map(|h| unsafe { &mut (*h.as_ptr()).value })
     }
 
-    /// Exclusive borrow of the heap [`ResponseStreamJSSink`] this context owns.
+    /// Exclusive borrow of the heap [`ResponseStream`] this context owns.
     ///
     /// Returns an unbounded `&'r mut` because the sink is a separate heap
-    /// allocation (`heap::alloc` in [`do_render_stream`]), **not** a sub-field
-    /// of `*self`, so callers may hold it across disjoint `&self`/`&mut self`
-    /// reborrows (same pattern as [`request_body_mut`]). Replaces the per-site
-    /// raw `NonNull` deref.
+    /// allocation (boxed in [`do_render_stream`]), **not** a sub-field
+    /// of `*self` (same pattern as [`request_body_mut`]).
     ///
     /// # Safety (encapsulated)
-    /// While `Some`, `sink` points to the JSSink allocated by
+    /// While `Some`, `sink` points to the sink allocated by
     /// `do_render_stream`; this `RequestContext` is its sole owner until
-    /// [`destroy_sink`] consumes it. Single-threaded — no other `&mut` alias.
+    /// it drops it. Single-threaded — no other `&mut` alias.
     #[inline]
-    fn sink_mut<'r>(&mut self) -> Option<&'r mut ResponseStreamJSSink<SSL_ENABLED, HTTP3>> {
-        // SAFETY: see fn doc — heap JSSink owned by this ctx, sole live
+    #[allow(
+        clippy::mut_from_ref,
+        reason = "the sink is a separate heap allocation owned by this ctx, not a field of *self"
+    )]
+    fn sink_mut(&self) -> Option<&mut ResponseStream<SSL_ENABLED>> {
+        // SAFETY: see fn doc — heap sink owned by this ctx, sole live
         // mutable view, single-threaded.
-        self.sink.map(|p| unsafe { &mut *p.as_ptr() })
+        (self.sink.get().as_ref()).map(|p| unsafe { &mut *p.as_ptr() })
+    }
+
+    ///
+    #[inline]
+    fn response_mut<'r>(&self) -> Option<&'r mut Response> {
+        live_response(&self.response_weakref)
+    }
+
+    #[inline]
+    fn request<'r>(&self) -> Option<&'r Request> {
+        let request = self.request_weakref.with_mut(|w| w.get());
+        // SAFETY: the weak handle just reported the value live, and no caller
+        // holds it across script unless the wrapper is rooted.
+        request.map(|p| unsafe { p.as_ref() })
     }
 
     /// Take the pooled request-body slot out of `self`; the handle's `Drop`
-    /// releases the `+1`. Mirrors the Zig `body.unref()` on `deinit` /
-    /// final body chunk.
+    /// releases the `+1`.
     #[inline]
-    fn request_body_take_unref(&mut self) {
-        self.request_body.take();
+    fn request_body_take_unref(&self) {
+        drop(self.request_body.replace(None));
     }
 
-    pub fn set_signal_aborted(&mut self, reason: jsc::CommonAbortReason) {
-        if let Some(signal) = &self.signal {
-            if let Some(server) = self.server {
+    pub(crate) fn set_signal_aborted(&self, reason: jsc::CommonAbortReason) {
+        if let Some(signal) = self.signal.get() {
+            if let Some(server) = self.try_server() {
                 // server is a BACKREF — valid while this RequestContext is alive
                 let global = server.global_this();
-                shim::signal_fire(*signal, global, reason);
+                signal.signal(global, reason);
             }
         }
     }
 
-    fn drain_microtasks(&self) {
+    /// The microtask checkpoint after a synchronously dispatched handler. `Err`: the VM has stopped; the
+    /// caller leaves the request where it is and the stop closes the server's connections.
+    fn drain_microtasks(&self) -> Result<(), bun_jsc::Stopped> {
+        let Some(server) = self.try_server() else {
+            return Ok(());
+        };
         if self.is_async() {
-            return;
+            return Ok(());
         }
-        if let Some(server) = self.server {
-            // SAFETY: BACKREF. `ServerLike::vm()` returns `&VirtualMachine`
-            // but `drain_microtasks` needs `&mut`; cast through the raw
-            // pointer (Zig held a `*VirtualMachine`).
-            unsafe {
-                let vm = std::ptr::from_ref::<VirtualMachine>((*server).vm()).cast_mut();
-                (*vm).drain_microtasks();
-            }
-        }
+        server.vm().event_loop().drain_microtasks()
     }
 
-    pub fn set_abort_handler(&mut self) {
+    /// Runs `on_abort` itself (may free `self`) if the handler already closed the socket (`server.stop(true)`).
+    pub(crate) fn set_abort_handler(&self) {
         if self.flags.has_abort_handler() {
             return;
         }
-        if let Some(resp) = self.resp {
-            self.flags.set_has_abort_handler(true);
-            // SAFETY: FFI handle valid while resp is Some
-            resp.on_aborted(|this, resp| Self::on_abort(this, resp), self);
-        }
-    }
-
-    pub fn set_cookies(&mut self, cookie_map: Option<*mut CookieMap>) {
-        // S008: `CookieMap` is an `opaque_ffi!` ZST — safe `*const → &` deref.
-        // `new_ref` takes a ref for storage. Assigning replaces (and so
-        // drops/unrefs) the old one.
-        self.cookies =
-            cookie_map.map(|p| CookieMapRef::new_ref(bun_opaque::opaque_deref(p.cast_const())));
-    }
-
-    pub fn set_timeout_handler(&mut self) {
-        if self.flags.has_timeout_handler() {
+        let Some(resp) = self.resp.get() else {
+            return;
+        };
+        self.flags.set_has_abort_handler(true);
+        if resp.is_closed() {
+            // `req` is still set only while the dispatch is on the stack: snapshot as `to_async` would have.
+            if let (Some(req), Some(request)) = (self.req.get(), self.request()) {
+                self.to_async_without_abort_handler(req, request);
+            }
+            Self::on_abort(self.as_ctx_ptr(), resp);
             return;
         }
-        if let Some(resp) = self.resp {
-            self.flags.set_has_timeout_handler(true);
-            // SAFETY: FFI handle valid while resp is Some
-            resp.on_timeout(|this, resp| Self::on_timeout(this, resp), self);
+        // SAFETY: FFI handle valid while resp is Some
+        resp.on_aborted(Self::on_close, self.as_ctx_ptr());
+    }
+
+    pub(crate) fn set_cookies(&self, cookie_map: Option<&CookieMap>) {
+        // `new_ref` takes a ref for storage. Replacing drops (and so unrefs)
+        // the old one.
+        drop(self.cookies.replace(cookie_map.map(CookieMapRef::new_ref)));
+    }
+
+    pub(crate) fn on_resolve(
+        cx: &mut JsScope<'_>,
+        result: JsLocal<'_>,
+        context: Option<RefPtr<Self>>,
+    ) {
+        ctx_log!("onResolve");
+
+        let global = cx.global();
+        let result = result.to_js();
+        let Some(ctx) = context else {
+            // A termination path (abort, end, upgrade) reclaimed the cell's
+            // claim; the context may already be gone.
+            Self::discard_response_body(global, result);
+            return;
+        };
+        ctx.promise_cell.set(JSValue::ZERO);
+
+        result.ensure_still_alive();
+
+        ctx.handle_resolve(global, result);
+    }
+
+    /// Cancel the body of a Response the server will not transmit, unless a consumer or a reader holds it.
+    fn cancel_unread_body(response: &Response, global_this: &JSGlobalObject) {
+        match response.get_body_value() {
+            // Nothing to release, and the handler can return this Response again.
+            Body::Value::Null | Body::Value::Empty => return,
+            Body::Value::Locked(locked) if locked.has_consumer() => return,
+            _ => {}
+        }
+        if let Some(stream) = response.get_body_readable_stream() {
+            let _keep = jsc::EnsureStillAlive(stream.value);
+            response.detach_readable_stream(global_this);
+            // A locked stream belongs to its reader, which can be another Response's sink.
+            if !stream.is_locked(global_this) {
+                // Not `cancel()`: it skips a stream with no reader, which an unattached body is.
+                crate::dispatch::fold(stream.cancel_with_reason(global_this, JSValue::UNDEFINED));
+            }
+        }
+        let mut body = core::mem::replace(response.get_body_value(), Body::Value::Used);
+        // A pending body that was never read has no stream to cancel, only its producer.
+        if let Body::Value::Locked(locked) = &mut body
+            && !locked.producer.has_all_input()
+        {
+            locked.producer.cancel(JSValue::UNDEFINED);
         }
     }
 
-    pub fn on_resolve(_global: &JSGlobalObject, callframe: &CallFrame) -> JsResult<JSValue> {
-        ctx_log!("onResolve");
-
-        let arguments = callframe.arguments_old::<2>();
-        let Some(ctx) = NativePromiseContext::take::<Self>(arguments.ptr[1]) else {
-            // The cell's destructor already released the ref (the Promise
-            // was collected before a prior microtask turn reached us).
-            return Ok(JSValue::UNDEFINED);
+    /// [`Self::cancel_unread_body`] for a rooted handler result: a `Response` or a settled promise of one.
+    fn discard_response_body(global_this: &JSGlobalObject, value: JSValue) {
+        let value = match value.as_any_promise() {
+            Some(promise) => {
+                match promise.unwrap(global_this.vm(), jsc::PromiseUnwrapMode::MarkHandled) {
+                    jsc::PromiseResult::Fulfilled(fulfilled) => fulfilled,
+                    jsc::PromiseResult::Pending | jsc::PromiseResult::Rejected(_) => return,
+                }
+            }
+            None => value,
         };
-        let _ref = RequestContextRef(std::ptr::from_mut::<Self>(ctx));
-
-        let result = arguments.ptr[0];
-        result.ensure_still_alive();
-
-        Self::handle_resolve(ctx, result);
-        Ok(JSValue::UNDEFINED)
+        if let Some(response) = Response::from_js(&value) {
+            Self::cancel_unread_body(&response, global_this);
+        }
     }
 
-    fn render_missing_invalid_response(&mut self, value: JSValue) {
-        let class_name = value.get_class_info_name().unwrap_or(b"");
-
-        if let Some(server) = self.server {
-            // server is a BACKREF — valid while this RequestContext is alive
-            let global_this: &JSGlobalObject = server.global_this();
-
-            Output::enable_buffering();
-            let writer = Output::error_writer();
-
-            if class_name == b"Response" {
-                bun_core::err_generic!(
-                    "Expected a native Response object, but received a polyfilled Response object. Bun.serve() only supports native Response objects.",
+    /// [`Self::discard_response_body`] for a request this context can no longer respond to.
+    fn discard_handler_result(&self, global_this: &JSGlobalObject, result: JSValue) {
+        let Some(promise) = result.as_any_promise() else {
+            if self.did_upgrade_web_socket()
+                && let Some(err) = result.to_error()
+            {
+                Self::report_error_after_upgrade(
+                    global_this,
+                    self.server_js_for_error_handler(),
+                    err,
                 );
-            } else if !value.is_empty() && !global_this.has_exception() {
-                // TODO(port): jsc::ConsoleObject::Formatter has no Default;
-                // JSValue::to_fmt lives on a trait not in scope here. Fall back
-                // to the generic message until those land.
-                let _ = value;
-                bun_core::err_generic!("Expected a Response object");
-            } else {
-                bun_core::err_generic!("Expected a Response object");
+                return;
             }
+            Self::discard_response_body(global_this, result);
+            return;
+        };
+        let resp_held = self.resp.get().is_some();
+        match promise.status() {
+            // Only while `resp` is held: the `on_abort` that follows then reclaims the cell.
+            jsc::PromiseStatus::Pending if resp_held => {
+                let cell = self.create_promise_cell(global_this);
+                result.then_with_value(global_this, cell, Self::ON_RESOLVE, Self::ON_REJECT);
+            }
+            // A subscribed promise that rejects later is dropped. Drop this one the same way.
+            jsc::PromiseStatus::Rejected if resp_held => promise.set_handled(global_this.vm()),
+            // Nothing subscribes, so a rejection stays unhandled and reaches `unhandledRejection`.
+            jsc::PromiseStatus::Pending | jsc::PromiseStatus::Rejected => {}
+            jsc::PromiseStatus::Fulfilled => {
+                Self::discard_response_body(global_this, promise.result(global_this.vm()));
+            }
+        }
+    }
 
-            Output::flush();
-            if !global_this.has_exception() {
-                let _ = writer;
-                // TODO(port): write_trace wants `impl bun_io::Write`; Output::error_writer()
-                // returns a raw `*mut Writer`. Skip the JS stack trace for now.
-            }
-            Output::flush();
+    fn render_missing_invalid_response(&self, value: JSValue) {
+        let inspect_error = self
+            .try_server()
+            .and_then(|server| print_invalid_response_error(server.global_this(), value));
+        // Printing re-enters JS (getters, proxy
+        // traps, Error.prepareStackTrace), which can synchronously abort or
+        // end this request (e.g. AbortController.abort() inside a getter).
+        // The ref that `on_resolve` was given keeps the
+        // allocation alive across the re-entry; re-check the request state so
+        // we never render onto a response that was ended underneath us.
+        if self.is_aborted_or_ended() {
+            return;
+        }
+        if let Some(error) = inspect_error {
+            // Report it as if the handler threw it.
+            self.run_error_handler(error);
+            return;
         }
         self.render_missing();
     }
 
-    fn handle_resolve(ctx: &mut Self, value: JSValue) {
-        if ctx.is_aborted_or_ended() || ctx.did_upgrade_web_socket() {
+    fn handle_resolve(&self, global_this: &JSGlobalObject, value: JSValue) {
+        if self.is_aborted_or_ended() || self.did_upgrade_web_socket() {
+            Self::discard_response_body(global_this, value);
             return;
         }
 
-        if ctx.server.is_none() {
-            ctx.render_missing_invalid_response(value);
-            return;
+        if let Some((error, status)) = self.deferred_error.replace(None) {
+            let sendable = Response::from_js(&value)
+                .is_some_and(|response| HTTPStatusText::is_sendable(response.status_code()));
+            if !sendable {
+                let error_js = error.get().unwrap_or(JSValue::UNDEFINED);
+                self.finish_running_error_handler(error_js, status);
+                return;
+            }
         }
+
         if value.is_empty_or_undefined_or_null() || !value.is_cell() {
-            ctx.render_missing_invalid_response(value);
+            self.render_missing_invalid_response(value);
             return;
         }
 
-        // SAFETY: sole `&mut Response` for this cell in scope; `value` is
-        // protect()'d immediately below and stored in `response_jsvalue`.
-        let Some(response) = (unsafe { as_response(value) }) else {
-            ctx.render_missing_invalid_response(value);
+        let Some(response) = Response::from_js(&value) else {
+            self.render_missing_invalid_response(value);
             return;
         };
-        ctx.response_jsvalue = value;
-        debug_assert!(!ctx.flags.response_protected());
-        ctx.flags.set_response_protected(true);
-        value.protect();
+        if self.reject_unsendable_response(response.status_code()) {
+            return;
+        }
+        self.response_root.set_rooted(value, global_this);
 
-        if ctx.method == Method::HEAD {
-            if let Some(resp) = ctx.resp {
-                let mut pair = HeaderResponsePair {
-                    this: ctx,
+        if self.method == Method::HEAD {
+            if let Some(resp) = self.resp.get() {
+                let pair = HeaderResponsePair {
+                    this: self,
                     response,
                 };
-                resp.run_corked_with_type(Self::do_render_head_response, &raw mut pair);
+                resp.run_corked_with_type(Self::do_render_head_response, &pair);
             }
             return;
         }
 
-        ctx.render(response);
+        self.render(response);
     }
 
-    pub fn should_render_missing(&self) -> bool {
+    #[inline]
+    fn unpinned_ref_count(&self) -> u8 {
+        self.ref_count.get() - self.pin_count.get()
+    }
+
+    fn should_render_missing(&self) -> bool {
         // If we did not respond yet, we should render missing
         // To allow this all the conditions above should be true:
-        // 1 - still has a response (not detached)
+        // 1 - still has a response (not detached, socket still open)
         // 2 - not aborted
         // 3 - not marked completed
         // 4 - not marked pending
@@ -786,7 +732,7 @@ where
         ctx_log!(
             "RequestContext(0x{:x}).shouldRenderMissing {} {} {} {} {} {} {}",
             std::ptr::from_ref(self) as usize,
-            if self.resp.is_some() {
+            if self.resp.get().is_some() {
                 "has response"
             } else {
                 "no response"
@@ -806,7 +752,7 @@ where
             } else {
                 "not marked pending"
             },
-            if self.ref_count == 1 {
+            if self.unpinned_ref_count() == 1 {
                 "only reference"
             } else {
                 "not only reference"
@@ -822,22 +768,22 @@ where
                 "no sendfile context"
             },
         );
-        self.resp.is_some()
+        self.resp.get().is_some_and(|resp| !resp.is_closed())
             && !self.flags.aborted()
             && !self.flags.has_marked_complete()
             && !self.flags.has_marked_pending()
-            && self.ref_count == 1
+            && self.unpinned_ref_count() == 1
             && !self.flags.is_waiting_for_request_body()
             && !self.flags.has_sendfile_ctx()
     }
 
-    pub fn is_dead_request(&self) -> bool {
+    pub(crate) fn is_dead_request(&self) -> bool {
         // check if has pending promise or extra reference (aka not the only reference)
-        if self.ref_count > 1 {
+        if self.unpinned_ref_count() > 1 {
             return false;
         }
         // check if the body is Locked (streaming)
-        if let Some(body) = &self.request_body {
+        if let Some(body) = self.request_body.get() {
             if matches!(&**body, Body::Value::Locked(_)) {
                 return false;
             }
@@ -846,143 +792,231 @@ where
         true
     }
 
-    /// destroy RequestContext, should be only called by deref or if defer_deinit_until_callback_completes is ref is set to true
-    pub fn deinit(&mut self) {
+    fn deinit(&self) {
         ctx_log!("deinit");
-        self.detach_response();
+        debug_assert!(self.resp.get().is_none());
+        debug_assert_eq!(self.ref_count.get(), 0);
         self.end_request_streaming_and_drain();
-        // TODO: has_marked_complete is doing something?
         self.flags.set_has_marked_complete(true);
 
-        if let Some(defer_deinit) = self.defer_deinit_until_callback_completes {
-            defer_deinit.set(true);
+        if !self.is_async() {
             ctx_log!("deferred deinit <d> ({:p})<r>", self);
             return;
         }
 
         ctx_log!("deinit<d> ({:p})<r>", self);
-        if cfg!(debug_assertions) {
-            debug_assert!(self.flags.has_finalized());
+        debug_assert!(self.flags.has_finalized());
+
+        // A client abort while the body stream is in flight reclaims the claim of the promise
+        // whose reactions consume the sink (`handleResolveStream` / `handleRejectStream`),
+        // so a client abort in that state reaches deinit with the sink still owned here.
+        // This is the owner's last exit: release it exactly like the settle paths do.
+        if let Some(owned_sink) = self.sink.take() {
+            // SAFETY: deinit runs once, after `detach_response()` removed the uWS callbacks;
+            // the context is the sink's sole owner (see the `sink` field's doc comment).
+            let sink = unsafe { &mut *owned_sink.as_ptr() };
+            sink.finalize();
+            sink.source.detach(&sink.global_this);
         }
 
-        self.request_body_buf = Vec::new();
-        self.response_buf_owned = Vec::new();
-        self.response_weakref.deref();
-
-        self.request_body_take_unref();
-
-        if let Some(cb) = self.additional_on_abort.take() {
-            cb.deref();
-        }
-
+        // Taken out to drop last: it can free the dev server, which `deferred_request` points into.
         if let Some(server) = self.server.take() {
-            // server is a BACKREF; pool put + onRequestComplete
-            server
-                .release_request_context(std::ptr::from_mut::<Self>(self).cast::<c_void>(), HTTP3);
-            // SAFETY: `&mut` through the backref — the server outlives this
-            // context and no other borrow of it is live here.
-            unsafe { (*server.as_ptr()).on_request_complete() };
+            server.release_request_context(self.as_ctx_ptr());
         }
     }
 
-    pub fn deref(&mut self) {
-        stream_log!("deref {} -> {}", self.ref_count, self.ref_count - 1);
-        debug_assert!(self.ref_count > 0);
-        let ref_count = self.ref_count;
-        self.ref_count -= 1;
+    pub(crate) fn deref(&self) {
+        let ref_count = self.ref_count.get();
+        stream_log!("deref {} -> {}", ref_count, ref_count - 1);
+        debug_assert!(ref_count > 0);
+        self.ref_count.set(ref_count - 1);
         if ref_count == 1 {
             self.finalize_without_deinit();
             self.deinit();
         }
     }
 
-    pub fn ref_(&mut self) {
-        stream_log!("ref {} -> {}", self.ref_count, self.ref_count + 1);
-        self.ref_count += 1;
+    pub(crate) fn ref_(&self) {
+        let ref_count = self.ref_count.get();
+        stream_log!("ref {} -> {}", ref_count, ref_count + 1);
+        self.ref_count.set(ref_count + 1);
     }
 
-    // TODO(port): #[bun_jsc::host_fn] — see note on `on_resolve`.
-    pub fn on_reject(_global: &JSGlobalObject, callframe: &CallFrame) -> JsResult<JSValue> {
+    pub(super) fn ref_guard(&self) -> RefPtr<Self> {
+        // SAFETY: `self` is the live pool slot.
+        unsafe { RefPtr::init_ref(self.as_ctx_ptr()) }
+    }
+
+    /// Takes one ref as the cell's claim on this context and remembers the
+    /// cell in `promise_cell`. The settle reactions (`take()` + a field
+    /// clear), `on_abort`, or the cell's destructor release the claim.
+    fn create_promise_cell(&self, global: &JSGlobalObject) -> JSValue {
+        debug_assert!(self.promise_cell.get().is_empty());
+        let claim = self.ref_guard();
+        // `server.upgrade()` reclaims the cell while the handler is still running. If the handler
+        // rejects after that, `on_reject` reports the error through this.
+        let held = match self.upgrade_context.get() {
+            UpgradeState::Pending(_) => self.server_js_for_error_handler(),
+            UpgradeState::None | UpgradeState::Upgraded => JSValue::ZERO,
+        };
+        let cell = native_promise_context::create(global, claim, held);
+        self.promise_cell.set(cell);
+        cell
+    }
+
+    /// Called from the cell's destructor (GC sweep) when the claim was never
+    /// taken: the deref is deferred (or skipped at VM teardown), but the field
+    /// must stop pointing at the dying cell now. A plain field write, safe
+    /// during sweep.
+    pub(crate) fn promise_cell_collected(&self) {
+        self.promise_cell.set(JSValue::ZERO);
+    }
+
+    /// Once the response is detached or ended, the promise this context
+    /// subscribed to can no longer do anything for the request. Reclaim the
+    /// cell's claim so the context is torn down now instead of when GC
+    /// collects the promise; the settle reactions then see a null `take()`
+    /// and no-op. A no-op when no claim is outstanding (the common case on
+    /// paths reached from a settle reaction, which already cleared the field).
+    pub(crate) fn reclaim_promise_cell(&self) {
+        let cell = self.promise_cell.replace(JSValue::ZERO);
+        if cell.is_empty() {
+            return;
+        }
+        // SAFETY: from `create_promise_cell`; the field is cleared when the cell is collected.
+        let claim = unsafe { native_promise_context::take::<Self>(cell) };
+        if claim.is_some() && !self.did_upgrade_web_socket() {
+            native_promise_context::take_held(cell);
+        }
+    }
+
+    /// The server's JS wrapper, or `undefined` if `error()` already ran for this request.
+    fn server_js_for_error_handler(&self) -> JSValue {
+        if self.flags.has_called_error_handler() {
+            return JSValue::UNDEFINED;
+        }
+        self.server()
+            .js_value()
+            .try_get()
+            .unwrap_or(JSValue::UNDEFINED)
+    }
+
+    /// Reports an error a handler threw after `server.upgrade()`, like any other handler error:
+    /// calls `server_js`'s `error()`, or falls back to the unhandled rejection path. `error()`'s
+    /// return value is discarded because there's no response left to send it on.
+    fn report_error_after_upgrade(global: &JSGlobalObject, server_js: JSValue, value: JSValue) {
+        if !global.bun_vm().script_allowed() {
+            return;
+        }
+        let mut unhandled = value;
+        if server_js.is_cell()
+            && let Some(on_error) = crate::server::server_js_cached!(
+                SSL_ENABLED,
+                DEBUG_MODE,
+                on_error_get_cached(server_js)
+            )
+        {
+            let result = on_error
+                .call(global, server_js, &[value])
+                .unwrap_or_else(|err| global.take_exception(err));
+            let Some(err) = result.to_error() else {
+                Self::discard_response_body(global, result);
+                return;
+            };
+            unhandled = err;
+        }
+        let vm = global.bun_vm();
+        report_unhandled_error(vm, global, unhandled);
+    }
+
+    pub(crate) fn on_reject(
+        cx: &mut JsScope<'_>,
+        reason: JsLocal<'_>,
+        (context, cell): (Option<RefPtr<Self>>, JsLocal<'_>),
+    ) {
         ctx_log!("onReject");
 
-        let arguments = callframe.arguments_old::<2>();
-        let Some(ctx) = NativePromiseContext::take::<Self>(arguments.ptr[1]) else {
-            // The cell's destructor already released the ref (the Promise
-            // was collected before a prior microtask turn reached us).
-            return Ok(JSValue::UNDEFINED);
+        // Pass the rejection reason through verbatim (including `null` and
+        // `undefined`) so `error()` sees the same value the already-settled
+        // path delivers. Only an empty JSValue is normalized.
+        let err = if reason.to_js().is_empty() {
+            JSValue::UNDEFINED
+        } else {
+            reason.to_js()
         };
-        let _ref = RequestContextRef(std::ptr::from_mut::<Self>(ctx));
+        let Some(ctx) = context else {
+            // A termination path (abort, end, upgrade) reclaimed the cell's
+            // claim; the context may already be gone. Only an upgrade leaves
+            // the server wrapper in the cell to report the error through.
+            let server_js = native_promise_context::take_held(cell.to_js());
+            if !server_js.is_empty() {
+                Self::report_error_after_upgrade(cx.global(), server_js, err);
+            }
+            return;
+        };
+        ctx.promise_cell.set(JSValue::ZERO);
 
-        let err = arguments.ptr[0];
-        Self::handle_reject(
-            ctx,
-            if !err.is_empty_or_undefined_or_null() {
-                err
-            } else {
-                JSValue::UNDEFINED
-            },
-        );
-        Ok(JSValue::UNDEFINED)
+        ctx.handle_reject(err);
     }
 
-    fn handle_reject(ctx: &mut Self, value: JSValue) {
-        if ctx.is_aborted_or_ended() {
+    #[optimize(size)]
+    fn handle_reject(&self, value: JSValue) {
+        if self.is_aborted_or_ended() {
             return;
         }
 
-        let resp = ctx.resp.expect("infallible: resp bound");
+        let resp = self.resp.get().expect("infallible: resp bound");
         // SAFETY: FFI handle, just checked Some
         let has_responded = resp.has_responded();
+
+        // The status line is already committed (a direct stream's pull() threw
+        // synchronously after the headers were written): report and close.
+        if !has_responded && self.flags.has_written_status() {
+            if !value.is_empty_or_undefined_or_null()
+                && let Some(server) = self.try_server()
+            {
+                server.vm().run_error_handler(value, None);
+            }
+            self.close_incomplete_stream();
+            return;
+        }
+
         if !has_responded {
-            let original_state = ctx.defer_deinit_until_callback_completes;
-            let should_deinit_context = core::cell::Cell::new(match original_state {
-                // BackRef::get() → &Cell<bool>; second .get() reads the bool.
-                Some(defer_deinit) => defer_deinit.get().get(),
-                None => false,
-            });
-            ctx.defer_deinit_until_callback_completes =
-                Some(bun_ptr::BackRef::new(&should_deinit_context));
-            ctx.run_error_handler(value);
-            ctx.defer_deinit_until_callback_completes = original_state;
-            // we try to deinit inside runErrorHandler so we just return here and let it deinit
-            if should_deinit_context.get() {
-                ctx.deinit();
+            let _dispatch = Dispatch::new(self);
+            self.run_error_handler(value);
+            if self.flags.has_marked_complete() {
                 return;
             }
         }
         // check again in case it get aborted after runErrorHandler
-        if ctx.is_aborted_or_ended() {
+        if self.is_aborted_or_ended() {
             return;
         }
 
         // I don't think this case happens?
-        if ctx.did_upgrade_web_socket() {
+        if self.did_upgrade_web_socket() {
             return;
         }
 
         // SAFETY: FFI handle
         if !resp.has_responded()
-            && !ctx.flags.has_marked_pending()
-            && !ctx.flags.is_error_promise_pending()
+            && !self.flags.has_marked_pending()
+            && self.deferred_error.get().is_none()
         {
-            ctx.render_missing();
+            self.render_missing();
             return;
         }
     }
 
-    pub fn render_missing(&mut self) {
-        if let Some(resp) = self.resp {
-            resp.run_corked_with_type(|ctx| Self::render_missing_corked(ctx), self);
+    fn render_missing(&self) {
+        if let Some(resp) = self.resp.get() {
+            resp.run_corked_with_type(Self::render_missing_corked, self);
         }
     }
 
-    /// # Safety
-    /// `ctx` must point to a live `RequestContext` threaded through cork user-data.
-    pub(crate) fn render_missing_corked(ctx: *mut Self) {
-        // SAFETY: caller upholds the fn-level contract — `ctx` is the live
-        // `RequestContext` threaded through cork user-data.
-        let ctx = unsafe { &mut *ctx };
-        if let Some(resp) = ctx.resp {
+    fn render_missing_corked(&self) {
+        let ctx = self;
+        if let Some(resp) = ctx.resp.get() {
             if !DEBUG_MODE {
                 if !ctx.flags.has_written_status() {
                     resp.write_status(b"204 No Content");
@@ -1003,207 +1037,233 @@ where
 
                 resp.write_header(b"content-type", &bun_http_types::MimeType::HTML.value);
                 resp.write_header(b"content-encoding", b"gzip");
-                resp.write_header_int(b"content-length", WELCOME_PAGE_HTML_GZ.len() as u64);
-                ctx.end(WELCOME_PAGE_HTML_GZ, ctx.should_close_connection());
+                if ctx.method == Method::HEAD {
+                    resp.write_header_int(b"content-length", WELCOME_PAGE_HTML_GZ.len() as u64);
+                    ctx.end_without_body(ctx.should_close_connection());
+                } else {
+                    ctx.end(WELCOME_PAGE_HTML_GZ, ctx.should_close_connection());
+                }
                 return;
             }
             const MISSING_CONTENT: &[u8] =
                 b"Welcome to Bun! To get started, return a Response object.";
             resp.write_status(b"200 OK");
             resp.write_header(b"content-type", &bun_http_types::MimeType::TEXT.value);
-            resp.write_header_int(b"content-length", MISSING_CONTENT.len() as u64);
             ctx.flags.set_has_written_status(true);
-            ctx.end(MISSING_CONTENT, ctx.should_close_connection());
+            if ctx.method == Method::HEAD {
+                resp.write_header_int(b"content-length", MISSING_CONTENT.len() as u64);
+                ctx.end_without_body(ctx.should_close_connection());
+            } else {
+                ctx.end(MISSING_CONTENT, ctx.should_close_connection());
+            }
         }
     }
 
-    pub fn render_default_error(
-        &mut self,
-        // PERF(port): was arena bulk-free — profile in Phase B
-        log: &mut bun_ast::Log,
-        err: bun_core::Error,
-        exceptions: &[Api::JsException],
-        fmt: core::fmt::Arguments<'_>,
+    pub(crate) fn render_default_error(
+        &self,
+        log: &bun_ast::Log,
+        exceptions: &[jsc::exception_list::JsException],
+        message: &[u8],
     ) {
-        if !self.flags.has_written_status() {
-            self.flags.set_has_written_status(true);
-            if let Some(resp) = self.resp {
-                resp.write_status(b"500 Internal Server Error");
-                resp.write_header(b"content-type", &bun_http_types::MimeType::HTML.value);
-            }
-        }
-
-        let mut message: Vec<u8> = Vec::new();
-        let _ = write!(&mut message, "{}", Output::pretty_fmt::<false>(fmt));
-        let cwd = bun_resolver::fs::FileSystem::get().top_level_dir;
-        let fallback_container = Box::new(Api::FallbackMessageContainer {
-            message: Some(message.into_boxed_slice()),
-            router: None,
-            reason: Some(Api::FallbackStep::fetch_event_handler),
-            cwd: Some(cwd.to_vec().into_boxed_slice()),
-            problems: Some(Api::Problems {
-                // Zig: `@truncate(@intFromError(err))`.
-                code: err.as_u16(),
-                name: err.name().as_bytes().to_vec().into_boxed_slice(),
-                exceptions: exceptions.to_vec(),
-                build: {
-                    // `log.to_api()` returns `bun_ast::api::Log`; the schema
-                    // crate has its own `api::Log` (msgs omitted). Map fields.
-                    let api_log = log.to_api();
-                    Api::Log {
-                        warnings: api_log.warnings,
-                        errors: api_log.errors,
-                    }
-                },
-            }),
-        });
-
-        // TODO(port): `if (comptime fmt.len > 0)` — fmt::Arguments has no const len; always print.
-        #[allow(clippy::disallowed_methods)] // fmt is a caller-provided Arguments parameter
-        Output::pretty_errorln(fmt);
         Output::flush();
 
-        // Explicitly use the global allocator and *not* the arena
-        let mut bb: Vec<u8> = Vec::new();
+        // Reporting the error runs script, which can abort the request.
+        let Some(resp) = self.resp.get() else { return };
+        if !self.flags.has_written_status() {
+            self.flags.set_has_written_status(true);
+            resp.write_status(b"500 Internal Server Error");
+            resp.write_header(b"content-type", &bun_http_types::MimeType::HTML.value);
+        }
 
-        Fallback::render_backend(&fallback_container, &mut bb).expect("unreachable");
-        let try_end_ok = match self.resp {
-            None => true,
-            Some(resp) => resp.try_end(&bb, bb.len(), self.should_close_connection()),
-        };
-        if try_end_ok {
+        if self.method == Method::HEAD {
+            self.end_without_body(self.should_close_connection());
+            return;
+        }
+
+        let bb = DevErrorPage {
+            message,
+            cwd: bun_resolver::fs::FileSystem::get().top_level_dir(),
+            exceptions,
+            log: Some(log),
+        }
+        .render();
+        if resp.try_end(&bb, bb.len(), self.should_close_connection()) {
             drop(bb);
-            self.detach_response();
+            let _base_ref = self.detach_response();
             self.end_request_streaming_and_drain();
             self.finalize_without_deinit();
-            self.deref();
             return;
         }
 
         self.flags.set_has_marked_pending(true);
-        self.response_buf_owned = bb;
-
-        if let Some(resp) = self.resp {
-            // SAFETY: FFI handle
-            resp.on_writable(
-                |this, off, resp| Self::on_writable_complete_response_buffer(this, off, resp),
-                self,
-            );
-        }
-    }
-
-    pub fn render_response_buffer(&mut self) {
-        if let Some(resp) = self.resp {
-            // SAFETY: FFI handle
-            resp.on_writable(
-                |this, off, resp| Self::on_writable_response_buffer(this, off, resp),
-                self,
-            );
-        }
-    }
-
-    fn drain_response_buffer_and_metadata_corked(this: *mut Self) {
-        // SAFETY: this is the live RequestContext threaded through cork user-data.
-        unsafe { (*this).drain_response_buffer_and_metadata() };
+        self.response_buf_owned.set(bb);
+        resp.on_writable(
+            Self::on_writable_complete_response_buffer,
+            self.as_ctx_ptr(),
+        );
     }
 
     /// Drain a partial response buffer
-    pub fn drain_response_buffer_and_metadata(&mut self) {
-        if let Some(resp) = self.resp {
+    pub(crate) fn drain_response_buffer_and_metadata(&self) {
+        if let Some(resp) = self.resp.get() {
             self.render_metadata();
 
+            let mut buffer = self.response_buf_owned.replace(Vec::new());
             // SAFETY: FFI handle
-            resp.write(&self.response_buf_owned);
+            resp.write(&buffer);
+            buffer.clear();
+            self.response_buf_owned.set(buffer);
+        } else {
+            self.response_buf_owned.with_mut(|b| b.clear());
         }
-        self.response_buf_owned.clear();
     }
 
-    pub fn end(&mut self, data: &[u8], close_connection: bool) {
+    pub(crate) fn end(&self, data: &[u8], close_connection: bool) {
         ctx_log!("end");
-        if let Some(resp) = self.resp {
-            self.detach_response();
-            self.end_request_streaming_and_drain();
+        if let Some(resp) = self.resp.get() {
+            let _base_ref = self.detach_response();
+            self.reclaim_promise_cell();
             // SAFETY: FFI handle
             resp.end(data, close_connection);
-            // No early returns above; explicit deref instead of a scopeguard
-            // that would alias `&mut self` through a captured raw pointer.
-            self.deref();
+            // end_request_streaming_and_drain() must run after the last
+            // `resp` access: its drain_microtasks() can re-enter lsquic (H3)
+            // and free the stream out from under the local `resp` copy.
+            self.end_request_streaming_and_drain();
         }
     }
 
-    pub fn end_stream(&mut self, close_connection: bool) {
+    pub(crate) fn end_stream(&self, close_connection: bool) {
         ctx_log!("endStream");
-        if let Some(resp) = self.resp {
-            self.detach_response();
-            self.end_request_streaming_and_drain();
+        if let Some(resp) = self.resp.get() {
+            let _base_ref = self.detach_response();
+            self.reclaim_promise_cell();
             // This will send a terminating 0\r\n\r\n chunk to the client
             // We only want to do that if they're still expecting a body
             // We cannot call this function if the Content-Length header was previously set
             if resp.state().is_response_pending() {
                 resp.end_stream(close_connection);
             }
-            // No early returns above; explicit deref instead of a scopeguard
-            // that would alias `&mut self` through a captured raw pointer.
-            self.deref();
+            // end_request_streaming_and_drain() must run after the last
+            // `resp` access: its drain_microtasks() can re-enter lsquic (H3)
+            // and free the stream out from under the local `resp` copy.
+            self.end_request_streaming_and_drain();
         }
     }
 
-    pub fn end_without_body(&mut self, close_connection: bool) {
-        ctx_log!("endWithoutBody");
-        if let Some(resp) = self.resp {
-            self.detach_response();
+    /// `end_stream()` for a response the sink already ended
+    /// (`HTTPServerWritable::ended_response`), where `resp` must no longer be
+    /// dereferenced. `markDone()` already did what `detach_response()` would.
+    ///
+    /// HTTP/1 arrives from the stream's resolve/reject reaction, by then
+    /// uSockets may have freed or recycled the socket. HTTP/2 and HTTP/3
+    /// arrive from `on_abort`, which is the last call on a freed stream.
+    ///
+    /// An H2/H3 reaction must use `end_stream()` instead: its `resp` is still
+    /// alive, and `detach_response()` has to disarm the still-armed
+    /// `onAborted` before the context goes, or it fires on a freed pool slot.
+    pub(crate) fn end_already_responded_stream(&self) {
+        ctx_log!("endAlreadyRespondedStream");
+        // `resp` may be freed (see above); the sink resumed it at `ended_response = true`.
+        self.flags.set_request_body_paused(false);
+        if let Some((_, _base_ref)) = self.resp.take() {
+            self.flags.set_is_waiting_for_request_body(false);
+            self.flags.set_has_abort_handler(false);
+            self.request_body_buf.set(Vec::new());
+            self.reclaim_promise_cell();
             self.end_request_streaming_and_drain();
-            // SAFETY: FFI handle
+        }
+    }
+
+    pub(crate) fn end_without_body(&self, close_connection: bool) {
+        self.end_head(|resp| resp.end_without_body(close_connection));
+    }
+
+    /// Says "keep-alive", or a client can't tell it from the head of a body that a close ends.
+    fn end_head_without_length(&self) {
+        let close_connection = self.should_close_connection();
+        self.end_head(|resp| {
+            if !MUX && !close_connection && !resp.state().wrote_connection_header() {
+                resp.write_header(b"Connection", b"keep-alive");
+            }
             resp.end_without_body(close_connection);
-            // No early returns above; explicit deref instead of a scopeguard
-            // that would alias `&mut self` through a captured raw pointer.
-            self.deref();
+        });
+    }
+
+    fn end_head(&self, end: impl FnOnce(uws::AnyResponse)) {
+        ctx_log!("endWithoutBody");
+        if let Some(resp) = self.resp.get() {
+            let _base_ref = self.detach_response();
+            // uWS markDone() clears onAborted on end, so on_abort can never
+            // run for this request; this is the last chance to reclaim an
+            // outstanding claim (e.g. a 426 while the handler promise parks).
+            self.reclaim_promise_cell();
+            end(resp);
+            // This end can run uncorked (e.g. render_production_error from a
+            // rejection microtask), where no cork or parser gate runs the
+            // close check for Connection: close or a graceful-stop mark. The
+            // shim no-ops when the socket is corked (the cork wrapper's own
+            // gate runs later) or already closed.
+            resp.close_if_done_and_marked();
+            // end_request_streaming_and_drain() must run after the last
+            // `resp` access: its drain_microtasks() can re-enter lsquic (H3)
+            // and free the stream out from under the local `resp` copy.
+            self.end_request_streaming_and_drain();
         }
     }
 
-    pub fn force_close(&mut self) {
-        if let Some(resp) = self.resp {
-            self.detach_response();
-            self.end_request_streaming_and_drain();
+    /// Answers 500 with no body, for a request that was saved to run later and now never will.
+    /// A request that got an answer while it waited (a 413) has detached its response, so
+    /// nothing more is written to it.
+    pub(crate) fn end_with_internal_server_error(&self) {
+        if let Some(resp) = self.resp.get() {
+            self.flags.set_has_written_status(true);
+            resp.write_status(b"500 Internal Server Error");
+            resp.write_header_int(b"Content-Length", 0);
+        }
+        self.end_without_body(true);
+    }
+
+    /// For a natively piped body that has nobody left to take it.
+    fn unpipe(&self) {
+        if let Some(stream) = self.byte_stream.take() {
+            shim::byte_stream_unpipe(stream);
+        }
+    }
+
+    pub(crate) fn force_close(&self) {
+        if let Some(resp) = self.resp.get() {
+            let _base_ref = self.detach_response();
+            self.reclaim_promise_cell();
             // SAFETY: FFI handle
             resp.force_close();
-            // No early returns above; explicit deref instead of a scopeguard
-            // that would alias `&mut self` through a captured raw pointer.
-            self.deref();
+            // end_request_streaming_and_drain() must run after the last
+            // `resp` access: its drain_microtasks() can re-enter lsquic (H3)
+            // and free the stream out from under the local `resp` copy.
+            self.end_request_streaming_and_drain();
         }
     }
 
-    /// # Safety
-    /// `this` must be the live `RequestContext` user-data pointer registered with uWS.
-    pub(crate) fn on_writable_response_buffer(
-        this: *mut Self,
-        _write_offset: u64,
-        _resp: uws::AnyResponse,
-    ) -> bool {
-        ctx_log!("onWritableResponseBuffer");
-        // SAFETY: caller upholds the fn-level contract — `this` is the live
-        // `RequestContext` user-data pointer registered with uWS.
-        let this = unsafe { &mut *this };
-        debug_assert!(this.resp.is_some());
-        if this.is_aborted_or_ended() {
-            return false;
+    /// Closes a response whose body failed after the status line was committed.
+    /// Never the terminating chunk: it would make a truncated body look complete.
+    pub(crate) fn close_incomplete_stream(&self) {
+        if let Some(resp) = self.resp.get() {
+            if resp.state().is_response_pending() {
+                self.force_close();
+                return;
+            }
         }
-        this.end(b"", this.should_close_connection());
-        false
+        self.end_stream(self.should_close_connection());
     }
 
-    /// # Safety
-    /// `this` must be the live `RequestContext` user-data pointer registered with uWS.
-    pub(crate) fn on_writable_complete_response_buffer(
+    fn on_writable_complete_response_buffer(
         this: *mut Self,
         write_offset: u64,
         resp: uws::AnyResponse,
     ) -> bool {
         ctx_log!("onWritableCompleteResponseBuffer");
-        // SAFETY: caller upholds the fn-level contract — `this` is the live
-        // `RequestContext` user-data pointer registered with uWS.
-        let this = unsafe { &mut *this };
-        debug_assert!(this.resp.is_some());
+        let pinned = RequestContextRef::pin(this);
+        let this = pinned.ctx();
+        debug_assert!(this.resp.get().is_some());
         if this.is_aborted_or_ended() {
             return false;
         }
@@ -1211,186 +1271,174 @@ where
     }
 
     #[inline]
-    fn any_request(r: *mut Req<SSL_ENABLED, HTTP3>) -> uws::AnyRequest {
-        if HTTP3 {
+    fn any_request(r: *mut Req<SSL_ENABLED, MUX>) -> uws::AnyRequest {
+        if MUX {
             uws::AnyRequest::H3(r.cast::<bun_uws_sys::h3::Request>())
         } else {
             uws::AnyRequest::H1(r.cast::<bun_uws_sys::Request>())
         }
     }
 
-    #[inline]
-    fn req_method(r: *mut Req<SSL_ENABLED, HTTP3>) -> &'static [u8] {
-        // SAFETY: r is a live uWS/lsquic request handle for the duration of
-        // the request callback; both surfaces return request-owned slices.
-        unsafe {
-            if HTTP3 {
-                (*r.cast::<bun_uws_sys::h3::Request>()).method()
-            } else {
-                (*r.cast::<bun_uws_sys::Request>()).method()
-            }
-        }
-    }
-
-    pub fn create(
-        this: &mut core::mem::MaybeUninit<Self>,
-        server: *const ThisServer,
-        req: *mut Req<SSL_ENABLED, HTTP3>,
+    pub(crate) fn create(
+        slot: HiveSlot<'_, Self, REQUEST_CONTEXT_POOL_CAPACITY>,
+        server: &NewServer<SSL_ENABLED, DEBUG_MODE>,
+        req: *mut Req<SSL_ENABLED, MUX>,
         resp: uws::AnyResponse,
-        should_deinit_context: Option<DeferDeinitFlag>,
-        method: Option<Method>,
-    ) {
-        let resolved_method = method
-            .or_else(|| Method::which(Self::req_method(req)))
-            .unwrap_or(Method::GET);
-        // SAFETY: writing to MaybeUninit slot
-        unsafe {
-            this.as_mut_ptr().write(Self {
-                resp: Some(resp),
-                req: Some(req),
-                method: resolved_method,
-                server: NonNull::new(server.cast_mut()).map(bun_ptr::BackRef::from),
-                defer_deinit_until_callback_completes: should_deinit_context,
-                range: RangeRequest::raw_from_request(&Self::any_request(req)),
-                request_weakref: request::WeakRef::EMPTY,
-                signal: None,
-                cookies: None,
-                flags: Flags::<DEBUG_MODE>::default(),
-                upgrade_context: None,
-                response_jsvalue: JSValue::ZERO,
-                ref_count: 1,
-                response_weakref: response::WeakRef::EMPTY,
-                blob: AnyBlob::Blob(Blob::default()),
-                sendfile: SendfileContext::default(),
-                request_body_readable_stream_ref: readable_stream::Strong::default(),
-                request_body: None,
-                request_body_buf: Vec::new(),
-                request_body_content_len: 0,
-                request_body_streamed_len: 0,
-                sink: None,
-                byte_stream: None,
-                response_body_readable_stream_ref: readable_stream::Strong::default(),
-                pathname: BunString::empty(),
-                response_buf_owned: Vec::new(),
-                additional_on_abort: None,
-            });
-        }
+        method: Method,
+    ) -> NonNull<Self> {
+        let any_req = Self::any_request(req);
+        let range = RangeRequest::raw_from_request(&any_req);
+        let if_range = RangeRequest::if_range_from_request(&any_req, range);
+        let root = slot.addr().as_ptr();
+        // SAFETY: the first ref of the value written below. Adopting it does not read the slot.
+        let base_ref = unsafe { RefPtr::from_raw(root) };
+        let this = slot.write(Self {
+            root: Cell::new(root),
+            resp: AttachedResponse(JsCell::new(Some((resp, base_ref)))),
+            req: Cell::new(Some(req)),
+            method,
+            server: JsCell::new(Some(PendingRequest::new(bun_ptr::BackRef::new(server)))),
+            range,
+            if_range,
+            request_weakref: JsCell::new(request::WeakRef::EMPTY),
+            signal: JsCell::new(None),
+            cookies: JsCell::new(None),
+            flags: Flags::<DEBUG_MODE>::default(),
+            upgrade_context: Cell::new(UpgradeState::None),
+            response_root: ResponseRoot::default(),
+            ref_count: Cell::new(1),
+            pin_count: Cell::new(0),
+            dispatch_count: Cell::new(0),
+            response_weakref: JsCell::new(response::WeakRef::EMPTY),
+            blob: JsCell::new(AnyBlob::Blob(Blob::default())),
+            sendfile: Cell::new(SendfileContext::default()),
+            request_body_readable_stream_ref: JsCell::new(readable_stream::Strong::default()),
+            request_body: JsCell::new(None),
+            request_body_buf: JsCell::new(Vec::new()),
+            request_body_content_len: Cell::new(0),
+            sink: JsCell::new(None),
+            byte_stream: Cell::new(None),
+            response_body_readable_stream_ref: JsCell::new(readable_stream::Strong::default()),
+            pathname: JsCell::new(BunString::EMPTY),
+            response_buf_owned: JsCell::new(Vec::new()),
+            deferred_request: Cell::new(None),
+            deferred_error: JsCell::new(None),
+            promise_cell: Cell::new(JSValue::ZERO),
+        });
 
         ctx_log!("create<d> ({:p})<r>", this.as_ptr());
+        this
     }
 
-    /// # Safety
-    /// `this` must be the live `RequestContext` user-data pointer registered with uWS.
-    pub(crate) fn on_timeout(this: *mut Self, _resp: uws::AnyResponse) {
-        // SAFETY: caller upholds the fn-level contract — `this` is the live
-        // `RequestContext` user-data pointer registered with uWS.
-        let this = unsafe { &mut *this };
-        debug_assert!(this.resp.is_some());
-        debug_assert!(this.server.is_some());
-
-        let any_js_calls = core::cell::Cell::new(false);
-        // SAFETY: BACKREF, just asserted Some
-        let server = this.server();
-        let _ = server.vm();
-        let global_this = server.global_this();
-        // This is a task in the event loop.
-        // If we called into JavaScript, we must drain the microtask queue.
-        scopeguard::defer! {
-            if any_js_calls.get() {
-                VirtualMachine::get().as_mut().drain_microtasks();
-            }
-        }
-
-        if let Some(request) = this.request_weakref.get() {
-            if shim::iec_trigger(
-                &request.internal_event_callback,
-                request::EventType::Timeout,
-                global_this,
-            ) {
-                any_js_calls.set(true);
-            }
-        }
-    }
-
-    /// # Safety
-    /// `this` must be the live `RequestContext` user-data pointer registered with uWS.
-    pub(crate) fn on_abort(this: *mut Self, resp: uws::AnyResponse) {
-        ctx_log!("onAbort");
-        // SAFETY: caller upholds the fn-level contract — `this` is the live
-        // `RequestContext` user-data pointer registered with uWS.
-        let this = unsafe { &mut *this };
-        debug_assert!(this.resp.is_some());
-        // An HTTP/3 stream is destroyed once both sides FIN, so this also
-        // fires after a successful end(). HTTP/1 sockets persist for
-        // keep-alive, so the equivalent never happens there. Drop the
-        // pointer; everything else cleans up via the resolve/reject path.
-        if HTTP3 {
-            // SAFETY: FFI handle
-            if resp.has_responded() {
-                this.resp = None;
-                this.flags.set_has_abort_handler(false);
+    fn on_close(this: *mut Self, resp: uws::AnyResponse) {
+        let pinned = RequestContextRef::pin(this);
+        let ctx = pinned.ctx();
+        // The parser gives the body of a tunnel no last chunk: the close ends it.
+        // Over an open socket, uWS refuses the body or gives the connection up.
+        if !MUX
+            && ctx.flags.is_waiting_for_request_body()
+            && resp.is_connect_request()
+            && resp.is_closed()
+        {
+            Self::on_buffered_body_chunk(this, b"", true);
+            // Answered or released: nothing is left to abort.
+            if ctx.resp.get().is_none() || resp.has_responded() {
                 return;
             }
         }
+        Self::on_abort(this, resp);
+    }
+
+    fn on_abort(this: *mut Self, resp: uws::AnyResponse) {
+        ctx_log!("onAbort");
+        let pinned = RequestContextRef::pin(this);
+        let this = pinned.ctx();
+        debug_assert!(this.resp.get().is_some());
+        debug_assert!(this.server.get().is_some());
+        let server = this.server();
+        let vm = server.vm();
+        // Both arms below can reject a parked request-body read and drain.
+        // The held count keeps that drain from checkpointing mid-frame.
+        let _entered = vm.enter_event_loop_scope_without_checkpoint();
+        // An H2/H3 stream is destroyed once both sides finish, so this also
+        // fires after a successful end(); HTTP/1 keep-alive sockets never do.
+        // Only the sink ends a response without `detach_response()`, and its
+        // reaction does nothing once `resp` is gone, so end the request here.
+        if MUX {
+            // SAFETY: FFI handle
+            if resp.has_responded() {
+                // The sink can outlive this call; `resp` dies with the stream.
+                if let Some(sink) = this.sink_mut() {
+                    sink.res = None;
+                }
+                this.end_already_responded_stream();
+                return;
+            }
+        }
+        // uWS answers a body that outgrew `maxRequestBodySize` once this returns.
+        this.abort(if resp.state().is_request_body_too_large() {
+            jsc::CommonAbortReason::RequestBodyTooLarge
+        } else {
+            jsc::CommonAbortReason::ConnectionClosed
+        });
+    }
+
+    /// Tears down a request whose response can't complete. The caller pins `self` and holds an event loop scope.
+    #[inline(never)]
+    fn abort(&self, reason: jsc::CommonAbortReason) {
+        let this = self;
+        let server = this.server();
+        let vm = server.vm();
         debug_assert!(!this.flags.aborted());
-        debug_assert!(this.server.is_some());
         // mark request as aborted
         this.flags.set_aborted(true);
-        if let Some(abort) = this.additional_on_abort.take() {
-            (abort.cb)(abort.data.as_ptr());
-            abort.deref();
+        if let Some(deferred) = this.deferred_request.take() {
+            deferred.on_abort();
         }
 
-        this.detach_response();
+        let _base_ref = this.detach_response();
         let any_js_calls = core::cell::Cell::new(false);
-        // SAFETY: BACKREF, just asserted Some
-        let server = this.server();
-        let vm = std::ptr::from_ref::<VirtualMachine>(server.vm()).cast_mut();
         let global_this = server.global_this();
-        // Drop one ref on every exit path. Declared before the microtask drain
-        // so it runs *after* (LIFO) — matches Zig `defer this.deref()` ordered
-        // after `defer drainMicrotasks()`.
-        let _ref = RequestContextRef(std::ptr::from_mut::<Self>(this));
+        if reason == jsc::CommonAbortReason::RequestBodyTooLarge {
+            this.flags.set_request_body_refused(true);
+            fail_unread_oversized_body(this.request_body_mut(), global_this);
+            this.flags.set_has_written_status(true);
+        }
         // This is a task in the event loop.
         // If we called into JavaScript, we must drain the microtask queue.
         scopeguard::defer! {
             if any_js_calls.get() {
-                // SAFETY: vm is live for the request duration.
-                unsafe { (*vm).drain_microtasks() };
+                vm.drain_microtasks();
             }
         }
 
-        if let Some(request) = this.request_weakref.get() {
-            request.request_context = AnyRequestContext::NULL;
-            if shim::iec_trigger(
-                &request.internal_event_callback,
-                request::EventType::Abort,
-                global_this,
-            ) {
-                any_js_calls.set(true);
-            }
-            // we can already clean this strong refs
-            shim::iec_deinit(&request.internal_event_callback);
-            this.request_weakref.deref();
+        if let Some(request) = this.request() {
+            request.request_context.set(AnyRequestContext::NULL);
+            this.request_weakref.set(request::WeakRef::EMPTY);
         }
         // if signal is not aborted, abort the signal
-        if let Some(signal) = this.signal.take() {
-            if !shim::signal_aborted(signal) {
-                shim::signal_fire(
-                    signal,
-                    global_this,
-                    jsc::CommonAbortReason::ConnectionClosed,
-                );
-                any_js_calls.set(true);
-            }
-            shim::signal_release(signal);
+        if let Some(signal) = this.signal.take()
+            && !signal.aborted()
+        {
+            signal.signal(global_this, reason);
+            any_js_calls.set(true);
         }
 
         // if have sink, call onAborted on sink
-        if let Some(wrapper) = this.sink_mut() {
-            wrapper.sink.abort();
+        if let Some(sink) = this.sink.get() {
+            // The sink abort runs the stream's JS onClose through its signal.
+            any_js_calls.set(true);
+            // SAFETY: `sink` is the live sink allocated by do_render_stream.
+            // `abort` takes the raw pointer because the teardown it can
+            // re-enter frees the sink.
+            unsafe { ResponseStream::<SSL_ENABLED>::abort(sink.as_ptr(), reason) };
+            // Reject a parked request-body read while this abort still drains microtasks.
+            let _ = this.end_request_streaming();
+            this.reclaim_promise_cell();
             return;
         }
+
+        this.unpipe();
 
         // if we can, free the request now.
         if this.is_dead_request() {
@@ -1401,24 +1449,30 @@ where
                 any_js_calls.set(true);
             }
 
-            if let Some(response) = this.response_weakref.get() {
-                if let Some(stream) = shim::response_body_stream(response, global_this) {
+            if let Some(response) = this.response_mut() {
+                if let Some(stream) = shim::response_body_stream(response) {
                     let _keep = jsc::EnsureStillAlive(stream.value);
                     shim::response_detach_stream(response, global_this);
-                    stream.abort(global_this);
+                    crate::dispatch::fold(stream.abort(global_this));
                     any_js_calls.set(true);
                 }
             }
         }
+
+        // Reclaim only after the block above: the claim's ref must still
+        // count in `is_dead_request`, so a parked request-body read goes
+        // through `end_request_streaming` here and its rejection is drained.
+        this.reclaim_promise_cell();
     }
 
     // This function may be called multiple times
     // so it's important that we can safely do that
-    pub fn finalize_without_deinit(&mut self) {
+    pub(crate) fn finalize_without_deinit(&self) {
         ctx_log!("finalizeWithoutDeinit<d> ({:p})<r>", self);
-        self.blob.detach();
-        debug_assert!(self.server.is_some());
-        // SAFETY: BACKREF
+        // First: the stream holds no ref, so nothing below may reach `end_chunk` through it.
+        self.unpipe();
+        self.blob.with_mut(|b| b.detach());
+        debug_assert!(self.server.get().is_some());
         let global_this = self.server().global_this();
 
         #[cfg(debug_assertions)]
@@ -1430,38 +1484,32 @@ where
             self.flags.set_has_finalized(true);
         }
 
-        if !self.response_jsvalue.is_empty() {
-            ctx_log!("finalizeWithoutDeinit: response_jsvalue != .zero");
-            if self.flags.response_protected() {
-                self.response_jsvalue.unprotect();
-                self.flags.set_response_protected(false);
-            }
-            self.response_jsvalue = JSValue::ZERO;
-        }
-        self.response_weakref.deref();
+        // A stream pump that settles after this point finds no context
+        // (`reclaim_promise_cell`), so its `handle_*_stream` cleanup never
+        // runs: release the body's hold on the stream here.
+        release_body_stream(&self.response_weakref, global_this);
 
-        self.request_body_readable_stream_ref.deinit();
+        self.response_root.clear();
+        self.response_weakref.set(response::WeakRef::EMPTY);
+        self.deferred_error.set(None);
+
+        // The stream ref itself is errored and released by `end_request_streaming()` below.
+        self.detach_request_body_producer();
 
         // Releases the ref taken in `set_cookies` (via `CookieMapRef::drop`).
-        drop(self.cookies.take());
+        drop(self.cookies.replace(None));
 
-        if let Some(request) = self.request_weakref.get() {
-            request.request_context = AnyRequestContext::NULL;
-            // we can already clean this strong refs
-            shim::iec_deinit(&request.internal_event_callback);
-            self.request_weakref.deref();
+        if let Some(request) = self.request() {
+            request.request_context.set(AnyRequestContext::NULL);
+            self.request_weakref.set(request::WeakRef::EMPTY);
         }
 
         // if signal is not aborted, abort the signal
-        if let Some(signal) = self.signal.take() {
-            if self.flags.aborted() && !shim::signal_aborted(signal) {
-                shim::signal_fire(
-                    signal,
-                    global_this,
-                    jsc::CommonAbortReason::ConnectionClosed,
-                );
-            }
-            shim::signal_release(signal);
+        if let Some(signal) = self.signal.take()
+            && self.flags.aborted()
+            && !signal.aborted()
+        {
+            signal.signal(global_this, jsc::CommonAbortReason::ConnectionClosed);
         }
 
         // Case 1:
@@ -1474,30 +1522,20 @@ where
         // Stream was not consumed and the connection was aborted or ended
         let _ = self.end_request_streaming(); // TODO: properly propagate exception upwards
 
-        if let Some(stream) = self.byte_stream.take() {
-            ctx_log!("finalizeWithoutDeinit: stream != null");
-            shim::byte_stream_unpipe(stream);
-        }
+        self.response_body_readable_stream_ref
+            .set(readable_stream::Strong::Empty);
 
-        self.response_body_readable_stream_ref.deinit();
-
-        if !self.pathname.is_empty() {
-            self.pathname.deref();
-            self.pathname = BunString::empty();
-        }
+        self.pathname.set(BunString::EMPTY);
     }
 
     fn on_file_stream_complete(ctx: *mut c_void, _resp: uws::AnyResponse) {
-        // SAFETY: ctx is a *RequestContext registered with FileResponseStream
-        let this: &mut Self = unsafe { bun_ptr::callback_ctx::<Self>(ctx) };
-        this.detach_response();
+        let pinned = RequestContextRef::pin(ctx.cast::<Self>());
+        let this = pinned.ctx();
+        let _base_ref = this.detach_response();
         this.end_request_streaming_and_drain();
-        this.deref();
     }
 
     fn on_file_stream_abort(ctx: *mut c_void, resp: uws::AnyResponse) {
-        // Route through the real onAbort so flags.aborted, request.signal,
-        // and additional_on_abort fire exactly as they did pre-consolidation.
         Self::on_abort(ctx.cast::<Self>(), resp);
     }
 
@@ -1506,97 +1544,163 @@ where
         Self::on_file_stream_complete(ctx, resp);
     }
 
-    /// # Safety
-    /// `this` must be the live `RequestContext` user-data pointer registered with uWS.
-    pub(crate) fn on_writable_bytes(
+    /// Forward uWS's drain notification to the streaming response sink so it
+    /// can resend any `try_end` tail and signal the JS writer to resume.
+    ///
+    /// Registered once in `do_render_stream` (before assign_to_stream) for the
+    /// lifetime of the streaming response, so the sink itself never touches
+    /// uWS callback registration — it only tracks `has_backpressure`. uWS only
+    /// invokes the handler once its own send buffer has fully drained, so an
+    /// always-armed registration costs nothing on the no-backpressure path.
+    fn on_writable_response_stream(
         this: *mut Self,
         write_offset: u64,
-        resp: uws::AnyResponse,
+        _resp: uws::AnyResponse,
     ) -> bool {
+        ctx_log!("onWritableResponseStream({})", write_offset);
+        let pinned = RequestContextRef::pin(this);
+        let this = pinned.ctx();
+        if let Some(sink) = this.sink_mut() {
+            return sink.on_writable(write_offset, _resp);
+        }
+        true
+    }
+
+    fn on_writable_bytes(this: *mut Self, write_offset: u64, resp: uws::AnyResponse) -> bool {
         ctx_log!("onWritableBytes");
-        // SAFETY: caller upholds the fn-level contract — `this` is the live
-        // `RequestContext` user-data pointer registered with uWS.
-        let this = unsafe { &mut *this };
-        debug_assert!(this.resp.is_some());
+        let pinned = RequestContextRef::pin(this);
+        let this = pinned.ctx();
+        debug_assert!(this.resp.get().is_some());
         if this.is_aborted_or_ended() {
             return false;
         }
 
-        // Copy to stack memory to prevent aliasing issues in release builds
-        // PORT NOTE: AnyBlob is not Copy in Rust; reborrow through a raw ptr
-        // so the slice borrow doesn't conflict with `&mut self` below.
-        // SAFETY: `this.blob`'s backing bytes are owned by the context and
-        // outlive `send_writable_bytes_for_blob`; detaching the borrow lets
-        // `&mut *this` reborrow disjoint fields below without aliasing.
-        let bytes: &[u8] = unsafe { bun_ptr::detach_lifetime(this.blob.slice()) };
+        let bytes: &[u8] = this.blob.get().slice();
 
         let _ = this.send_writable_bytes_for_blob(bytes, write_offset, resp);
         true
     }
 
-    pub fn send_writable_bytes_for_blob(
-        &mut self,
+    pub(crate) fn send_writable_bytes_for_blob(
+        &self,
         bytes_: &[u8],
         write_offset_: u64,
         resp: uws::AnyResponse,
     ) -> bool {
-        debug_assert!(self.resp.is_some());
+        debug_assert!(self.resp.get().is_some());
         let write_offset: usize = write_offset_ as usize;
 
         let bytes = &bytes_[bytes_.len().min(write_offset)..];
         // SAFETY: FFI handle
         if resp.try_end(bytes, bytes_.len(), self.should_close_connection()) {
-            self.detach_response();
+            let _base_ref = self.detach_response();
             self.end_request_streaming_and_drain();
-            self.deref();
             true
         } else {
             self.flags.set_has_marked_pending(true);
             // SAFETY: FFI handle
-            resp.on_writable(
-                |this, off, resp| Self::on_writable_bytes(this, off, resp),
-                self,
-            );
+            resp.on_writable(Self::on_writable_bytes, self.as_ctx_ptr());
             true
         }
     }
 
-    pub fn send_writable_bytes_for_complete_response_buffer(
-        &mut self,
+    pub(crate) fn send_writable_bytes_for_complete_response_buffer(
+        &self,
         write_offset_: u64,
         resp: uws::AnyResponse,
     ) -> bool {
         let write_offset: usize = write_offset_ as usize;
-        debug_assert!(self.resp.is_some());
+        debug_assert!(self.resp.get().is_some());
 
-        // The bytes always come from `self.response_buf_owned`; reading them
-        // through `&mut self` here (instead of taking a `&[u8]` parameter that
-        // aliases the same Vec) avoids holding a live shared borrow of the
-        // buffer across the `clear()` below — which would be UB under
-        // Stacked Borrows even though the slice is not read after the clear.
         let close_connection = self.should_close_connection();
-        let total_len = self.response_buf_owned.len();
-        let bytes = &self.response_buf_owned[total_len.min(write_offset)..];
+        let buffer = self.response_buf_owned.replace(Vec::new());
+        let total_len = buffer.len();
+        let bytes = &buffer[total_len.min(write_offset)..];
         // SAFETY: FFI handle
         let done = resp.try_end(bytes, total_len, close_connection);
         if done {
-            self.response_buf_owned.clear();
-            self.detach_response();
+            drop(buffer);
+            let _base_ref = self.detach_response();
             self.end_request_streaming_and_drain();
-            self.deref();
         } else {
+            self.response_buf_owned.set(buffer);
             self.flags.set_has_marked_pending(true);
             // SAFETY: FFI handle
             resp.on_writable(
-                |this, off, resp| Self::on_writable_complete_response_buffer(this, off, resp),
-                self,
+                Self::on_writable_complete_response_buffer,
+                self.as_ctx_ptr(),
             );
         }
 
         true
     }
 
-    pub fn do_sendfile(&mut self, blob: Blob) {
+    /// Bun adds no validators here, so only the handler's `ETag` / `Last-Modified` can match.
+    fn if_range_matches_response(&self) -> bool {
+        let Some(if_range) = self.if_range.as_deref() else {
+            return true;
+        };
+        let Some(headers) = self.response_mut().and_then(|r| r.get_init_headers()) else {
+            return false;
+        };
+        let etag = headers
+            .fast_get(jsc::HTTPHeaderName::ETag)
+            .map(|v| v.to_utf8().into_owned());
+        let last_modified_ms = headers
+            .fast_get(jsc::HTTPHeaderName::LastModified)
+            .and_then(|v| crate::jsc_hooks::parse_http_date(v.to_utf8().slice()));
+        RangeRequest::if_range_matches(if_range, etag.as_deref(), last_modified_ms)
+    }
+
+    /// Returns the default status for a `Bun.file()` body that can't be opened.
+    fn file_open_error_status(&self, errno: bun_sys::E) -> u16 {
+        // `error()` returned this file, so the failure is the handler's fault.
+        if self.flags.has_called_error_handler() {
+            return 500;
+        }
+        match errno {
+            bun_sys::E::ENOENT
+            | bun_sys::E::ENOTDIR
+            | bun_sys::E::EISDIR
+            | bun_sys::E::ENAMETOOLONG => 404,
+            bun_sys::E::EACCES | bun_sys::E::EPERM => 403,
+            _ => 500,
+        }
+    }
+
+    /// Drops the failed file first, so `error()`'s Response doesn't get its Content-Type or filename.
+    fn fail_sendfile(&self, js_err: JSValue, status: u16) {
+        self.blob.with_mut(|b| b.detach());
+        self.run_error_handler_with_status_code(js_err, status);
+    }
+
+    #[optimize(size)]
+    fn render_range_not_satisfiable(&self, total: BlobSizeType) {
+        let resp = self.resp.get().expect("infallible: resp bound");
+        self.do_write_status(416);
+        if let Some(mut headers) = self
+            .response_mut()
+            .and_then(|response| response.swap_init_headers())
+        {
+            self.do_write_headers(&mut headers);
+        }
+        let mut buffer = [0u8; RangeRequest::CONTENT_RANGE_BUF];
+        resp.write_header(
+            b"content-range",
+            RangeRequest::format_content_range(
+                &mut buffer,
+                RangeRequest::Result::Unsatisfiable,
+                Some(total),
+            ),
+        );
+        resp.write_header(b"accept-ranges", b"bytes");
+        let close = resp.should_close_connection();
+        let _base_ref = self.detach_response();
+        resp.end(b"", close);
+        self.end_request_streaming_and_drain();
+    }
+
+    pub(crate) fn do_sendfile(&self, blob: Blob) {
         if self.is_aborted_or_ended() {
             return;
         }
@@ -1604,132 +1708,53 @@ where
             return;
         }
 
-        if self.resp.is_none() || self.server.is_none() {
-            return;
-        }
-        // SAFETY: BACKREF
         let global_this = self.server().global_this();
-        let resp = self.resp.expect("infallible: resp bound");
+        let resp = self.resp.get().expect("infallible: resp bound");
 
-        self.blob = AnyBlob::Blob(blob);
-        let crate::webcore::blob::store::Data::File(file) = &self.blob.store().unwrap().data else {
+        self.blob.set(AnyBlob::Blob(blob));
+        let blob_ref = self.blob.get();
+        let crate::webcore::blob::store::Data::File(file) = &blob_ref.store().unwrap().data else {
             unreachable!("do_sendfile called with non-file blob");
         };
-        let mut file_buf = PathBuffer::uninit();
-        let auto_close = !matches!(
-            file.pathlike,
-            crate::webcore::node_types::PathOrFileDescriptor::Fd(_)
-        );
-        let fd: bun_sys::Fd = if !auto_close {
-            file.pathlike.fd()
-        } else {
-            match bun_sys::open(
-                file.pathlike.path().slice_z(&mut file_buf),
-                bun_sys::O::RDONLY | bun_sys::O::NONBLOCK | bun_sys::O::CLOEXEC,
-                0,
-            ) {
-                bun_sys::Result::Ok(fd_) => fd_,
-                bun_sys::Result::Err(err) => {
-                    let js_err = err
-                        .with_path(file.pathlike.path().slice())
-                        .to_js(global_this);
-                    return self.run_error_handler(js_err);
-                }
+        let BodyFile {
+            fd,
+            opened,
+            file_type,
+            pollable,
+            is_regular,
+            size: stat_size,
+        } = match BodyFile::open(&file.pathlike, global_this) {
+            Ok(opened) => opened,
+            Err((js_err, errno)) => {
+                let status = errno.map_or(500, |errno| self.file_open_error_status(errno));
+                return self.fail_sendfile(js_err, status);
             }
         };
 
-        let stat: bun_sys::Stat = match bun_sys::fstat(fd) {
-            bun_sys::Result::Ok(s) => s,
-            bun_sys::Result::Err(err) => {
-                if auto_close {
-                    fd.close();
-                }
-                // TODO(port): Zig `withPathLike(file.pathlike)` also sets
-                // `.fd` for the Fd arm; `bun_sys::Error` only carries a path
-                // slice, so render the fd as bytes for the error path.
-                let js_err = match &file.pathlike {
-                    crate::webcore::node_types::PathOrFileDescriptor::Path(p) => {
-                        err.with_path(p.slice()).to_js(global_this)
-                    }
-                    crate::webcore::node_types::PathOrFileDescriptor::Fd(_) => {
-                        err.to_js(global_this)
-                    }
-                };
-                return self.run_error_handler(js_err);
-            }
-        };
-
-        let mode = stat.st_mode as bun_sys::Mode;
-        let is_regular = bun_sys::S::ISREG(mode);
-        let (file_type, pollable): (bun_io::FileType, bool) = 'brk: {
-            if bun_sys::S::ISFIFO(mode) || bun_sys::S::ISCHR(mode) {
-                break 'brk (bun_io::FileType::Pipe, true);
-            }
-            if bun_sys::S::ISSOCK(mode) {
-                break 'brk (bun_io::FileType::Socket, true);
-            }
-            if bun_sys::S::ISDIR(mode) {
-                if auto_close {
-                    fd.close();
-                }
-                // TODO(port): Zig `withPathLike(file.pathlike)` also sets `.fd`
-                // for the Fd arm; `bun_sys::Error::with_path` only carries a
-                // path slice, so the fd arm gets no path attached.
-                let path_bytes: &[u8] = match &file.pathlike {
-                    crate::webcore::node_types::PathOrFileDescriptor::Path(p) => p.slice(),
-                    crate::webcore::node_types::PathOrFileDescriptor::Fd(_) => b"",
-                };
-                let mut sys: jsc::SystemError = bun_sys::Error {
-                    errno: bun_sys::E::EISDIR as _,
-                    syscall: bun_sys::Tag::read,
-                    ..Default::default()
-                }
-                .with_path(path_bytes)
-                .to_system_error()
-                .into();
-                sys.message = BunString::static_("Cannot stream a directory as a response body");
-                return self.run_error_handler(sys.to_error_instance(global_this));
-            }
-            (bun_io::FileType::File, false)
-        };
-
-        let original_size = match &self.blob {
-            AnyBlob::Blob(b) => b.size.get(),
+        let (original_size, blob_offset) = match blob_ref {
+            AnyBlob::Blob(b) => (b.size.get(), b.offset.get()),
             _ => unreachable!(),
         };
-        let stat_size: BlobSizeType = BlobSizeType::try_from(stat.st_size.max(0)).unwrap();
-        if let AnyBlob::Blob(b) = &mut self.blob {
-            b.size.set(if is_regular {
-                stat_size
-            } else {
-                original_size.min(stat_size)
-            });
-        }
 
-        self.flags.set_needs_content_length(true);
-        let blob_offset = match &self.blob {
-            AnyBlob::Blob(b) => b.offset.get(),
-            _ => unreachable!(),
-        };
-        self.sendfile = SendfileContext {
+        self.flags.set_needs_content_length(is_regular);
+        let mut sendfile = SendfileContext {
             remain: blob_offset + original_size,
             offset: blob_offset,
             total: 0,
         };
-        if is_regular && auto_close {
-            self.flags.set_needs_content_range(
-                self.sendfile.remain.saturating_sub(self.sendfile.offset) != stat_size,
-            );
-        }
         if is_regular {
-            self.sendfile.offset = self.sendfile.offset.min(stat_size);
-            self.sendfile.remain = self
-                .sendfile
+            sendfile.offset = sendfile.offset.min(stat_size);
+            sendfile.remain = sendfile
                 .remain
-                .max(self.sendfile.offset)
+                .max(sendfile.offset)
                 .min(stat_size)
-                .saturating_sub(self.sendfile.offset);
+                .saturating_sub(sendfile.offset);
+            if opened.is_some() {
+                self.flags
+                    .set_needs_content_range(sendfile.remain != stat_size);
+            }
         }
+        self.sendfile.set(sendfile);
 
         // Honor an incoming Range: header for whole-file responses. We
         // don't compose Range with a user-supplied .slice() because the
@@ -1741,9 +1766,9 @@ where
         // `.slice(0, n)` blob has `n < stat_size`. Skip if the user
         // already set Content-Range or a non-200 status — they're
         // managing partial responses themselves.
-        let user_handles_range = if let Some(r) = self.response_weakref.get() {
+        let user_handles_range = if let Some(r) = self.response_mut() {
             r.status_code() != 200
-                || r.get_init_headers_mut()
+                || r.get_init_headers()
                     .map(|h| h.fast_has(jsc::HTTPHeaderName::ContentRange))
                     .unwrap_or(false)
         } else {
@@ -1758,66 +1783,57 @@ where
             && !user_handles_range
             && is_whole_file
             && self.range != RangeRequest::Raw::None
+            && self.if_range_matches_response()
         {
             match self.range.resolve(stat_size) {
                 RangeRequest::Result::None => {}
                 RangeRequest::Result::Satisfiable { start, end } => {
-                    self.sendfile.offset = BlobSizeType::try_from(start).unwrap();
-                    self.sendfile.remain = BlobSizeType::try_from(end - start + 1).unwrap();
-                    self.sendfile.total = stat_size;
+                    let mut sendfile = self.sendfile.get();
+                    sendfile.offset = BlobSizeType::try_from(start).unwrap();
+                    sendfile.remain = BlobSizeType::try_from(end - start + 1).unwrap();
+                    sendfile.total = stat_size;
+                    self.sendfile.set(sendfile);
                     self.flags.set_needs_content_range(true);
                 }
                 RangeRequest::Result::Unsatisfiable => {
-                    if auto_close {
-                        fd.close();
-                    }
-                    let mut crbuf = [0u8; RangeRequest::CONTENT_RANGE_BUF];
-                    self.do_write_status(416);
-                    if let Some(response) = self.response_weakref.get() {
-                        if let Some(mut headers_) = response.swap_init_headers() {
-                            self.do_write_headers(&mut headers_);
-                            // `HeadersRef` releases the +1 ref in Drop; do NOT
-                            // call `.deref()` explicitly (would double-free).
-                            drop(headers_);
-                        }
-                    }
-                    let cr = RangeRequest::format_content_range(
-                        &mut crbuf,
-                        RangeRequest::Result::Unsatisfiable,
-                        Some(stat_size),
-                    );
-                    resp.write_header(b"content-range", cr);
-                    resp.write_header(b"accept-ranges", b"bytes");
-                    let close = resp.should_close_connection();
-                    self.detach_response();
-                    self.end_request_streaming_and_drain();
-                    resp.end(b"", close);
-                    self.deref();
+                    drop(opened);
+                    self.render_range_not_satisfiable(stat_size);
                     return;
                 }
             }
         }
 
-        resp.run_corked_with_type(Self::render_metadata_corked, self);
+        resp.run_corked_with_type(Self::render_metadata, self);
 
-        if (is_regular && self.sendfile.remain == 0) || !self.method.has_body() {
-            if auto_close {
-                fd.close();
+        let sendfile = self.sendfile.get();
+        if (is_regular && sendfile.remain == 0) || !self.method.has_body() {
+            drop(opened);
+            if !is_regular {
+                // A pipe or a device has no length to report.
+                return self.end_head_without_length();
             }
             // SAFETY: FFI handle
             let close = resp.should_close_connection();
-            self.detach_response();
-            self.end_request_streaming_and_drain();
+            let _base_ref = self.detach_response();
             // SAFETY: FFI handle
             resp.end(b"", close);
-            self.deref();
+            self.end_request_streaming_and_drain();
+            return;
+        }
+
+        // A closed HTTP/1 socket takes no handler, so `FileResponseStream` would not hear of the close.
+        if !MUX && resp.is_closed() {
+            if is_regular {
+                let _base_ref = self.detach_response();
+                self.end_request_streaming_and_drain();
+            }
             return;
         }
 
         // FileResponseStream registers its own onAborted/onWritable with itself
-        // as userData. uWS keeps a single shared userData slot per response, so
-        // any later setAbortHandler()/onWritable() from this RequestContext would
-        // stomp it and hand FileResponseStream's callbacks a *RequestContext.
+        // as userData; any later setAbortHandler()/onWritable() from this
+        // RequestContext would replace them and FileResponseStream would never
+        // hear about the abort/drain it is driving.
         self.flags.set_has_sendfile_ctx(true);
         self.flags.set_has_abort_handler(true);
         self.flags.set_has_marked_pending(true);
@@ -1826,51 +1842,44 @@ where
             self.flags.set_is_waiting_for_request_body(false);
             resp.clear_on_data();
         }
-        if self.flags.has_timeout_handler() {
-            resp.clear_timeout();
-            self.flags.set_has_timeout_handler(false);
-        }
 
-        // SAFETY: BACKREF
         let server = self.server();
-        FileResponseStream::start(&file_response_stream::StartOptions {
-            fd,
-            auto_close,
+        FileResponseStream::start(file_response_stream::StartOptions {
+            fd: opened.map_or_else(|| file_response_stream::StreamFd::borrowed(fd), Into::into),
             resp,
             vm: bun_ptr::BackRef::new(server.vm()),
             file_type,
             pollable,
-            offset: self.sendfile.offset as u64,
+            offset: sendfile.offset as u64,
             length: if is_regular {
-                Some(self.sendfile.remain as u64)
+                Some(sendfile.remain as u64)
             } else {
                 None
             },
-            idle_timeout: server.config().idle_timeout,
-            ctx: std::ptr::from_mut::<Self>(self).cast::<c_void>(),
-            on_complete: Self::on_file_stream_complete,
-            on_abort: Some(Self::on_file_stream_abort),
-            on_error: Self::on_file_stream_error,
+            owner: file_response_stream::StreamOwner::Ctx {
+                ctx: self.as_ctx_ptr().cast::<c_void>(),
+                on_complete: Self::on_file_stream_complete,
+                on_abort: Some(Self::on_file_stream_abort),
+                on_error: Self::on_file_stream_error,
+            },
         });
     }
 
-    /// # Safety
-    /// `this` must be a `*mut RequestContext` previously registered as `lock.task`.
-    pub(crate) fn do_render_with_body_locked(this: *mut c_void, value: &mut Body::Value) {
-        // SAFETY: caller upholds the fn-level contract — `this` is the
-        // `*mut RequestContext` previously registered as `lock.task`.
-        Self::do_render_with_body(unsafe { bun_ptr::callback_ctx::<Self>(this) }, value, None);
+    fn do_render_with_body_locked(this: NonNull<c_void>, value: &mut Body::Value) {
+        // SAFETY: the +1 taken at the `on_receive_value` registration site.
+        let this = unsafe { RefPtr::from_raw(this.cast::<Self>().as_ptr()) };
+        this.do_render_with_body(std::ptr::from_mut(value), None);
     }
 
-    fn render_with_blob_from_body_value(&mut self) {
+    fn render_with_blob_from_body_value(&self) {
         if self.is_aborted_or_ended() {
             return;
         }
 
-        if self.blob.needs_to_read_file() {
+        if self.blob.get().needs_to_read_file() {
             if !self.flags.has_sendfile_ctx() {
                 if let AnyBlob::Blob(b) =
-                    core::mem::replace(&mut self.blob, AnyBlob::InternalBlob(Default::default()))
+                    self.blob.replace(AnyBlob::InternalBlob(Default::default()))
                 {
                     self.do_sendfile(b);
                 }
@@ -1881,154 +1890,180 @@ where
         self.do_render_blob();
     }
 
-    fn handle_first_stream_write(this: &mut Self) {
-        if !this.flags.has_written_status() {
-            this.render_metadata();
+    fn handle_first_stream_write(&self) {
+        if !self.flags.has_written_status() {
+            self.render_metadata();
         }
     }
 
     /// C-ABI thunk for `HTTPServerWritable::on_first_write` (`fn(?*anyopaque)`).
     fn handle_first_stream_write_thunk(ctx: Option<*mut c_void>) {
         let Some(ctx) = ctx else { return };
-        // SAFETY: ctx is the *mut Self stashed in `sink.ctx` by do_render_stream;
-        // the sink only fires this once before any concurrent borrow of `self`.
-        Self::handle_first_stream_write(unsafe { bun_ptr::callback_ctx::<Self>(ctx) });
+        // SAFETY: ctx is the `*mut Self` stashed in `sink.ctx` by
+        // do_render_stream; the sink (and so this context) is live for the
+        // synchronous write that fires this.
+        Self::handle_first_stream_write(unsafe { &*ctx.cast::<Self>() });
     }
 
-    /// Tear down a heap `ResponseStreamJSSink` allocated by `do_render_stream`.
-    /// Mirrors Zig `response_stream.detach(); response_stream.sink.destroy()` —
-    /// JSSink<T> is `repr(transparent)` so the inner-ptr free matches the
-    /// outer allocation.
-    fn destroy_sink(ptr: NonNull<ResponseStreamJSSink<SSL_ENABLED, HTTP3>>) {
-        // `ptr` was `heap::alloc`'d in do_render_stream and is being consumed
-        // exactly once here. `JSSink<T>` is repr(transparent), so the inner
-        // `HTTPServerWritable` shares the allocation Layout.
-        ResponseStream::<SSL_ENABLED, HTTP3>::destroy(
-            ptr.as_ptr().cast::<ResponseStream<SSL_ENABLED, HTTP3>>(),
-        );
+    /// `on_abort` ran from inside the user code `do_render_stream` invoked
+    /// (`server.stop(true)` in `pull()`): it aborted the sink, detached `resp`
+    /// and took over the base ref, leaving only the sink and stream to drop.
+    /// Keyed on `resp` being gone, not on `is_aborted_or_ended()`: a stop that
+    /// found the response already complete never reaches `on_abort`, and that
+    /// request still owns its ref, which the regular arms release.
+    fn discard_stream_after_abort(
+        &self,
+        stream: &WebCore::ReadableStream,
+        global_this: &JSGlobalObject,
+    ) {
+        stream_log!("aborted while attaching the stream");
+        let _readable_ref = self.response_body_readable_stream_ref.take();
+        if let Some(owned_sink) = self.sink.take() {
+            // SAFETY: `on_abort` has returned, so nothing else borrows the sink.
+            let sink = unsafe { &mut *owned_sink.as_ptr() };
+            sink.source.detach(global_this);
+            crate::dispatch::fold(stream.cancel(global_this));
+            sink.mark_done();
+            sink.on_first_write = None;
+            sink.finalize();
+        }
     }
 
-    fn do_render_stream(pair: *mut StreamPair<'_, ThisServer, SSL_ENABLED, DEBUG_MODE, HTTP3>) {
+    /// Sends the head after the pending microtasks ran, so a body that ends in them keeps `Content-Length`.
+    fn defer_head_commit(&self) {
+        let ctx = NonNull::new(self.as_ctx_ptr().cast::<c_void>());
+        let already_posted = self
+            .server()
+            .vm()
+            .event_loop()
+            .deferred_tasks
+            .post_task(ctx, Self::on_deferred_head_commit);
+        if !already_posted {
+            // Released by the task.
+            self.ref_();
+        }
+    }
+
+    extern "C" fn on_deferred_head_commit(ctx: *mut c_void) -> bool {
+        // SAFETY: the ref that `defer_head_commit` took.
+        let this = unsafe { RefPtr::from_raw(ctx.cast::<Self>()) };
+
+        // The response already ended, failed or was aborted.
+        let Some(resp) = this.resp.get() else {
+            return false;
+        };
+        // The stream already settled, and its teardown ends the response.
+        let Some(sink) = this.sink_mut() else {
+            return false;
+        };
+        if !sink.sends_head_itself() {
+            resp.commit_head();
+        }
+        false
+    }
+
+    /// Sends the whole head for a body that has no bytes yet.
+    fn render_committed_head_corked(&self) {
+        self.render_metadata();
+        if let Some(resp) = self.resp.get() {
+            resp.commit_head();
+        }
+    }
+
+    fn do_render_stream(pair: &StreamPair<'_, SSL_ENABLED, DEBUG_MODE, MUX>) {
         ctx_log!("doRenderStream");
-        // SAFETY: pair is a stack local threaded through cork user-data.
-        let pair = unsafe { &mut *pair };
-        // PORT NOTE: reshaped for borrowck — split the two fields up front so
-        // `this` and `stream` are independent borrows of `*pair`.
-        let this: &mut Self = &mut *pair.this;
-        let stream = &mut pair.stream;
-        debug_assert!(this.server.is_some());
-        // SAFETY: BACKREF
+        let this: &Self = pair.this;
+        let stream = &pair.stream;
+        debug_assert!(this.server.get().is_some());
         let global_this = this.server().global_this();
 
+        // Armed here, not in `to_async()`: `stop(true)` inside `pull()` must reach `on_abort`; see `end_already_responded_stream`.
+        this.set_abort_handler();
         if this.is_aborted_or_ended() {
-            stream.cancel(global_this);
-            this.response_body_readable_stream_ref.deinit();
+            // No reader yet: `cancel()` would skip the stream.
+            crate::dispatch::fold(stream.cancel_with_reason(global_this, JSValue::UNDEFINED));
+            this.response_body_readable_stream_ref
+                .set(readable_stream::Strong::Empty);
             return;
         }
-        let resp = this.resp.expect("infallible: resp bound");
+        let resp = this.resp.get().expect("infallible: resp bound");
 
         stream.value.ensure_still_alive();
 
-        // `HTTPServerWritable::res` stores the type-erased uws response handle;
-        // `any_res()` reconstructs the variant from the const generics.
-        let raw_res: *mut c_void = match resp {
-            uws::AnyResponse::SSL(p) => p.cast::<c_void>(),
-            uws::AnyResponse::TCP(p) => p.cast::<c_void>(),
-            uws::AnyResponse::H3(p) => p.cast::<c_void>(),
-        };
+        let sink = AliasableBox::new(ResponseStream::<SSL_ENABLED>::new(
+            resp,
+            Self::handle_first_stream_write_thunk,
+            this.as_ctx_ptr().cast::<c_void>(),
+            global_this,
+        ));
+        // SAFETY: just allocated, and `this.sink` only frees it.
+        let response_stream = unsafe { &mut *sink.as_ptr() };
+        this.sink.set(Some(sink));
 
-        let response_stream_box = Box::new(ResponseStreamJSSink::<SSL_ENABLED, HTTP3> {
-            sink: ResponseStream::<SSL_ENABLED, HTTP3> {
-                res: Some(raw_res),
-                buffer: Vec::<u8>::default(),
-                on_first_write: Some(Self::handle_first_stream_write_thunk),
-                ctx: Some(std::ptr::from_mut::<Self>(this).cast::<c_void>()),
-                global_this: Some(bun_ptr::BackRef::new(global_this)),
-                ..Default::default()
-            },
-        });
-        // PORT NOTE: reshaped for borrowck — own via raw ptr so `this.sink` and the
-        // local `response_stream` view can coexist with `&mut *this` calls below.
-        let response_stream_ptr = bun_core::heap::into_raw_nn(response_stream_box);
-        this.sink = Some(response_stream_ptr);
-        // SAFETY: just allocated; sole live mutable view (this.sink only stores the ptr).
-        let response_stream = unsafe { &mut *response_stream_ptr.as_ptr() };
-
-        response_stream.sink.signal = crate::webcore::sink::SinkSignal::<
-            ResponseStream<SSL_ENABLED, HTTP3>,
-        >::init(JSValue::ZERO);
-
-        // explicitly set it to a dead pointer
-        // we use this memory address to disable signals being sent
-        response_stream.sink.signal.clear();
-        debug_assert!(response_stream.sink.signal.is_dead());
         // we need to render metadata before assignToStream because the stream can call res.end
         // and this would auto write an 200 status
         if !this.flags.has_written_status() {
             this.render_metadata();
         }
 
+        resp.on_writable(Self::on_writable_response_stream, this.as_ctx_ptr());
+
         // We are already corked!
-        // `Option<NonNull<c_void>>` is layout-compatible with `*mut c_void` (niche).
-        let signal_ptr_slot = (&raw mut response_stream.sink.signal.ptr).cast::<*mut c_void>();
-        let assignment_result: JSValue =
-            ResponseStreamJSSink::<SSL_ENABLED, HTTP3>::assign_to_stream(
-                global_this,
-                stream.value,
-                &mut response_stream.sink,
-                signal_ptr_slot,
-            );
+        let assignment_result: JSValue = ReadableSinkController::assign_to_stream(
+            global_this,
+            stream.value,
+            NonNull::from(&mut *response_stream),
+        );
 
         assignment_result.ensure_still_alive();
 
-        // assert that it was updated
-        debug_assert!(!response_stream.sink.signal.is_dead());
+        // assignToStream stored the controller in `sink.source`; a sync-finished stream's
+        // controller may already have cleared it again as it detached (handled below).
 
-        #[cfg(debug_assertions)]
-        if resp.has_responded() {
-            stream_log!("responded");
+        let aborted = this.flags.aborted() || response_stream.is_aborted();
+        this.flags.set_aborted(aborted);
+
+        if this.resp.get().is_none() {
+            this.discard_stream_after_abort(stream, global_this);
+            return;
         }
 
-        let aborted = this.flags.aborted() || response_stream.sink.aborted;
-        this.flags.set_aborted(aborted);
+        // Checked before the thrown-error arm below: a sync `pull()` that ends
+        // the response and then throws has already put a complete body on the
+        // wire, so the throw must not end the response again. `handle_reject()`
+        // does nothing once the response has responded, which leaves the
+        // request looking unanswered: the handler tail
+        // (`should_render_missing()` in `respond`) then ends it a second time,
+        // writing a second chunked last-chunk.
+        if resp.has_responded() {
+            stream_log!("done");
+            response_stream.source.detach(global_this);
+            this.sink.set(None);
+            stream.done();
+            this.response_body_readable_stream_ref
+                .set(readable_stream::Strong::Empty);
+            this.end_stream(this.should_close_connection());
+            return;
+        }
 
         if let Some(err_value) = assignment_result.to_error() {
             stream_log!("returned an error");
-            ResponseStreamJSSink::<SSL_ENABLED, HTTP3>::detach(
-                &mut response_stream.sink.signal,
-                global_this,
-            );
-            this.sink = None;
-            Self::destroy_sink(response_stream_ptr);
-            return Self::handle_reject(this, err_value);
-        }
-
-        if resp.has_responded() {
-            stream_log!("done");
-            ResponseStreamJSSink::<SSL_ENABLED, HTTP3>::detach(
-                &mut response_stream.sink.signal,
-                global_this,
-            );
-            this.sink = None;
-            Self::destroy_sink(response_stream_ptr);
-            stream.done(global_this);
-            this.response_body_readable_stream_ref.deinit();
-            this.end_stream(this.should_close_connection());
-            return;
+            response_stream.source.detach(global_this);
+            this.sink.set(None);
+            return this.handle_reject(err_value);
         }
 
         // A fully-synchronous ReadableStream can drain through writeBytes
         // and reach endFromJS() inside assignToStream(). If tryEnd() then
         // hits transport backpressure (common on QUIC right after the
-        // HEADERS frame), the sink parks a pending_flush promise and
-        // registers onWritable, but assignToStream() itself returns
-        // undefined. Surface that promise here so the request waits for
-        // the drain instead of falling through to the cancel path below.
+        // HEADERS frame), the sink parks a pending_flush promise, but
+        // assignToStream() itself returns undefined. Surface that promise
+        // here so the request waits for the drain (the on_writable armed
+        // above resolves it) instead of falling through to the cancel path.
         let mut effective_result = assignment_result;
         if effective_result.is_empty_or_undefined_or_null() {
-            if let Some(flush) = response_stream.sink.pending_flush {
-                // S008: `JSPromise` is an `opaque_ffi!` ZST — safe `*const → &` deref.
-                effective_result = jsc::JSPromise::opaque_ref(flush).to_js();
+            if let Some(flush) = response_stream.pending_flush() {
+                effective_result = flush;
             }
         }
 
@@ -2037,26 +2072,50 @@ where
             // it returns a Promise when it goes through ReadableStreamDefaultReader
             if let Some(promise) = effective_result.as_any_promise() {
                 stream_log!("returned a promise");
-                this.drain_microtasks();
+                if this.drain_microtasks().is_err() {
+                    return;
+                }
+                // The drain ran user code too (same as right after assign_to_stream).
+                if this.resp.get().is_none() {
+                    this.discard_stream_after_abort(stream, global_this);
+                    return;
+                }
 
-                match promise.status() {
-                    jsc::js_promise::Status::Pending => {
+                // `MarkHandled` matters for the Rejected arm: the promise
+                // settled before any reaction was attached, so without the
+                // flag the VM would report it as an unhandled rejection even
+                // though handle_reject_stream consumes it here.
+                match promise.unwrap(global_this.vm(), jsc::PromiseUnwrapMode::MarkHandled) {
+                    jsc::PromiseResult::Pending => {
                         stream_log!("promise still Pending");
+                        // The sink now owns a raw `resp` pointer and the pump
+                        // promise holds a ref on this context. Marking pending
+                        // keeps `handle_reject` from ending the response out
+                        // from under the sink while the stream is in flight.
+                        this.flags.set_has_marked_pending(true);
                         if !this.flags.has_written_status() {
-                            response_stream.sink.on_first_write = None;
-                            response_stream.sink.ctx = None;
+                            response_stream.on_first_write = None;
+                            response_stream.ctx = None;
                             this.render_metadata();
                         }
 
+                        // The client gets the head now instead of with the first chunk.
+                        if !MUX {
+                            if this.is_async() {
+                                // `drain_microtasks()` above was a no-op, so the body's microtasks are still queued.
+                                this.defer_head_commit();
+                            } else if !response_stream.sends_head_itself() {
+                                resp.commit_head();
+                            }
+                        }
+
                         // TODO: should this timeout?
-                        let body_value = this.response_weakref.get().unwrap().get_body_value();
+                        let body_value = this.response_mut().unwrap().get_body_value();
                         *body_value = Body::Value::Locked(Body::PendingValue {
                             readable: readable_stream::Strong::init(*stream, global_this),
-                            global: std::ptr::from_ref(global_this),
-                            ..Default::default()
+                            ..Body::PendingValue::new(global_this)
                         });
-                        this.ref_();
-                        let cell = NativePromiseContext::create(global_this, this);
+                        let cell = this.create_promise_cell(global_this);
                         effective_result.then_with_value(
                             global_this,
                             cell,
@@ -2065,85 +2124,55 @@ where
                         ); // TODO: properly propagate exception upwards
                         // the response_stream should be GC'd
                     }
-                    jsc::js_promise::Status::Fulfilled => {
+                    jsc::PromiseResult::Fulfilled(_) => {
                         stream_log!("promise Fulfilled");
-                        let mut readable_ref =
-                            core::mem::take(&mut this.response_body_readable_stream_ref);
-                        // PORT NOTE: reshaped for borrowck — Zig `defer` runs
-                        // after handle_resolve_stream; emulate by running the
-                        // body first then the deferred cleanup.
-                        Self::handle_resolve_stream(this);
-                        stream.done(global_this);
-                        readable_ref.deinit();
+                        let _readable_ref = this.response_body_readable_stream_ref.take();
+                        this.handle_resolve_stream();
+                        stream.done();
                     }
-                    jsc::js_promise::Status::Rejected => {
+                    jsc::PromiseResult::Rejected(err) => {
                         stream_log!("promise Rejected");
-                        let mut readable_ref =
-                            core::mem::take(&mut this.response_body_readable_stream_ref);
-                        Self::handle_reject_stream(
-                            this,
-                            global_this,
-                            promise.result(global_this.vm()),
-                        );
-                        stream.cancel(global_this);
-                        readable_ref.deinit();
+                        // Consuming the rejection here is what keeps it out of
+                        // the unhandledRejection reporter, so surface it here.
+                        // DEBUG_MODE already reports it in handle_reject_stream.
+                        if !DEBUG_MODE
+                            && let Some(server) = this.try_server()
+                            && !err.is_empty_or_undefined_or_null()
+                        {
+                            server.vm().run_error_handler(err, None);
+                        }
+                        let _readable_ref = this.response_body_readable_stream_ref.take();
+                        this.handle_reject_stream(global_this, err);
+                        crate::dispatch::fold(stream.cancel(global_this));
                     }
                 }
                 return;
             } else {
                 // if is not a promise we treat it as Error
                 stream_log!("returned an error");
-                ResponseStreamJSSink::<SSL_ENABLED, HTTP3>::detach(
-                    &mut response_stream.sink.signal,
-                    global_this,
-                );
-                this.sink = None;
-                Self::destroy_sink(response_stream_ptr);
-                return Self::handle_reject(this, effective_result);
+                response_stream.source.detach(global_this);
+                this.sink.set(None);
+                return this.handle_reject(effective_result);
             }
         }
 
-        if this.is_aborted_or_ended() {
-            ResponseStreamJSSink::<SSL_ENABLED, HTTP3>::detach(
-                &mut response_stream.sink.signal,
-                global_this,
-            );
-            stream.cancel(global_this);
-            let mut readable_ref = core::mem::take(&mut this.response_body_readable_stream_ref);
+        let readable_ref = this.response_body_readable_stream_ref.take();
 
-            response_stream.sink.mark_done();
-            response_stream.sink.on_first_write = None;
-
-            response_stream.sink.finalize();
-            this.sink = None;
-            Self::destroy_sink(response_stream_ptr);
-            readable_ref.deinit();
-            return;
-        }
-        let mut readable_ref = core::mem::take(&mut this.response_body_readable_stream_ref);
-
-        let is_in_progress = response_stream.sink.has_backpressure
-            || !(response_stream.sink.wrote == 0 && response_stream.sink.buffer.len() == 0);
+        let is_in_progress = response_stream.has_backpressure
+            || !(response_stream.wrote == 0 && response_stream.buffer.len() == 0);
 
         if !stream.is_locked(global_this) && !is_in_progress {
-            // TODO: properly propagate exception upwards
-            if let Ok(Some(comparator)) =
-                WebCore::ReadableStream::from_js(stream.value, global_this)
-            {
+            if let Some(comparator) = WebCore::ReadableStream::from_js_direct(stream.value) {
                 if core::mem::discriminant(&comparator.ptr) == core::mem::discriminant(&stream.ptr)
                 {
                     stream_log!("is not locked");
-                    response_stream.sink.on_first_write = None;
-                    response_stream.sink.ctx = None;
-                    ResponseStreamJSSink::<SSL_ENABLED, HTTP3>::detach(
-                        &mut response_stream.sink.signal,
-                        global_this,
-                    );
-                    response_stream.sink.mark_done();
-                    response_stream.sink.finalize();
-                    this.sink = None;
-                    Self::destroy_sink(response_stream_ptr);
-                    readable_ref.deinit();
+                    response_stream.on_first_write = None;
+                    response_stream.ctx = None;
+                    response_stream.source.detach(global_this);
+                    response_stream.mark_done();
+                    response_stream.finalize();
+                    this.sink.set(None);
+                    drop(readable_ref);
                     this.render_missing();
                     return;
                 }
@@ -2151,319 +2180,312 @@ where
         }
 
         stream_log!("is in progress, but did not return a Promise. Finalizing request context");
-        response_stream.sink.on_first_write = None;
-        response_stream.sink.ctx = None;
-        ResponseStreamJSSink::<SSL_ENABLED, HTTP3>::detach(
-            &mut response_stream.sink.signal,
-            global_this,
-        );
-        stream.cancel(global_this);
-        response_stream.sink.mark_done();
-        response_stream.sink.finalize();
-        this.sink = None;
-        Self::destroy_sink(response_stream_ptr);
-        readable_ref.deinit();
+        response_stream.on_first_write = None;
+        response_stream.ctx = None;
+        response_stream.source.detach(global_this);
+        crate::dispatch::fold(stream.cancel(global_this));
+        response_stream.mark_done();
+        response_stream.finalize();
+        this.sink.set(None);
+        drop(readable_ref);
         this.render_missing();
     }
 
-    pub fn did_upgrade_web_socket(&self) -> bool {
-        self.upgrade_context
-            .map(|p| p as usize == usize::MAX)
-            .unwrap_or(false)
+    pub(crate) fn did_upgrade_web_socket(&self) -> bool {
+        matches!(self.upgrade_context.get(), UpgradeState::Upgraded)
+    }
+
+    /// An HTTP response has started on this connection, so `server.upgrade()` must now fail.
+    fn forbid_upgrade(&self) {
+        if let UpgradeState::Pending(_) = self.upgrade_context.get() {
+            self.upgrade_context.set(UpgradeState::None);
+        }
     }
 
     fn to_async_without_abort_handler(
-        &mut self,
-        req: *mut Req<SSL_ENABLED, HTTP3>,
-        request_object: &mut Request,
+        &self,
+        req: *mut Req<SSL_ENABLED, MUX>,
+        request_object: &Request,
     ) {
-        debug_assert!(self.server.is_some());
+        debug_assert!(self.server.get().is_some());
 
         // For HTTP/3, prepareJsRequestContextFor() already eagerly
         // populated url+headers (the lazy getRequest() path is H1-only),
         // so the guards below short-circuit and `req` is never read.
-        if !HTTP3 {
-            // `Req<SSL,H3>` is erased to `c_void`; for !HTTP3 the concrete
+        if !MUX {
+            // `Req<SSL,H3>` is erased to `c_void`; for !MUX the concrete
             // type is `uws::Request`, so the cast is nominal.
             request_object
                 .request_context
+                .get()
                 .set_request(req.cast::<uws::Request>());
         }
 
         if request_object.ensure_url().is_err() {
-            request_object.url.set(BunString::empty());
+            request_object.url.set(BunString::EMPTY);
         }
 
         // we have to clone the request headers here since they will soon belong to a different request
         if !request_object.has_fetch_headers() {
-            if !HTTP3 {
-                // `HeadersRef::create_from_uws` adopts the freshly-allocated +1 ref.
+            if !MUX {
                 request_object.set_fetch_headers(Some(response::HeadersRef::create_from_uws(req)));
             }
         }
 
         // This object dies after the stack frame is popped
         // so we have to clear it in here too
-        request_object.request_context.detach_request();
+        request_object.request_context.get().detach_request();
     }
 
-    pub fn to_async(&mut self, req: *mut Req<SSL_ENABLED, HTTP3>, request_object: &mut Request) {
+    pub(crate) fn to_async(&self, req: *mut Req<SSL_ENABLED, MUX>, request_object: &Request) {
         ctx_log!("toAsync");
         self.to_async_without_abort_handler(req, request_object);
         if DEBUG_MODE {
-            self.pathname = request_object.url.get().clone();
+            self.pathname.set(request_object.url.get().clone());
         }
         self.set_abort_handler();
     }
 
-    fn end_request_streaming_and_drain(&mut self) {
-        debug_assert!(self.server.is_some());
+    fn end_request_streaming_and_drain(&self) {
+        debug_assert!(self.server.get().is_some());
 
         if self.end_request_streaming().unwrap_or(true) {
             // TODO: properly propagate exception upwards
-            // SAFETY: BACKREF; see drain_microtasks() re: const→mut cast.
-            unsafe {
-                let vm = std::ptr::from_ref::<VirtualMachine>(self.server().vm()).cast_mut();
-                (*vm).drain_microtasks();
-            }
+            self.server().vm().drain_microtasks();
         }
     }
 
-    fn end_request_streaming(&mut self) -> JsResult<bool> {
-        debug_assert!(self.server.is_some());
+    /// Rejects reads of a request body that will never complete.
+    fn request_body_error(&self) -> Body::ValueError {
+        if self.flags.request_body_refused() {
+            return request_body_too_large();
+        }
+        Body::ValueError::AbortReason(jsc::CommonAbortReason::ConnectionClosed)
+    }
 
-        self.request_body_buf = Vec::new();
+    fn end_request_streaming(&self) -> JsResult<bool> {
+        debug_assert!(self.server.get().is_some());
 
-        // if we cannot, we have to reject pending promises
-        // first, we reject the request body promise
+        self.request_body_buf.set(Vec::new());
+
+        let mut any_js_calls = false;
+
+        // Reject a pending .text()/.json()/.blob()/... whose body never fully arrived.
         if let Some(body) = self.request_body_mut() {
-            // User called .blob(), .json(), text(), or .arrayBuffer() on the Request object
-            // but we received nothing or the connection was aborted
             if matches!(body, Body::Value::Locked(_)) {
-                // SAFETY: BACKREF
                 let global_this = self.server().global_this();
-                body.to_error_instance(
-                    Body::ValueError::AbortReason(jsc::CommonAbortReason::ConnectionClosed),
-                    global_this,
-                )?;
-                return Ok(true);
+                body.to_error_instance(self.request_body_error(), global_this)?;
+                any_js_calls = true;
             }
         }
-        Ok(false)
-    }
 
-    fn detach_response(&mut self) {
-        self.request_body_buf = Vec::new();
-
-        if let Some(resp) = self.resp.take() {
-            if self.flags.is_waiting_for_request_body() {
-                self.flags.set_is_waiting_for_request_body(false);
-                resp.clear_on_data();
-            }
-            if self.flags.has_abort_handler() {
-                resp.clear_aborted();
-                self.flags.set_has_abort_handler(false);
-            }
-            if self.flags.has_timeout_handler() {
-                resp.clear_timeout();
-                self.flags.set_has_timeout_handler(false);
+        // Nothing feeds our ByteStream from here on; after `req.clone()`/`textStream()` only this ref reaches it.
+        let strong = self
+            .request_body_readable_stream_ref
+            .replace(readable_stream::Strong::default());
+        if let Some(readable) = strong.get() {
+            readable.value.ensure_still_alive();
+            if let Some(bytes) = readable.ptr.bytes() {
+                bytes
+                    .parent_const()
+                    .producer
+                    .set(WebCore::streams::SourceHandle::None);
+                // False unless `to_error_instance` above reached this same stream through the body.
+                if !bytes.has_received_last_chunk.get() {
+                    let global_this = self.server().global_this();
+                    let mut err = self.request_body_error();
+                    bytes.on_data(WebCore::streams::Result::Err(
+                        err.to_stream_error(global_this),
+                    ));
+                    any_js_calls = true;
+                }
             }
         }
+
+        Ok(any_js_calls)
     }
 
-    pub fn is_aborted_or_ended(&self) -> bool {
+    #[must_use = "dropping it releases the base ref"]
+    pub(crate) fn detach_response(&self) -> Option<RefPtr<Self>> {
+        let (resp, base_ref) = self.resp.take()?;
+        self.request_body_buf.set(Vec::new());
+        // The sink writes through its own handle to the response.
+        if let Some(sink) = self.sink_mut() {
+            sink.revoke_response();
+        }
+        if self.flags.request_body_paused() {
+            self.flags.set_request_body_paused(false);
+            resp.resume();
+        }
+        if self.flags.is_waiting_for_request_body() {
+            self.flags.set_is_waiting_for_request_body(false);
+            resp.clear_on_data();
+        }
+        if self.flags.has_abort_handler() {
+            resp.clear_aborted();
+            self.flags.set_has_abort_handler(false);
+        }
+        Some(base_ref)
+    }
+
+    pub(crate) fn is_aborted_or_ended(&self) -> bool {
         // resp == null or aborted or server.stop(true)
-        self.resp.is_none()
+        self.resp.get().is_none()
             || self.flags.aborted()
-            || self.server.is_none()
-            // SAFETY: BACKREF, just checked Some
+            || self.server.get().is_none()
             || self.server().terminated()
     }
 
-    /// # Safety
-    /// `pair` must point to a live stack-local `HeaderResponseSizePair` threaded through cork user-data.
-    pub(crate) fn do_render_head_response_after_s3_size_resolved(
-        pair: *mut HeaderResponseSizePair<'_, ThisServer, SSL_ENABLED, DEBUG_MODE, HTTP3>,
-    ) {
-        // SAFETY: caller upholds the fn-level contract — `pair` points to a
-        // live stack-local `HeaderResponseSizePair` threaded through cork user-data.
-        let pair = unsafe { &mut *pair };
-        let this = &mut *pair.this;
-        this.render_metadata();
-
-        if let Some(resp) = this.resp {
-            // SAFETY: FFI handle
-            resp.write_header_int(b"content-length", pair.size as u64);
-        }
-        this.end_without_body(this.should_close_connection());
-        // `end_without_body` released the base ref; the caller
-        // (`on_s3_size_resolved`) releases the ref taken for the S3 stat.
-    }
-
-    /// `S3::client::stat` callback shape: `fn(S3StatResult, *mut c_void) -> JsTerminatedResult<()>`.
-    fn on_s3_size_resolved_thunk(
-        result: S3::simple_request::S3StatResult<'_>,
-        this: *mut c_void,
-    ) -> Result<(), jsc::JsTerminated> {
-        // SAFETY: this is the *mut Self registered with stat().
-        Self::on_s3_size_resolved(result, unsafe { bun_ptr::callback_ctx::<Self>(this) });
-        Ok(())
-    }
-
-    pub fn on_s3_size_resolved(result: S3::simple_request::S3StatResult<'_>, this: &mut Self) {
-        if let Some(resp) = this.resp {
-            let size = match result {
-                S3::simple_request::S3StatResult::Failure(_)
-                | S3::simple_request::S3StatResult::NotFound(_) => 0,
-                S3::simple_request::S3StatResult::Success(stat) => stat.size,
-            };
-            let mut pair = HeaderResponseSizePair { this, size };
-            resp.run_corked_with_type(
-                |p| Self::do_render_head_response_after_s3_size_resolved(p),
-                &raw mut pair,
-            );
-        }
-        // No early returns above; explicit deref instead of a scopeguard that
-        // would alias `&mut Self` through a captured raw pointer.
-        this.deref();
-    }
-
-    fn do_render_head_response(
-        pair: *mut HeaderResponsePair<'_, ThisServer, SSL_ENABLED, DEBUG_MODE, HTTP3>,
-    ) {
-        // SAFETY: pair is a stack local threaded through cork user-data.
-        let pair = unsafe { &mut *pair };
-        let this = &mut *pair.this;
-        let response = &mut *pair.response;
-        if this.resp.is_none() {
+    fn do_render_head_response(pair: &HeaderResponsePair<'_, SSL_ENABLED, DEBUG_MODE, MUX>) {
+        let this = pair.this;
+        let response = &pair.response;
+        if this.resp.get().is_none() {
             return;
         }
         // we will render the content-length header later manually so we set this to false
         this.flags.set_needs_content_length(false);
         // Always this.renderMetadata() before sending the content-length or transfer-encoding header so status is sent first
 
-        let resp = this.resp.expect("infallible: resp bound");
+        let resp = this.resp.get().expect("infallible: resp bound");
         this.set_response(response);
-        let Some(server) = this.server else {
+
+        // `render` drops the body for a null-body status on GET, so HEAD must
+        // not derive framing from that body (or the user headers) either
+        // (RFC 9110 §9.3.2): render the exact metadata+framing GET would.
+        if HTTPStatusText::is_null_body(response.status_code()) {
+            this.do_render_null_body_status_corked();
+            return;
+        }
+
+        let Some(server) = this.try_server() else {
             // server detached?
             this.render_metadata();
-            // SAFETY: FFI handle
-            resp.write_header_int(b"content-length", 0);
             this.end_without_body(this.should_close_connection());
             return;
         };
-        // SAFETY: BACKREF
         let global_this = server.global_this();
-        // `fast_get`/`fast_has` take `&mut self` (FFI shim), so use the `_mut`
-        // accessor — `get_fetch_headers()` and `get_init_headers()` alias the
-        // same `init.headers` field.
-        if let Some(headers) = response.get_init_headers_mut() {
-            // first respect the headers
-            if !HTTP3 {
-                if let Some(transfer_encoding) =
-                    headers.fast_get(jsc::HTTPHeaderName::TransferEncoding)
+
+        // GET strips the handler's Content-Length / Transfer-Encoding and frames
+        // from the body, so HEAD must too (RFC 9110 §9.3.2). Only a bodiless
+        // Response leaves those headers as what GET would have sent (#15355).
+        let body_decides_framing = !matches!(
+            response.get_body_value(),
+            Body::Value::Used | Body::Value::Null | Body::Value::Empty | Body::Value::Error(_)
+        );
+        if !body_decides_framing {
+            if let Some(headers) = response.get_init_headers() {
+                // first respect the headers
+                if !MUX
+                    && headers
+                        .fast_get(jsc::HTTPHeaderName::TransferEncoding)
+                        .is_some()
                 {
-                    // fastGet() borrows the header map's StringImpl; renderMetadata() ->
-                    // doWriteHeaders() calls fastRemove(.TransferEncoding) and derefs the
-                    // FetchHeaders, freeing that StringImpl before we write it. Clone so
-                    // the bytes outlive renderMetadata().
-                    let transfer_encoding_str = transfer_encoding.to_slice_clone();
                     this.render_metadata();
-                    resp.write_header(b"transfer-encoding", transfer_encoding_str.slice());
-                    this.end_without_body(this.should_close_connection());
+                    let close_connection = this.should_close_connection();
+                    this.end_head(|resp| resp.end_head_of_stream(close_connection));
                     return;
                 }
-            }
-            if let Some(content_length) = headers.fast_get(jsc::HTTPHeaderName::ContentLength) {
-                // Parse before renderMetadata(): doWriteHeaders() will fastRemove(.ContentLength)
-                // and deref the FetchHeaders, freeing the borrowed StringImpl.
-                let content_length_str = content_length.to_slice();
-                let len: usize = HTTP::parse_content_length(content_length_str.slice());
-                drop(content_length_str);
+                if let Some(content_length) = headers.fast_get(jsc::HTTPHeaderName::ContentLength) {
+                    // Parse before renderMetadata(), which derefs the FetchHeaders and frees the borrowed StringImpl.
+                    let content_length_str = content_length.to_utf8();
+                    let len = HTTP::parse_content_length_strict(content_length_str.slice());
+                    drop(content_length_str);
 
-                this.render_metadata();
-                // SAFETY: FFI handle
-                resp.write_header_int(b"content-length", len as u64);
-                this.end_without_body(this.should_close_connection());
-                return;
+                    // A value that is not a length is not forwarded.
+                    if let Some(len) = len {
+                        this.render_metadata();
+                        // SAFETY: FFI handle
+                        resp.write_header_int(b"content-length", len);
+                        this.end_without_body(this.should_close_connection());
+                        return;
+                    }
+                }
+                // Only a GET finds out how long the decoded body is.
+                if headers.body_facts().intersects(BodyFacts::DECODED) {
+                    this.render_metadata();
+                    let close_connection = this.should_close_connection();
+                    this.end_head(|resp| resp.end_head_of_stream(close_connection));
+                    return;
+                }
             }
         }
-        // not content-length or transfer-encoding so we need to respect the body
+        // the body decides the framing (or there is neither a body nor a
+        // handler-supplied Content-Length / Transfer-Encoding header)
         let body_value = response.get_body_value();
-        body_value.to_blob_if_possible();
         match body_value {
-            Body::Value::InternalBlob(_) | Body::Value::WTFStringImpl(_) => {
-                let mut blob = body_value.use_as_any_blob_allow_non_utf8_string();
-                let size = blob.size();
-                this.render_metadata();
-
-                if size == crate::webcore::blob::MAX_SIZE {
-                    resp.write_header_int(b"content-length", 0);
-                } else {
-                    resp.write_header_int(b"content-length", size as u64);
+            Body::Value::InternalBlob(_) | Body::Value::WTFStringImpl(_) | Body::Value::Blob(_) => {
+                // `render_metadata` reads Content-Type and the filename from `this.blob`. HEAD doesn't consume a Blob body.
+                this.blob.set(match body_value {
+                    Body::Value::Blob(blob) => AnyBlob::Blob(blob.dupe()),
+                    _ => body_value.use_as_any_blob_allow_non_utf8_string(),
+                });
+                // `do_sendfile` opens the file like GET does and ends a HEAD response after the headers.
+                if this.blob.get().needs_to_read_file() {
+                    this.render_with_blob_from_body_value();
+                    return;
                 }
-                this.end_without_body(this.should_close_connection());
-                blob.detach();
-            }
-
-            Body::Value::Blob(blob) => {
-                if shim::blob_is_s3(blob) {
-                    // we need to read the size asynchronously
-                    // in this case should always be a redirect so should not hit this path, but in case we change it in the future lets handle it
-                    this.ref_();
-
-                    let crate::webcore::blob::store::Data::S3(s3) =
-                        &blob.store.get().as_ref().unwrap().data
-                    else {
-                        unreachable!()
-                    };
-                    let credentials = s3.get_credentials();
-                    let path = s3.path();
-                    // `Transpiler::env_mut` is the safe accessor for the
-                    // process-singleton dotenv loader (set during init).
-                    let proxy_url = global_this
-                        .bun_vm()
-                        .as_mut()
-                        .transpiler
-                        .env_mut()
-                        .get_http_proxy(true, None, None)
-                        .map(|proxy| proxy.href);
-
-                    let _ = S3::client::stat(
-                        credentials,
-                        path,
-                        Self::on_s3_size_resolved_thunk,
-                        std::ptr::from_mut::<Self>(this).cast::<c_void>(),
-                        proxy_url,
-                        s3.request_payer,
-                    ); // TODO: properly propagate exception upwards
+                if this.range != RangeRequest::Raw::None && !this.honor_embedded_file_range() {
                     return;
                 }
                 this.render_metadata();
-
-                blob.resolve_size();
-                if blob.size.get() == crate::webcore::blob::MAX_SIZE {
-                    resp.write_header_int(b"content-length", 0);
-                } else {
-                    resp.write_header_int(b"content-length", blob.size.get() as u64);
-                }
+                // GET sends these bytes (`render_bytes`).
+                resp.write_header_int(b"content-length", this.blob.get().slice().len() as u64);
                 this.end_without_body(this.should_close_connection());
             }
             Body::Value::Locked(_) => {
                 this.render_metadata();
-                if !HTTP3 {
-                    // SAFETY: FFI handle
-                    resp.write_header(b"transfer-encoding", b"chunked");
+                // HEAD never transmits the body.
+                if let Some(response) = this.response_mut() {
+                    Self::cancel_unread_body(response, global_this);
                 }
-                this.end_without_body(this.should_close_connection());
+                let close_connection = this.should_close_connection();
+                this.end_head(|resp| resp.end_head_of_stream(close_connection));
             }
             Body::Value::Used | Body::Value::Null | Body::Value::Empty | Body::Value::Error(_) => {
+                // Only an empty body says what GET would send. RFC 9110 §8.6 forbids a
+                // Content-Length that differs from GET's, so the others send none.
+                let is_empty = matches!(body_value, Body::Value::Empty);
                 this.render_metadata();
+                if !is_empty {
+                    return this.end_head_without_length();
+                }
                 // SAFETY: FFI handle
                 resp.write_header_int(b"content-length", 0);
                 this.end_without_body(this.should_close_connection());
             }
         }
+    }
+
+    /// Drops the callback's result as for any aborted request; `set_abort_handler` delivers the missed close.
+    #[cold]
+    fn on_connection_closed_during_dispatch(
+        &self,
+        this: &NewServer<SSL_ENABLED, DEBUG_MODE>,
+        result: JSValue,
+    ) {
+        ctx_log!("connection closed during dispatch");
+        self.discard_handler_result(this.global_this(), result);
+        self.set_abort_handler();
+    }
+
+    /// Ends `dispatch` with what the handler returned. `Some`: the request goes on asynchronously.
+    pub(crate) fn respond(
+        dispatch: Dispatch<SSL_ENABLED, DEBUG_MODE, MUX>,
+        server: &NewServer<SSL_ENABLED, DEBUG_MODE>,
+        request_value: JSValue,
+        response_value: JSValue,
+    ) -> Option<bun_ptr::BackRef<Self>> {
+        dispatch.on_response(server, request_value, response_value);
+        if dispatch.flags.has_marked_complete() {
+            return None;
+        }
+        let ctx = dispatch.0;
+        drop(dispatch);
+        if ctx.should_render_missing() {
+            ctx.render_missing();
+            return None;
+        }
+        Some(ctx)
     }
 
     // Each HTTP request or TCP socket connection is effectively a "task".
@@ -2476,18 +2498,31 @@ where
     //
     // - If you return a Promise, we drain the microtask queue once
     // - If you return a streaming Response, we drain the microtask queue (possibly the 2nd time this task!)
-    pub fn on_response(
-        &mut self,
-        this: &ThisServer,
+    //
+    // Like a task, the handler and these drains run with the event loop entered
+    // (the dispatchers hold `enter_event_loop_scope_without_checkpoint`), so a
+    // callback the handler dispatches synchronously through `enter()`/`exit()`
+    // (`server.upgrade()` -> `open()`, `ws.close()` -> `close()`) does not
+    // drain in the middle of the handler.
+    fn on_response(
+        &self,
+        this: &NewServer<SSL_ENABLED, DEBUG_MODE>,
         request_value: JSValue,
         response_value: JSValue,
     ) {
         let ctx = self;
         request_value.ensure_still_alive();
-        response_value.ensure_still_alive();
-        ctx.drain_microtasks();
-
+        // For a promise, this also roots what it settled with.
+        let _keep = jsc::EnsureStillAlive(response_value);
+        if ctx.drain_microtasks().is_err() {
+            return;
+        }
         if ctx.is_aborted_or_ended() {
+            ctx.discard_handler_result(this.global_this(), response_value);
+            return;
+        }
+        if ctx.resp.get().is_some_and(|resp| resp.is_closed()) {
+            ctx.on_connection_closed_during_dispatch(this, response_value);
             return;
         }
         // if you return a Response object or a Promise<Response>
@@ -2495,6 +2530,7 @@ where
         // just ignore the Response object. It doesn't do anything.
         // it's better to do that than to throw an error
         if ctx.did_upgrade_web_socket() {
+            ctx.discard_handler_result(this.global_this(), response_value);
             return;
         }
 
@@ -2508,40 +2544,22 @@ where
             return;
         }
 
-        // SAFETY: sole `&mut Response` for this cell in scope;
-        // `response_value` is rooted via ensure_still_alive() / protect()
-        // below for the duration of the borrow.
-        if let Some(response) = unsafe { as_response(response_value) } {
-            ctx.response_jsvalue = response_value;
-            ctx.response_jsvalue.ensure_still_alive();
-            ctx.flags.set_response_protected(false);
+        if let Some(response) = Response::from_js(&response_value) {
+            if ctx.reject_unsendable_response(response.status_code()) {
+                return;
+            }
+            ctx.response_root.clear();
             if ctx.method == Method::HEAD {
-                if let Some(resp) = ctx.resp {
-                    let mut pair = HeaderResponsePair {
+                if let Some(resp) = ctx.resp.get() {
+                    let pair = HeaderResponsePair {
                         this: ctx,
                         response,
                     };
-                    resp.run_corked_with_type(Self::do_render_head_response, &raw mut pair);
+                    resp.run_corked_with_type(Self::do_render_head_response, &pair);
                 }
                 return;
             } else {
-                let body_value = response.get_body_value();
-                body_value.to_blob_if_possible();
-
-                match body_value {
-                    Body::Value::Blob(blob) => {
-                        if shim::blob_needs_to_read_file(blob) {
-                            response_value.protect();
-                            ctx.flags.set_response_protected(true);
-                        }
-                    }
-                    Body::Value::Locked(_) => {
-                        response_value.protect();
-                        ctx.flags.set_response_protected(true);
-                    }
-                    _ => {}
-                }
-                ctx.render(response);
+                ctx.protect_for_body_and_render(response);
             }
             return;
         }
@@ -2552,8 +2570,7 @@ where
             // If we immediately have the value available, we can skip the extra event loop tick
             match promise.unwrap(vm.global().vm(), jsc::PromiseUnwrapMode::MarkHandled) {
                 jsc::PromiseResult::Pending => {
-                    ctx.ref_();
-                    let cell = NativePromiseContext::create(this.global_this(), ctx);
+                    let cell = ctx.create_promise_cell(this.global_this());
                     response_value.then_with_value(
                         this.global_this(),
                         cell,
@@ -2575,260 +2592,279 @@ where
                         ctx.render_missing_invalid_response(fulfilled_value);
                         return;
                     }
-                    // SAFETY: sole `&mut Response` for this cell in scope;
-                    // `fulfilled_value` is rooted via ensure_still_alive() /
-                    // protect() below for the duration of the borrow.
-                    let Some(response) = (unsafe { as_response(fulfilled_value) }) else {
+                    let Some(response) = Response::from_js(&fulfilled_value) else {
                         ctx.render_missing_invalid_response(fulfilled_value);
                         return;
                     };
 
-                    ctx.response_jsvalue = fulfilled_value;
-                    ctx.response_jsvalue.ensure_still_alive();
-                    ctx.flags.set_response_protected(false);
+                    if ctx.reject_unsendable_response(response.status_code()) {
+                        return;
+                    }
+
+                    ctx.response_root.clear();
                     if ctx.method == Method::HEAD {
-                        if let Some(resp) = ctx.resp {
-                            let mut pair = HeaderResponsePair {
+                        if let Some(resp) = ctx.resp.get() {
+                            let pair = HeaderResponsePair {
                                 this: ctx,
                                 response,
                             };
-                            resp.run_corked_with_type(Self::do_render_head_response, &raw mut pair);
+                            resp.run_corked_with_type(Self::do_render_head_response, &pair);
                         }
                         return;
                     }
-                    let body_value = response.get_body_value();
-                    body_value.to_blob_if_possible();
-                    match body_value {
-                        Body::Value::Blob(blob) => {
-                            if shim::blob_needs_to_read_file(blob) {
-                                fulfilled_value.protect();
-                                ctx.flags.set_response_protected(true);
-                            }
-                        }
-                        Body::Value::Locked(_) => {
-                            fulfilled_value.protect();
-                            ctx.flags.set_response_protected(true);
-                        }
-                        _ => {}
-                    }
-                    ctx.render(response);
+                    ctx.protect_for_body_and_render(response);
                     return;
                 }
                 jsc::PromiseResult::Rejected(err) => {
-                    Self::handle_reject(ctx, err);
+                    ctx.handle_reject(err);
                     return;
                 }
             }
         }
+
+        // A truthy non-Response, non-Error, non-Promise value (object, string,
+        // number, ...). The async twin (`handle_resolve`) reports this via
+        // `render_missing_invalid_response`; do the same on the sync path.
+        ctx.render_missing_invalid_response(response_value);
     }
 
-    pub fn handle_resolve_stream(req: &mut Self) {
+    pub(crate) fn handle_resolve_stream(&self) {
         stream_log!("handleResolveStream");
 
-        let mut wrote_anything = false;
-        if let Some(wrapper) = req.sink_mut() {
-            let wrapper_ptr = req.sink.take().expect("infallible: sink_mut returned Some");
-            let aborted = req.flags.aborted() || wrapper.sink.aborted;
-            req.flags.set_aborted(aborted);
-            wrote_anything = wrapper.sink.wrote > 0;
-
-            wrapper.sink.finalize();
-            let sink_global = wrapper
-                .sink
-                .global_this
-                .expect("sink.global_this set in do_render_stream");
-            ResponseStreamJSSink::<SSL_ENABLED, HTTP3>::detach(
-                &mut wrapper.sink.signal,
-                &sink_global,
-            );
-            Self::destroy_sink(wrapper_ptr);
+        // endFromJS() can hit transport backpressure (common on QUIC right
+        // after the HEADERS frame) and park a pending_flush promise while
+        // onWritable drains the remaining bytes. Tearing the sink down now
+        // would discard those bytes and truncate the response, so wait for
+        // the flush to settle and re-enter. On abort, flushPromise() has
+        // already settled pending_flush, so this never waits on a dead
+        // socket.
+        if let Some(sink) = self.sink_mut() {
+            if !self.flags.aborted() && !sink.is_aborted() {
+                // Only defer when there is still a live response to drain the
+                // flush through: on_writable (which resolves the flush via
+                // flush_promise) is armed on `resp`. With no response the flush
+                // can never settle, so taking a ref and attaching here would
+                // leak the ref and hang the request; fall through to teardown.
+                if let Some(flush) = sink.pending_flush()
+                    && self.resp.get().is_some()
+                {
+                    stream_log!("handleResolveStream: waiting for pending flush");
+                    debug_assert!(self.server.get().is_some());
+                    let global_this = self.server().global_this();
+                    let cell = self.create_promise_cell(global_this);
+                    flush.then_with_value(
+                        global_this,
+                        cell,
+                        Self::ON_RESOLVE_STREAM,
+                        Self::ON_REJECT_STREAM,
+                    );
+                    return;
+                }
+            }
         }
 
-        debug_assert!(req.server.is_some());
-        // server is a BACKREF; `global_this()` returns a lifetime decoupled
-        // from `&req`, so it can be held across the `&mut req` reborrow below.
-        let global_this = req.server().global_this();
-        if let Some(resp) = req.response_weakref.get() {
-            if let Some(stream) = resp.get_body_readable_stream(global_this) {
-                stream.value.ensure_still_alive();
-                resp.detach_readable_stream(global_this);
-
-                stream.done(global_this);
+        let mut wrote_anything = false;
+        let mut ended_response = false;
+        if let Some(owned_sink) = self.sink.take() {
+            // SAFETY: the pump has settled, so nothing else borrows the sink.
+            let sink = unsafe { &mut *owned_sink.as_ptr() };
+            let aborted = self.flags.aborted() || sink.is_aborted();
+            self.flags.set_aborted(aborted);
+            wrote_anything = sink.wrote > 0;
+            ended_response = sink.ended_response;
+            if ended_response {
+                // `resp` may be freed; the sink already resumed it. Clear these
+                // before `detach()` below re-enters JS so any drain callback /
+                // `on_start_buffering` reached from there early-returns.
+                self.flags.set_request_body_paused(false);
+                self.detach_request_body_producer();
             }
 
+            sink.finalize();
+            sink.source.detach(&sink.global_this);
+        }
+
+        debug_assert!(self.server.get().is_some());
+        // server is a BACKREF; `global_this()` returns a lifetime decoupled
+        // from `&self`.
+        let global_this = self.server().global_this();
+        release_body_stream(&self.response_weakref, global_this);
+        if let Some(resp) = self.response_mut() {
+            // Unlike the reject path: used whatever it held, not only when `Locked`.
             *resp.get_body_value() = Body::Value::Used;
         }
 
-        if req.is_aborted_or_ended() {
+        if self.is_aborted_or_ended() {
+            // Still ours to release after a stop; see `end_already_responded_stream`.
+            if !MUX && ended_response {
+                self.end_already_responded_stream();
+            }
             return;
         }
 
         stream_log!("onResolve({})", wrote_anything);
-        if !req.flags.has_written_status() {
-            req.render_metadata();
+        // HTTP/1 only: the sink already fully ended the response, so `resp`
+        // can no longer be dereferenced (see `end_already_responded_stream`).
+        // H2/H3 keep the end_stream() path: their `resp` is still
+        // alive here and its still-armed onAborted must be disarmed.
+        if !MUX && ended_response {
+            self.end_already_responded_stream();
+            return;
         }
-        req.end_stream(req.should_close_connection());
+        if !self.flags.has_written_status() {
+            self.render_metadata();
+        }
+        self.end_stream(self.should_close_connection());
     }
 
-    // TODO(port): #[bun_jsc::host_fn] — see note on `on_resolve`.
-    pub fn on_resolve_stream(_global: &JSGlobalObject, callframe: &CallFrame) -> JsResult<JSValue> {
+    pub(crate) fn on_resolve_stream(
+        _: &mut JsScope<'_>,
+        _: JsLocal<'_>,
+        context: Option<RefPtr<Self>>,
+    ) {
         stream_log!("onResolveStream");
-        let args = callframe.arguments_old::<2>();
-        let Some(req) = NativePromiseContext::take::<Self>(args.ptr[args.len - 1]) else {
-            return Ok(JSValue::UNDEFINED);
+        let Some(req) = context else {
+            return;
         };
-        let _ref = RequestContextRef(std::ptr::from_mut::<Self>(req));
-        Self::handle_resolve_stream(req);
-        Ok(JSValue::UNDEFINED)
+        req.promise_cell.set(JSValue::ZERO);
+        req.handle_resolve_stream();
     }
 
-    // TODO(port): #[bun_jsc::host_fn] — see note on `on_resolve`.
-    pub fn on_reject_stream(
-        global_this: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
+    pub(crate) fn on_reject_stream(
+        cx: &mut JsScope<'_>,
+        err: JsLocal<'_>,
+        context: Option<RefPtr<Self>>,
+    ) {
         stream_log!("onRejectStream");
-        let args = callframe.arguments_old::<2>();
-        let Some(req) = NativePromiseContext::take::<Self>(args.ptr[args.len - 1]) else {
-            return Ok(JSValue::UNDEFINED);
+        let Some(req) = context else {
+            return;
         };
-        let err = args.ptr[0];
-        let _ref = RequestContextRef(std::ptr::from_mut::<Self>(req));
+        req.promise_cell.set(JSValue::ZERO);
 
-        Self::handle_reject_stream(req, global_this, err);
-        Ok(JSValue::UNDEFINED)
+        req.handle_reject_stream(cx.global(), err.to_js());
     }
 
-    pub fn handle_reject_stream(req: &mut Self, global_this: &JSGlobalObject, err: JSValue) {
+    #[optimize(size)]
+    pub(crate) fn handle_reject_stream(&self, global_this: &JSGlobalObject, err: JSValue) {
         stream_log!("handleRejectStream");
 
-        if let Some(wrapper) = req.sink_mut() {
-            let wrapper_ptr = req.sink.take().expect("infallible: sink_mut returned Some");
-            if let Some(prom) = wrapper.sink.pending_flush.take() {
-                // The promise value was protected when pending_flush was
-                // assigned (flushFromJS / endFromJS). Drop that root before
-                // abandoning the pointer, otherwise it leaks for the
-                // lifetime of the VM.
-                // S008: `JSPromise` is an `opaque_ffi!` ZST — safe deref.
-                bun_opaque::opaque_deref_mut(prom).to_js().unprotect();
+        let mut ended_response = false;
+        if let Some(owned_sink) = self.sink.take() {
+            // SAFETY: the pump has settled, so nothing else borrows the sink.
+            let sink = unsafe { &mut *owned_sink.as_ptr() };
+            ended_response = sink.ended_response;
+            if ended_response {
+                // `resp` may be freed; the sink already resumed it. Clear before JS below.
+                self.flags.set_request_body_paused(false);
+                self.detach_request_body_producer();
             }
-            wrapper.sink.done = true;
-            let aborted = req.flags.aborted() || wrapper.sink.aborted;
-            req.flags.set_aborted(aborted);
-            wrapper.sink.finalize();
-            let sink_global = wrapper
-                .sink
-                .global_this
-                .expect("sink.global_this set in do_render_stream");
-            ResponseStreamJSSink::<SSL_ENABLED, HTTP3>::detach(
-                &mut wrapper.sink.signal,
-                &sink_global,
-            );
-            Self::destroy_sink(wrapper_ptr);
+            // The body failed: a parked flush()/end() promise is abandoned, not resolved by the teardown below.
+            let _ = sink.take_pending_flush();
+            sink.set_done();
+            let aborted = self.flags.aborted() || sink.is_aborted();
+            self.flags.set_aborted(aborted);
+            sink.finalize();
+            sink.source.detach(&sink.global_this);
         }
 
-        if let Some(resp) = req.response_weakref.get() {
-            // PORT NOTE: Zig captures `bodyValue` ptr first then derefs after
-            // the stream calls; reordered here for borrowck (semantically
-            // identical — the Zig check reads through the pointer post-detach).
-            if let Some(stream) = resp.get_body_readable_stream(global_this) {
-                stream.value.ensure_still_alive();
-                resp.detach_readable_stream(global_this);
-                stream.done(global_this);
-            }
-
-            let body_value = resp.get_body_value();
-            if matches!(body_value, Body::Value::Locked(_)) {
-                *body_value = Body::Value::Used;
-            }
-        }
+        release_body_stream(&self.response_weakref, global_this);
 
         // aborted so call finalizeForAbort
-        if req.is_aborted_or_ended() {
+        if self.is_aborted_or_ended() {
+            // Still ours to release after a stop; see `end_already_responded_stream`.
+            if !MUX && ended_response {
+                self.end_already_responded_stream();
+            }
             return;
         }
 
         stream_log!("onReject()");
 
-        if !req.flags.has_written_status() {
-            req.render_metadata();
+        // `resp` must not be dereferenced once the sink has already ended the
+        // response (see `end_already_responded_stream`).
+        if !ended_response && !self.flags.has_written_status() {
+            self.render_metadata();
         }
 
-        if DEBUG_MODE {
-            if let Some(server) = req.server {
-                if !err.is_empty_or_undefined_or_null() {
-                    // SAFETY: BACKREF
-                    let server = &*server;
-                    let mut exception_list: jsc::ExceptionList = Vec::new();
-                    // SAFETY: see drain_microtasks() re: const→mut cast.
-                    unsafe {
-                        (*std::ptr::from_ref::<VirtualMachine>(server.vm()).cast_mut())
-                            .run_error_handler(err, Some(&mut exception_list));
-                    }
-                    let exception_list = jsc_exceptions_to_api(exception_list);
-
-                    if let Some(_dev_server) = server.dev_server() {
-                        // Render the error fallback HTML page like renderDefaultError does
-                        if !req.flags.has_written_status() {
-                            req.flags.set_has_written_status(true);
-                            if let Some(resp) = req.resp {
-                                resp.write_status(b"500 Internal Server Error");
-                                resp.write_header(
-                                    b"content-type",
-                                    &bun_http_types::MimeType::HTML.value,
-                                );
-                            }
-                        }
-
-                        // Create error message for the stream rejection
-                        let cwd = bun_resolver::fs::FileSystem::get().top_level_dir;
-                        let fallback_container = Box::new(Api::FallbackMessageContainer {
-                            message: Some(
-                                b"Stream error during server-side rendering"
-                                    .to_vec()
-                                    .into_boxed_slice(),
-                            ),
-                            router: None,
-                            reason: Some(Api::FallbackStep::fetch_event_handler),
-                            cwd: Some(cwd.to_vec().into_boxed_slice()),
-                            problems: Some(Api::Problems {
-                                code: 500,
-                                name: b"StreamError".to_vec().into_boxed_slice(),
-                                exceptions: exception_list,
-                                build: Api::Log::default(),
-                            }),
-                        });
-
-                        let mut bb: Vec<u8> = Vec::new();
-
-                        Fallback::render_backend(&fallback_container, &mut bb)
-                            .expect("unreachable");
-
-                        if let Some(resp) = req.resp {
-                            // SAFETY: FFI handle
-                            resp.write(&bb);
-                        }
-
-                        req.end_stream(req.should_close_connection());
-                        return;
-                    }
-                }
-            }
+        // Production mode keeps this asynchronous JS path quiet.
+        if DEBUG_MODE && self.report_committed_body_error(err, !ended_response) {
+            return;
         }
-        req.end_stream(req.should_close_connection());
+        // HTTP/1 only: the sink already fully ended the response, so `resp`
+        // can no longer be dereferenced (see `end_already_responded_stream`).
+        // H2/H3 keep the end_stream() path: their `resp` is still alive here
+        // and its still-armed onAborted must be disarmed.
+        if !MUX && ended_response {
+            self.end_already_responded_stream();
+            return;
+        }
+        self.close_incomplete_stream();
     }
 
-    pub fn do_render_with_body(
-        this: &mut Self,
-        value: &mut Body::Value,
+    /// Reports a body failure that arrived after the status line was
+    /// committed. Under a bake dev server the error page ends the response:
+    /// returns `true`, and `resp` must not be touched again.
+    fn report_committed_body_error(&self, err: JSValue, resp_writable: bool) -> bool {
+        if err.is_empty_or_undefined_or_null() {
+            return false;
+        }
+        let server = self.server();
+        if !DEBUG_MODE || !resp_writable || server.dev_server().is_none() {
+            server.vm().run_error_handler(err, None);
+            return false;
+        }
+
+        let mut exception_list: jsc::ExceptionList = Vec::new();
+        server
+            .vm()
+            .run_error_handler(err, Some(&mut exception_list));
+
+        let bb = DevErrorPage {
+            message: b"Stream error during server-side rendering",
+            cwd: bun_resolver::fs::FileSystem::get().top_level_dir(),
+            exceptions: &exception_list,
+            log: None,
+        }
+        .render();
+
+        if let Some(resp) = self.resp.get() {
+            // SAFETY: FFI handle
+            resp.write(&bb);
+        }
+
+        self.end_stream(self.should_close_connection());
+        true
+    }
+
+    #[cold]
+    fn refuse_used_body(&self) {
+        let js_err = self
+            .server()
+            .global_this()
+            .err(
+                jsc::ErrorCode::BODY_ALREADY_USED,
+                format_args!(
+                    "Response body already used. A Response body can only be sent once; create a new Response for each request."
+                ),
+            )
+            .to_js();
+        self.run_error_handler(js_err);
+    }
+
+    pub(crate) fn do_render_with_body(
+        &self,
+        value: *mut Body::Value,
         owned_readable: Option<WebCore::ReadableStream>,
     ) {
-        this.drain_microtasks();
+        // SAFETY: `value` is the live body slot of the response being rendered.
+        let value = unsafe { &mut *value };
+        let this = self;
+        if this.drain_microtasks().is_err() {
+            return;
+        }
 
-        // If a ReadableStream can trivially be converted to a Blob, do so.
-        // If it's a WTFStringImpl and it cannot be used as a UTF-8 string, convert it to a Blob.
-        value.to_blob_if_possible();
-        // SAFETY: BACKREF
+        // A stream whose source finished in those microtasks is sent as bytes, with a Content-Length.
+        value.lift_unread_stream();
         let global_this = this.server().global_this();
         match value {
             Body::Value::Error(err_ref) => {
@@ -2840,10 +2876,19 @@ where
                 this.run_error_handler(js_err);
                 return;
             }
-            // .InlineBlob,
+            // The handler returned a Response whose body was already used,
+            // usually the same Response object returned for a second request.
+            // A disturbed body is an error, not a silent empty 200.
+            Body::Value::Used => {
+                if this.is_aborted_or_ended() {
+                    return;
+                }
+                this.refuse_used_body();
+                return;
+            }
             Body::Value::WTFStringImpl(_) | Body::Value::InternalBlob(_) | Body::Value::Blob(_) => {
                 // toBlobIfPossible checks for WTFString needing a conversion.
-                this.blob = value.use_as_any_blob_allow_non_utf8_string();
+                this.blob.set(value.use_as_any_blob_allow_non_utf8_string());
                 this.render_with_blob_from_body_value();
                 return;
             }
@@ -2852,18 +2897,17 @@ where
                     return;
                 }
                 let readable_stream: Option<WebCore::ReadableStream> = 'brk: {
-                    if let Some(stream) = lock.readable.get(global_this) {
+                    if let Some(stream) = lock.readable.get() {
                         // we hold the stream alive until we're done with it
-                        // PORT NOTE: Zig `= lock.readable` is a bitwise struct copy (no
-                        // dtor); Rust `Strong` is move-only — take() transfers ownership.
-                        this.response_body_readable_stream_ref =
-                            core::mem::take(&mut lock.readable);
+                        // NOTE: `Strong` is move-only — take() transfers ownership.
+                        this.response_body_readable_stream_ref
+                            .set(core::mem::take(&mut lock.readable));
                         break 'brk Some(stream);
                     }
                     if let Some(stream) = owned_readable {
                         // response owns the stream, so we hold a strong reference to it
-                        this.response_body_readable_stream_ref =
-                            readable_stream::Strong::init(stream, global_this);
+                        this.response_body_readable_stream_ref
+                            .set(readable_stream::Strong::init(stream, global_this));
                         break 'brk Some(stream);
                     }
                     None
@@ -2882,15 +2926,34 @@ where
                             ),
                             ..Default::default()
                         };
-                        stream.value.unprotect();
+                        // The stream belongs to its reader, so teardown must not find it and end it.
+                        if let Some(response) = this.response_mut() {
+                            response.detach_readable_stream(global_this);
+                        }
                         let js_err = err.to_error_instance(global_this);
                         this.run_error_handler(js_err);
                         return;
                     }
 
-                    match stream.ptr {
+                    // A source that something has started feeds the stream's queue, so the stream is read like one script made.
+                    let source = match stream.ptr {
+                        readable_stream::Source::Bytes(_)
+                            if !stream.try_lock_native(global_this) =>
+                        {
+                            // The source failed before a byte of the body was sent, so error() can still answer.
+                            let failure = stream.ptr.bytes().and_then(|b| b.take_pending_error());
+                            if let Some(err) = failure {
+                                this.run_error_handler(err.to_js(global_this));
+                                return;
+                            }
+                            readable_stream::Source::JavaScript
+                        }
+                        source => source,
+                    };
+                    match source {
                         readable_stream::Source::Invalid => {
-                            this.response_body_readable_stream_ref.deinit();
+                            this.response_body_readable_stream_ref
+                                .set(readable_stream::Strong::Empty);
                             // Stream is invalid, render empty body
                             this.do_render_blob();
                             return;
@@ -2899,88 +2962,120 @@ where
                         readable_stream::Source::Blob(_)
                         | readable_stream::Source::File(_)
                         // These are the common scenario:
-                        | readable_stream::Source::JavaScript
-                        | readable_stream::Source::Direct => {
-                            if let Some(resp) = this.resp {
-                                let mut pair = StreamPair { stream, this };
-                                resp.run_corked_with_type(Self::do_render_stream, &raw mut pair);
+                        | readable_stream::Source::JavaScript => {
+                            if let Some(resp) = this.resp.get() {
+                                let pair = StreamPair { stream, this };
+                                resp.run_corked_with_type(Self::do_render_stream, &pair);
                             }
                             return;
                         }
 
                         readable_stream::Source::Bytes(byte_stream_ptr) => {
-                            // BACKREF: `Source::Bytes` stores a live non-null
-                            // `*mut ByteStream` (the JS wrapper's `m_ctx` heap
-                            // payload, kept alive by `stream`). R-2: all touched
-                            // ByteStream methods/fields are `&self`/interior-mutable.
+                            // BACKREF: `stream` keeps its `ByteStream` alive.
                             let byte_stream_nn = NonNull::new(byte_stream_ptr)
                                 .expect("Source::Bytes payload is non-null");
                             let byte_stream = bun_ptr::BackRef::from(byte_stream_nn);
-                            debug_assert!(byte_stream.pipe.get().ctx.is_none());
-                            debug_assert!(this.byte_stream.is_none());
-                            if this.resp.is_none() {
+                            debug_assert!(byte_stream.sink.get().is_none());
+                            debug_assert!(this.byte_stream.get().is_none());
+                            if this.resp.get().is_none() {
                                 // we don't have a response, so we can discard the stream
-                                stream.done(global_this);
-                                this.response_body_readable_stream_ref.deinit();
+                                stream.done();
+                                this.response_body_readable_stream_ref
+                                    .set(readable_stream::Strong::Empty);
                                 return;
                             }
-                            let resp = this.resp.expect("infallible: resp bound");
+                            let resp = this.resp.get().expect("infallible: resp bound");
                             // If we've received the complete body by the time this function is called
                             // we can avoid streaming it and just send it all at once.
-                            if byte_stream.has_received_last_chunk.get() {
-                                let mut byte_list = byte_stream.drain();
-                                this.blob = AnyBlob::from_array_list(
-                                    byte_list.move_to_list_managed(),
-                                );
-                                this.response_body_readable_stream_ref.deinit();
+                            // (A stored error goes through the attach path below instead.)
+                            if byte_stream.has_received_last_chunk.get()
+                                && !byte_stream.has_pending_error()
+                            {
+                                this.blob
+                                    .set(AnyBlob::from_owned_slice(byte_stream.drain()));
+                                this.response_body_readable_stream_ref
+                                    .set(readable_stream::Strong::Empty);
                                 this.do_render_blob();
                                 return;
                             }
-                            this.ref_();
-                            byte_stream.pipe.set(WebCore::Wrap::<Self>::init(this));
-                            // Deinit the old Strong reference before creating a new one
-                            // to avoid leaking the Strong.Impl memory
-                            this.response_body_readable_stream_ref.deinit();
-                            this.response_body_readable_stream_ref =
-                                readable_stream::Strong::init(stream, global_this);
+                            // Same as do_render_stream's Pending branch: the
+                            // body is in flight, so `handle_reject` must not
+                            // fall through to render_missing() and end it.
+                            this.flags.set_has_marked_pending(true);
+                            byte_stream.sink.set(WebCore::SinkHandle::ServerResponse(
+                                AnyRequestContext::init(this.as_ctx_ptr()),
+                            ));
+                            byte_stream.signal_consumer_attached();
+                            this.response_body_readable_stream_ref
+                                .set(readable_stream::Strong::init(stream, global_this));
 
-                            this.byte_stream = Some(byte_stream_nn);
-                            let mut response_buf = byte_stream.drain();
-                            this.response_buf_owned = response_buf.move_to_list();
+                            this.byte_stream.set(Some(byte_stream_nn));
+                            let buffer = byte_stream.take_buffer();
+                            let has_body_bytes = !buffer.is_empty();
+                            this.response_buf_owned.set(buffer);
 
                             // we don't set size here because even if we have a hint
                             // uWebSockets won't let us partially write streaming content
-                            this.blob.detach();
+                            this.blob.with_mut(|b| b.detach());
 
                             // if we've received metadata and part of the body, send everything we can and drain
-                            if !this.response_buf_owned.is_empty() {
+                            if has_body_bytes {
                                 resp.run_corked_with_type(
-                                    Self::drain_response_buffer_and_metadata_corked,
+                                    Self::drain_response_buffer_and_metadata,
                                     this,
                                 );
+                            } else if byte_stream.has_pending_error()
+                                || matches!(
+                                    byte_stream.parent_const().producer.get(),
+                                    WebCore::streams::SourceHandle::HTMLRewriter(_)
+                                        | WebCore::streams::SourceHandle::S3DownloadBody(_)
+                                )
+                            {
+                                // Defer status/headers to the first chunk/end
+                                // so a failure before the first byte can
+                                // still reach `error()`.
                             } else {
-                                // if we only have metadata to send, send it now
-                                resp.run_corked_with_type(Self::render_metadata_corked, this);
+                                // No body bytes yet: send the whole head now.
+                                resp.run_corked_with_type(Self::render_committed_head_corked, this);
                             }
+                            // Runs `end_chunk`, which may free `this`.
+                            if byte_stream.end_sink_with_pending_error() {
+                                return;
+                            }
+                            // Wake the producer after the older bytes are queued.
+                            byte_stream.signal_drained();
                             return;
                         }
                     }
                 }
 
-                if lock.on_receive_value.is_some() || lock.task.is_some() {
-                    // someone else is waiting for the stream or waiting for `onStartStreaming`
-                    let Ok(readable) = value.to_readable_stream(global_this) else {
-                        return;
-                    }; // TODO: properly propagate exception upwards
-                    readable.ensure_still_alive();
-                    Self::do_render_with_body(this, value, None);
+                if lock.has_consumer() {
+                    this.refuse_used_body();
                     return;
                 }
 
-                // when there's no stream, we need to
-                lock.on_receive_value =
-                    Some(|ctx, value| Self::do_render_with_body_locked(ctx, value));
-                lock.task = Some(std::ptr::from_mut::<Self>(this).cast::<c_void>());
+                if lock.task.is_some() {
+                    // The producer waits for `onStartStreaming`.
+                    let context = this.script_context();
+                    let readable = match value.to_readable_stream(&global_this.js_thread(context)) {
+                        Ok(readable) => readable,
+                        Err(err) => {
+                            this.run_error_handler(global_this.take_exception(err));
+                            return;
+                        }
+                    };
+                    readable.ensure_still_alive();
+                    this.do_render_with_body(std::ptr::from_mut(value), None);
+                    return;
+                }
+
+                // No stream and no other consumer: wait for `Value::resolve`.
+                // The registered callback owns a +1 on `this`, released by
+                // `do_render_with_body_locked`.
+                this.ref_();
+                this.flags.set_has_marked_pending(true);
+                lock.on_receive_value = Some(Self::do_render_with_body_locked);
+                lock.task = Some(NonNull::new(this.as_ctx_ptr().cast::<c_void>()).unwrap());
 
                 return;
             }
@@ -2990,35 +3085,22 @@ where
         this.do_render_blob();
     }
 
-    pub fn on_pipe(this: &mut Self, mut stream: WebCore::streams::Result) {
-        let stream_needs_deinit = matches!(
-            stream,
-            WebCore::streams::Result::Owned(_) | WebCore::streams::Result::OwnedAndDone(_)
-        );
-        let is_done = stream.is_done();
-        // PORT NOTE: reshaped for borrowck — the defer reads `stream` through a
-        // raw ptr so the body below can keep borrowing it.
-        let stream_ptr: *mut WebCore::streams::Result = &raw mut stream;
-        // Drop one ref only when the stream signals completion.
-        let _ref = is_done.then(|| RequestContextRef(std::ptr::from_mut::<Self>(this)));
-        scopeguard::defer! {
-            if stream_needs_deinit {
-                // SAFETY: stream lives on the caller's stack frame past the guard.
-                match unsafe { &mut *stream_ptr } {
-                    WebCore::streams::Result::OwnedAndDone(owned)
-                    | WebCore::streams::Result::Owned(owned) => {
-                        // Vec::deinit → Drop in Rust.
-                        *owned = Vec::<u8>::default();
-                    }
-                    _ => unreachable!(),
-                }
-            }
-        }
-
+    pub(crate) fn write_chunk(
+        &self,
+        stream: &WebCore::streams::Result<'_>,
+    ) -> WebCore::streams::Writable {
+        let this = self;
         if this.is_aborted_or_ended() {
-            return;
+            return WebCore::streams::Writable::Done;
         }
-        let resp = this.resp.expect("infallible: resp bound");
+        let resp = this.resp.get().expect("infallible: resp bound");
+
+        // A rewriter or S3 `Source::Bytes` body defers metadata until the
+        // first chunk so a pre-first-byte failure can still reach the
+        // server's `error()` hook. Flush it now, corked.
+        if !this.flags.has_written_status() {
+            resp.run_corked_with_type(Self::render_metadata, this);
+        }
 
         let chunk = stream.slice();
         // on failure, it will continue to allocate
@@ -3026,177 +3108,349 @@ where
         // uSockets will append and manage the buffer
         // so any write will buffer if the write fails
         // SAFETY: FFI handle
-        if matches!(resp.write(chunk), uws::WriteResult::WantMore(_)) {
-            if is_done {
-                this.end_stream(this.should_close_connection());
-            }
-        } else {
-            // when it's the last one, we just want to know if it's done
-            if is_done {
+        match resp.write(chunk) {
+            uws::WriteResult::WantMore(n) => WebCore::streams::Writable::Owned(n as BlobSizeType),
+            uws::WriteResult::Backpressure(n) => {
                 this.flags.set_has_marked_pending(true);
                 // SAFETY: FFI handle
-                resp.on_writable(
-                    |this, off, resp| Self::on_writable_response_buffer(this, off, resp),
-                    this,
-                );
+                resp.on_writable(Self::on_writable_byte_stream, this.as_ctx_ptr());
+                WebCore::streams::Writable::Backpressure(n as BlobSizeType)
             }
         }
     }
 
-    pub fn do_render_blob(&mut self) {
+    pub(crate) fn end_chunk(this: *mut Self, err: Option<&WebCore::streams::StreamError>) {
+        // SAFETY: the sink ctx, which `unpipe` detaches before the context is released.
+        let guard = unsafe { RefPtr::init_ref(this) };
+        let this: &Self = &guard;
+        // The stream has already dropped this sink.
+        this.byte_stream.set(None);
+
+        if this.is_aborted_or_ended() {
+            return;
+        }
+        if let Some(err) = err {
+            // No status committed yet: the upstream producer (e.g. a
+            // suspended `HTMLRewriter` transform whose async handler
+            // rejected) failed before any bytes were emitted. Drop the
+            // stream and hand the error to the server's `error()` hook so it
+            // can supply the response.
+            if !this.flags.has_written_status() {
+                let global_this = this.server().global_this();
+                let js_err = err.to_js(global_this);
+                this.response_body_readable_stream_ref
+                    .set(readable_stream::Strong::Empty);
+                this.run_error_handler(js_err);
+                return;
+            }
+            // Committed status: report in both modes, then close.
+            let global_this = this.server().global_this();
+            if this.report_committed_body_error(err.to_js(global_this), true) {
+                return;
+            }
+            this.close_incomplete_stream();
+            return;
+        } else if !this.flags.has_written_status() {
+            // Upstream ended cleanly before any chunk: flush the deferred
+            // status/headers so the client sees them before the terminator.
+            if let Some(resp) = this.resp.get() {
+                resp.run_corked_with_type(Self::render_metadata, this);
+            }
+        }
+        this.end_stream(this.should_close_connection());
+    }
+
+    pub(crate) fn on_writable_byte_stream(
+        this: *mut Self,
+        _write_offset: u64,
+        _resp: uws::AnyResponse,
+    ) -> bool {
+        ctx_log!("onWritableByteStream");
+        // SAFETY: `this` is live for the callback; only a shared view is
+        // formed, so the `resume()` re-entry into `write_chunk` is fine.
+        let this = unsafe { &*this };
+        debug_assert!(this.resp.get().is_some());
+        if this.is_aborted_or_ended() {
+            return false;
+        }
+        if let Some(bs) = this.byte_stream.get() {
+            bun_ptr::BackRef::from(bs).resume();
+        }
+        true
+    }
+
+    /// False: 416 has been sent.
+    fn honor_embedded_file_range(&self) -> bool {
+        let AnyBlob::Blob(blob) = self.blob.get() else {
+            return true;
+        };
+        let Some(store) = blob.store() else {
+            return true;
+        };
+        let crate::webcore::blob::store::Data::Bytes(bytes) = &store.data else {
+            return true;
+        };
+        let total = bytes.len();
+        if !bun_standalone_graph::Graph::get_ref().is_some_and(|graph| {
+            graph.compiled_program.is_some() && graph.contains_file(&bytes.stored_name)
+        }) || blob.offset.get() != 0
+            || blob.size.get() != total
+            || !matches!(self.method, Method::GET | Method::HEAD)
+        {
+            return true;
+        }
+        let user_handles_range = self.response_mut().is_some_and(|response| {
+            response.status_code() != 200
+                || response
+                    .get_init_headers()
+                    .is_some_and(|headers| headers.fast_has(jsc::HTTPHeaderName::ContentRange))
+        });
+        if user_handles_range || !self.if_range_matches_response() {
+            return true;
+        }
+        match self.range.resolve(total) {
+            RangeRequest::Result::None => true,
+            RangeRequest::Result::Satisfiable { start, end } => {
+                let (offset, remain) = (start as BlobSizeType, (end - start + 1) as BlobSizeType);
+                blob.offset.set(offset);
+                blob.size.set(remain);
+                self.sendfile.set(SendfileContext {
+                    remain,
+                    offset,
+                    total,
+                });
+                self.flags.set_needs_content_range(true);
+                true
+            }
+            RangeRequest::Result::Unsatisfiable => {
+                if self.resp.get().is_none() {
+                    return true;
+                }
+                self.render_range_not_satisfiable(total);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn do_render_blob(&self) {
+        if self.range != RangeRequest::Raw::None && !self.honor_embedded_file_range() {
+            return;
+        }
         // We are not corked
         // The body is small
         // Faster to do the memcpy than to do the two network calls
         // We are not streaming
         // This is an important performance optimization
-        if self.flags.has_abort_handler() && self.blob.fast_size() < 16384 - 1024 {
-            if let Some(resp) = self.resp {
-                resp.run_corked_with_type(|ctx| Self::do_render_blob_corked(ctx), self);
+        if self.flags.has_abort_handler() && self.blob.get().fast_size() < 16384 - 1024 {
+            if let Some(resp) = self.resp.get() {
+                resp.run_corked_with_type(Self::do_render_blob_corked, self);
             }
         } else {
-            Self::do_render_blob_corked(std::ptr::from_mut::<Self>(self));
+            self.do_render_blob_corked();
         }
     }
 
-    /// # Safety
-    /// `this` must point to a live `RequestContext` threaded through cork user-data.
-    pub(crate) fn do_render_blob_corked(this: *mut Self) {
-        // SAFETY: caller upholds the fn-level contract — `this` points to a
-        // live `RequestContext` threaded through cork user-data.
-        let this = unsafe { &mut *this };
+    fn do_render_blob_corked(&self) {
+        self.render_metadata();
+        self.render_bytes();
+    }
+
+    pub(crate) fn do_render_null_body_status(&self) {
+        if self.flags.has_abort_handler() {
+            if let Some(resp) = self.resp.get() {
+                resp.run_corked_with_type(Self::do_render_null_body_status_corked, self);
+            }
+        } else {
+            self.do_render_null_body_status_corked();
+        }
+    }
+
+    /// Render a response whose status forbids a body (RFC 9112 §6.3). `try_end`
+    /// would put `Content-Length: 0` on a 304 (uWS only suppresses it for
+    /// 1xx/204); RFC 9110 §8.6 only allows the 200's length, so forward the
+    /// handler's value or emit none.
+    fn do_render_null_body_status_corked(&self) {
+        let this = self;
+
+        let (status, app_content_length) = {
+            let response: &mut Response = this.response_mut().unwrap();
+            let status = response.status_code();
+            // Parsed before render_metadata() derefs the headers.
+            let app_cl = (status == 304)
+                .then(|| {
+                    let s = response
+                        .get_init_headers()?
+                        .fast_get(jsc::HTTPHeaderName::ContentLength)?
+                        .to_utf8();
+                    HTTP::parse_content_length_strict(s.slice())
+                })
+                .flatten();
+            (status, app_cl)
+        };
+
         this.render_metadata();
+
+        // A null-body status never transmits the body.
+        if let Some(server) = this.try_server()
+            && let Some(response) = this.response_mut()
+            && matches!(response.get_body_value(), Body::Value::Locked(_))
+        {
+            Self::cancel_unread_body(response, server.global_this());
+        }
+
+        if status == 304 {
+            if let Some(resp) = this.resp.get() {
+                if let Some(len) = app_content_length {
+                    resp.write_header_int(b"content-length", len);
+                }
+                this.end_without_body(this.should_close_connection());
+                return;
+            }
+        }
         this.render_bytes();
     }
 
-    /// `render_metadata` adapter for `run_corked_with_type` (takes `fn(*mut U)`).
-    fn render_metadata_corked(this: *mut Self) {
-        // SAFETY: this is the live RequestContext threaded through cork user-data.
-        unsafe { (*this).render_metadata() };
-    }
-
-    pub fn do_render(&mut self) {
+    pub(crate) fn do_render(&self) {
         ctx_log!("doRender");
 
         if self.is_aborted_or_ended() {
             return;
         }
-        // PORT NOTE: WeakPtr::get borrows `&mut self`, and `do_render_with_body`
-        // also needs `&mut self` plus a `&mut BodyValue` from the response. The
-        // response lives in a separate allocation (held by the WeakRef) so the
-        // borrows are disjoint at runtime; route through a raw ptr to express that.
-        let response: *mut Response = self.response_weakref.get().unwrap();
-        // SAFETY: BACKREF
-        let global_this = self.server().global_this();
-        // SAFETY: response_weakref keeps the Response alive for this frame.
-        let owned_readable = unsafe { (*response).get_body_readable_stream(global_this) };
-        // SAFETY: as above; body_value borrows the Response, disjoint from `self`.
-        Self::do_render_with_body(
-            self,
-            unsafe { (*response).get_body_value() },
-            owned_readable,
-        );
+        let (value, owned_readable) = {
+            let response: &mut Response = self.response_mut().unwrap();
+            let owned_readable = response.get_body_readable_stream();
+            (
+                std::ptr::from_mut(response.get_body_value()),
+                owned_readable,
+            )
+        };
+        self.do_render_with_body(value, owned_readable);
     }
 
-    pub fn render_production_error(&mut self, status: u16) {
-        if let Some(resp) = self.resp {
+    #[optimize(size)]
+    pub(crate) fn render_production_error(&self, status: u16) {
+        if let Some(resp) = self.resp.get() {
             // `AnyResponse` is a `Copy` handle; methods take `self` by value.
             match status {
-                404 => {
+                403 | 404 => {
                     if !self.flags.has_written_status() {
-                        resp.write_status(b"404 Not Found");
-                        self.flags.set_has_written_status(true);
+                        self.do_write_status(status);
                     }
-                    self.end_without_body(self.should_close_connection());
+                    self.end(b"", self.should_close_connection());
                 }
                 _ => {
+                    const BODY: &[u8] = b"Something went wrong!";
                     if !self.flags.has_written_status() {
                         resp.write_status(b"500 Internal Server Error");
                         resp.write_header(b"content-type", b"text/plain");
                         self.flags.set_has_written_status(true);
                     }
-
-                    self.end(b"Something went wrong!", self.should_close_connection());
+                    if self.method == Method::HEAD {
+                        resp.write_header_int(b"content-length", BODY.len() as u64);
+                        self.end_without_body(self.should_close_connection());
+                    } else {
+                        self.end(BODY, self.should_close_connection());
+                    }
                 }
             }
         }
     }
 
-    pub fn run_error_handler(&mut self, value: JSValue) {
+    pub(crate) fn run_error_handler(&self, value: JSValue) {
         self.run_error_handler_with_status_code(value, 500);
     }
 
-    fn ensure_pathname(&self) -> PathnameFormatter<'_, ThisServer, SSL_ENABLED, DEBUG_MODE, HTTP3> {
+    /// `false` when the Response can be written. A status outside `100..=999`
+    /// has no HTTP status line, so the Response can never reach the client:
+    /// report it like a thrown error rather than writing an unparseable one.
+    ///
+    /// Takes the status, not the Response: `run_error_handler` below runs user
+    /// JS, which may write through the cell pointer the caller holds.
+    fn reject_unsendable_response(&self, status: u16) -> bool {
+        if HTTPStatusText::is_sendable(status) {
+            return false;
+        }
+        let Some(server) = self.try_server() else {
+            self.render_production_error(500);
+            return true;
+        };
+        let global_this = (*server).global_this();
+        let err = global_this.create_error_instance(format_args!(
+            "Cannot send a Response with status {status}. HTTP status codes must be between 100 and 999 (Response.error() returns status 0).",
+        ));
+        self.run_error_handler(err);
+        true
+    }
+
+    fn ensure_pathname(&self) -> PathnameFormatter<'_, SSL_ENABLED, DEBUG_MODE, MUX> {
         PathnameFormatter { ctx: self }
     }
 
     #[inline]
-    pub fn should_close_connection(&self) -> bool {
-        if let Some(resp) = self.resp {
+    pub(crate) fn should_close_connection(&self) -> bool {
+        if let Some(resp) = self.resp.get() {
             // SAFETY: FFI handle
             return resp.should_close_connection();
         }
         false
     }
 
-    fn finish_running_error_handler(&mut self, value: JSValue, status: u16) {
-        let Some(server) = self.server else {
+    #[optimize(size)]
+    fn finish_running_error_handler(&self, value: JSValue, status: u16) {
+        self.forbid_upgrade();
+        let Some(server) = self.try_server() else {
             return self.render_production_error(status);
         };
-        // SAFETY: BACKREF
         let server = &*server;
         let global_this = server.global_this();
-        // `ServerLike::vm()` is the process-static VM `BackRef`; `as_mut()` is
-        // the single audited `&mut VirtualMachine` accessor.
-        let vm = server.vm().as_mut();
+        let vm = server.vm();
+        // A missing or unreadable `Bun.file()` isn't an unhandled error, so it gets no dev error page and leaves the exit code alone.
+        if matches!(status, 403 | 404) {
+            if DEBUG_MODE {
+                vm.run_error_handler(value, None);
+            }
+            self.render_production_error(status);
+            vm.log_mut().unwrap().reset();
+            return;
+        }
         if DEBUG_MODE {
-            // PERF(port): was arena bulk-free — profile in Phase B
-            let mut exception_list_upstream: jsc::ExceptionList = Vec::new();
-            let prev_exception_list = vm.on_unhandled_rejection_exception_list;
-            vm.on_unhandled_rejection_exception_list =
-                Some(NonNull::from(&mut exception_list_upstream));
-            (vm.on_unhandled_rejection)(vm, global_this, value);
-            vm.on_unhandled_rejection_exception_list = prev_exception_list;
+            let mut exception_list: jsc::ExceptionList = Vec::new();
+            let prev_exception_list = vm.on_unhandled_rejection_exception_list.get();
+            vm.on_unhandled_rejection_exception_list
+                .set(Some(NonNull::from(&mut exception_list)));
+            report_unhandled_error(vm, global_this, value);
+            vm.on_unhandled_rejection_exception_list
+                .set(prev_exception_list);
 
-            let exception_list = jsc_exceptions_to_api(exception_list_upstream);
             let log = vm.log_mut().unwrap();
-            // PORT NOTE: format eagerly so `format_args!` doesn't hold an
-            // immutable borrow of `self` across the `&mut self` call.
-            let msg = format!(
+            bun_core::pretty_errorln!(
                 "<r><red>{:?}<r> - <b>{}<r> failed",
                 self.method,
                 self.ensure_pathname()
             );
-            self.render_default_error(
-                log,
-                bun_core::err!("ExceptionOcurred"),
-                &exception_list,
-                format_args!("{}", msg),
-            );
+            let msg = format!("{:?} - {} failed", self.method, self.ensure_pathname());
+            self.render_default_error(log, &exception_list, msg.as_bytes());
             log.reset();
             return;
         }
-        if status != 404 {
-            (vm.on_unhandled_rejection)(vm, global_this, value);
-        }
+        report_unhandled_error(vm, global_this, value);
         self.render_production_error(status);
         vm.log_mut().unwrap().reset();
     }
 
-    pub fn run_error_handler_with_status_code_dont_check_responded(
-        &mut self,
+    #[optimize(size)]
+    pub(crate) fn run_error_handler_with_status_code_dont_check_responded(
+        &self,
         value: JSValue,
         status: u16,
     ) {
         jsc::mark_binding!();
-        if let Some(server) = self.server {
-            // SAFETY: BACKREF
+        if let Some(server) = self.try_server() {
             let server = &*server;
-            if let Some(on_error) = server.config().on_error.as_ref()
-                && !self.flags.has_called_error_handler()
-            {
+            let on_error = server.config().on_error;
+            if !on_error.is_empty() && !self.flags.has_called_error_handler() {
                 self.flags.set_has_called_error_handler(true);
                 let result = on_error
-                    .get()
                     .call(
                         server.global_this(),
                         server.js_value().try_get().unwrap_or(JSValue::UNDEFINED),
@@ -3204,19 +3458,36 @@ where
                     )
                     .unwrap_or_else(|err| server.global_this().take_exception(err));
                 let _keep = jsc::EnsureStillAlive(result);
+                // error() may have ended the request or called server.upgrade(req),
+                // either of which already released this context's ref.
+                if self.is_aborted_or_ended() || self.did_upgrade_web_socket() {
+                    self.discard_handler_result(server.global_this(), result);
+                    return;
+                }
+                if self.resp.get().is_some_and(|resp| resp.is_closed()) {
+                    self.on_connection_closed_during_dispatch(server, result);
+                    return;
+                }
                 if !result.is_empty_or_undefined_or_null() {
                     if let Some(err) = result.to_error() {
-                        self.finish_running_error_handler(err, status);
+                        self.finish_running_error_handler(err, 500);
                         return;
                     } else if let Some(promise) = result.as_any_promise() {
-                        Self::process_on_error_promise(self, result, promise, value, status);
+                        self.process_on_error_promise(result, promise, value, status);
                         return;
-                    // SAFETY: sole `&mut Response` for this cell in scope;
-                    // `result` is GC-rooted by `_keep` (EnsureStillAlive)
-                    // across the render() call.
-                    } else if let Some(response) = unsafe { as_response(result) } {
-                        self.render(response);
-                        return;
+                    } else if let Some(response) = Response::from_js(&result) {
+                        // An unsendable Response from the error handler itself
+                        // falls through to the default error page below.
+                        if HTTPStatusText::is_sendable(response.status_code()) {
+                            // A file or streaming body defers `render_metadata`
+                            // past this frame, where `_keep` is the only root,
+                            // so root the Response the way the async error
+                            // path does or the deferred flush can read a
+                            // collected weakref.
+                            self.response_root.clear();
+                            self.protect_for_body_and_render(response);
+                            return;
+                        }
                     }
                 }
             }
@@ -3225,23 +3496,24 @@ where
         self.finish_running_error_handler(value, status);
     }
 
+    #[optimize(size)]
     fn process_on_error_promise(
-        ctx: &mut Self,
+        &self,
         promise_js: JSValue,
         promise: jsc::AnyPromise,
         value: JSValue,
         status: u16,
     ) {
-        debug_assert!(ctx.server.is_some());
-        // SAFETY: BACKREF
+        let ctx = self;
+        debug_assert!(ctx.server.get().is_some());
         let server = ctx.server();
         let vm = server.vm();
 
         match promise.unwrap(vm.global().vm(), jsc::PromiseUnwrapMode::MarkHandled) {
             jsc::PromiseResult::Pending => {
-                ctx.flags.set_is_error_promise_pending(true);
-                ctx.ref_();
-                let cell = NativePromiseContext::create(server.global_this(), ctx);
+                let error = bun_jsc::strong::Optional::create(value, server.global_this());
+                ctx.deferred_error.set(Some((error, status)));
+                let cell = ctx.create_promise_cell(server.global_this());
                 promise_js.then_with_value(
                     server.global_this(),
                     cell,
@@ -3250,95 +3522,60 @@ where
                 ); // TODO: properly propagate exception upwards
             }
             jsc::PromiseResult::Fulfilled(fulfilled_value) => {
-                // if you return a Response object or a Promise<Response>
-                // but you upgraded the connection to a WebSocket
-                // just ignore the Response object. It doesn't do anything.
-                // it's better to do that than to throw an error
-                if ctx.did_upgrade_web_socket() {
-                    return;
-                }
-
-                // SAFETY: sole `&mut Response` for this cell in scope;
-                // `fulfilled_value` is rooted via ensure_still_alive() below
-                // for the duration of the borrow.
-                let Some(response) = (unsafe { as_response(fulfilled_value) }) else {
+                let Some(response) = Response::from_js(&fulfilled_value) else {
                     ctx.finish_running_error_handler(value, status);
                     return;
                 };
 
-                ctx.response_jsvalue = fulfilled_value;
-                ctx.response_jsvalue.ensure_still_alive();
-                ctx.flags.set_response_protected(false);
-
-                let body_value = response.get_body_value();
-                body_value.to_blob_if_possible();
-                match body_value {
-                    Body::Value::Blob(blob) => {
-                        if shim::blob_needs_to_read_file(blob) {
-                            fulfilled_value.protect();
-                            ctx.flags.set_response_protected(true);
-                        }
-                    }
-                    Body::Value::Locked(_) => {
-                        fulfilled_value.protect();
-                        ctx.flags.set_response_protected(true);
-                    }
-                    _ => {}
+                if !HTTPStatusText::is_sendable(response.status_code()) {
+                    ctx.finish_running_error_handler(value, status);
+                    return;
                 }
-                ctx.render(response);
+
+                ctx.response_root.clear();
+                ctx.protect_for_body_and_render(response);
                 return;
             }
             jsc::PromiseResult::Rejected(err) => {
-                ctx.finish_running_error_handler(err, status);
+                ctx.finish_running_error_handler(err, 500);
                 return;
             }
         }
     }
 
-    pub fn run_error_handler_with_status_code(&mut self, value: JSValue, status: u16) {
+    pub(crate) fn run_error_handler_with_status_code(&self, value: JSValue, status: u16) {
         jsc::mark_binding!();
-        let Some(resp) = self.resp else { return };
+        let Some(resp) = self.resp.get() else { return };
         if resp.has_responded() {
+            return;
+        }
+        // The VM has stopped (the handler "threw" its termination): no error handler, no error page;
+        // the stop closes the server's connections.
+        if let Some(server) = self.try_server()
+            && !server.vm().script_allowed()
+        {
             return;
         }
 
         self.run_error_handler_with_status_code_dont_check_responded(value, status);
     }
 
-    pub fn render_metadata(&mut self) {
+    pub(crate) fn render_metadata(&self) {
         // `AnyResponse` is a `Copy` handle; methods take `self` by value.
-        let Some(resp) = self.resp else { return };
+        let Some(resp) = self.resp.get() else { return };
 
         // For plain in-memory bodies this runs synchronously from
         // render() before any backpressure gap, so the Response is
         // always live here. File / stream bodies that call this after
-        // an async hop keep the Response rooted via response_protected.
-        let response: &mut Response = self.response_weakref.get().unwrap();
+        // an async hop keep the Response rooted via `response_root`.
+        let response: &mut Response = self.response_mut().unwrap();
+        let sendfile = self.sendfile.get();
         let mut status = response.status_code();
-        let mut needs_content_range = self.flags.needs_content_range()
-            && (self.sendfile.total > 0 || self.sendfile.remain < self.blob.size());
+        let blob = self.blob.get();
+        let mut needs_content_range = self.flags.needs_content_range();
 
-        let size = if needs_content_range {
-            self.sendfile.remain
-        } else {
-            self.blob.size()
-        };
-
-        status = if status == 200 && size == 0 && !self.blob.is_detached() {
-            204
-        } else {
-            status
-        };
-
-        let (content_type, needs_content_type, content_type_needs_free) =
-            get_content_type(response.get_init_headers_mut(), &self.blob);
-        // PORT NOTE: Zig `defer if (content_type_needs_free) content_type.deinit()`.
-        // `MimeType` owns a `Cow<'static, [u8]>`; Drop handles the owned case.
-        // Hold the value past all reads below, then let it drop at scope end.
-        let _ct_guard = scopeguard::guard(content_type_needs_free, |_needs| {
-            // Drop of `content_type` (moved into closure capture below would
-            // change borrow lifetimes); rely on natural end-of-scope drop.
-        });
+        let (content_type, needs_content_type) =
+            get_content_type(response.get_init_headers(), blob);
         let mut has_content_disposition = false;
         let mut has_content_range = false;
         if let Some(mut headers_) = response.swap_init_headers() {
@@ -3347,19 +3584,13 @@ where
             // For .slice()-driven ranges, only promote to 206 if the user
             // also set Content-Range (preserves the old contract). For an
             // incoming Range: header (sendfile.total > 0) we always 206.
-            needs_content_range =
-                needs_content_range && (self.sendfile.total > 0 || has_content_range);
+            needs_content_range = needs_content_range && (sendfile.total > 0 || has_content_range);
             if needs_content_range {
                 status = 206;
             }
 
             self.do_write_status(status);
             self.do_write_headers(&mut headers_);
-            // Zig: `defer headers_.deref()`. `HeadersRef` is RAII — its Drop
-            // already calls `WebCore__FetchHeaders__deref`, so an explicit
-            // `.deref()` here would resolve (via DerefMut) to the inherent
-            // `FetchHeaders::deref` and double-free the C++ object.
-            drop(headers_);
         } else if needs_content_range {
             status = 206;
             self.do_write_status(status);
@@ -3367,29 +3598,29 @@ where
             self.do_write_status(status);
         }
 
-        if let Some(mut cookies) = self.cookies.take() {
-            // SAFETY: BACKREF
-            let global_this = self.server().global_this();
-            let r = cookies.write(
-                global_this,
-                Self::RESP_KIND,
-                any_response_as_ptr(self.resp.expect("infallible: resp bound")),
-            );
+        if let Some(cookies) = self.cookies.replace(None) {
+            let server = self.server();
+            let global_this = server.global_this();
+            let resp = self.resp.get().expect("infallible: resp bound");
+            // The status line is already written, so report the error and send the response
+            // without that Set-Cookie header.
+            if let Err(err) = cookies.write(global_this, uws::ResponseKind::of(resp), resp.as_ptr())
+            {
+                server
+                    .vm()
+                    .run_error_handler(global_this.take_exception(err), None);
+            }
             // `cookies` drops here, releasing the ref taken in `set_cookies`.
-            if r.is_err() {
-                return;
-            } // TODO: properly propagate exception upwards
         }
+        let blob = self.blob.get();
 
         if needs_content_type
             // do not insert the content type if it is the fallback value
             // we may not know the content-type when streaming
-            && (!self.blob.is_detached()
-                || content_type.value.as_ptr() != bun_http_types::MimeType::OTHER.value.as_ptr())
-            && !content_type
-                .value
-                .iter()
-                .any(|&b| matches!(b, b'\r' | b'\n' | 0))
+            // `OTHER` is a `const` with no stable address, so compare the bytes.
+            && (!blob.is_detached()
+                || content_type.value.as_ref() != bun_http_types::MimeType::OTHER.value.as_ref())
+            && !strings::contains_any(&content_type.value, b"\r\n\0")
         {
             resp.write_header(b"content-type", &content_type.value);
         }
@@ -3397,8 +3628,7 @@ where
         // Advertise the QUIC endpoint on H1/H2 responses so browsers can
         // discover it (RFC 7838). Multiple Alt-Svc fields are valid, so a
         // user-supplied one composes rather than conflicts.
-        if !HTTP3 {
-            // SAFETY: BACKREF
+        if !matches!(resp, uws::AnyResponse::H3(_)) {
             if let Some(alt) = self.server().h3_alt_svc() {
                 resp.write_header(b"alt-svc", alt);
             }
@@ -3408,18 +3638,17 @@ where
         // 1. Bun.file("foo")
         // 2. The content-disposition header is not present
         if !has_content_disposition && content_type.category.autoset_filename() {
-            if let Some(filename) = self.blob.get_file_name() {
-                let basename = bun_paths::basename(filename);
+            if let Some(filename) = blob.get_file_name() {
+                let basename = bun_paths::basename(&filename);
                 if !basename.is_empty() {
                     let mut filename_buf = [0u8; 1024];
                     let truncated = &basename[..basename.len().min(1024 - 32)];
-                    if !truncated
-                        .iter()
-                        .any(|&b| matches!(b, b'\r' | b'\n' | 0 | b'"'))
-                    {
+                    if truncated.iter().all(|&byte| is_qdtext(byte)) {
                         let header_value = {
                             let mut w = &mut filename_buf[..];
-                            if write!(w, "filename=\"{}\"", bstr::BStr::new(truncated)).is_ok() {
+                            if write!(w, "inline; filename=\"{}\"", bstr::BStr::new(truncated))
+                                .is_ok()
+                            {
                                 let written = 1024 - w.len();
                                 &filename_buf[..written]
                             } else {
@@ -3435,14 +3664,13 @@ where
         }
 
         if self.flags.needs_content_length() {
-            resp.write_header_int(b"content-length", size as u64);
-            resp.mark_wrote_content_length_header();
+            resp.write_header_int(b"content-length", sendfile.remain as u64);
             self.flags.set_needs_content_length(false);
         }
 
         if needs_content_range && !has_content_range {
             let mut crbuf = [0u8; RangeRequest::CONTENT_RANGE_BUF];
-            let end = self.sendfile.offset + self.sendfile.remain.saturating_sub(1);
+            let end = sendfile.offset + sendfile.remain.saturating_sub(1);
             // `total > 0` ⇒ we resolved an incoming Range header against the
             // stat'd size, so the full size is meaningful. Otherwise this is a
             // `.slice()`-driven range — omit the full size (it can change
@@ -3450,113 +3678,116 @@ where
             let header_value = RangeRequest::format_content_range(
                 &mut crbuf,
                 RangeRequest::Result::Satisfiable {
-                    start: self.sendfile.offset,
+                    start: sendfile.offset,
                     end,
                 },
-                (self.sendfile.total > 0).then_some(self.sendfile.total),
+                (sendfile.total > 0).then_some(sendfile.total),
             );
             resp.write_header(b"content-range", header_value);
-            if self.sendfile.total > 0 {
+            if sendfile.total > 0 {
                 resp.write_header(b"accept-ranges", b"bytes");
             }
             self.flags.set_needs_content_range(false);
         }
     }
 
-    fn do_write_status(&mut self, status: u16) {
+    fn do_write_status(&self, status: u16) {
         debug_assert!(!self.flags.has_written_status());
         self.flags.set_has_written_status(true);
 
         // `AnyResponse` is a `Copy` handle; methods take `self` by value.
-        let Some(resp) = self.resp else { return };
-        if let Some(text) = HTTPStatusText::get(status) {
-            resp.write_status(text);
-        } else {
-            let mut buf = [0u8; 48];
-            let mut w = &mut buf[..];
-            let _ = write!(w, "{} HM", status);
-            let written = 48 - w.len();
-            resp.write_status(&buf[..written]);
-        }
+        let Some(resp) = self.resp.get() else { return };
+        crate::server::write_status(resp, status);
     }
 
-    fn do_write_headers(&mut self, headers: &mut FetchHeaders) {
+    fn do_write_headers(&self, headers: &mut FetchHeaders) {
         ctx_log!("writeHeaders");
-        headers.fast_remove(jsc::HTTPHeaderName::ContentLength);
-        headers.fast_remove(jsc::HTTPHeaderName::TransferEncoding);
-        if HTTP3 {
-            // RFC 9114 §4.2: connection-specific fields are malformed.
-            headers.fast_remove(jsc::HTTPHeaderName::Connection);
-            headers.fast_remove(jsc::HTTPHeaderName::KeepAlive);
-            headers.fast_remove(jsc::HTTPHeaderName::ProxyConnection);
-            headers.fast_remove(jsc::HTTPHeaderName::Upgrade);
-        }
-        if let Some(resp) = self.resp {
-            headers.to_uws_response(Self::RESP_KIND, any_response_as_ptr(resp));
+        if let Some(resp) = self.resp.get() {
+            headers.to_uws_response(uws::ResponseKind::of(resp), resp.as_ptr());
         }
     }
 
-    pub fn render_bytes(&mut self) {
-        // copy it to stack memory to prevent aliasing issues in release builds
-        // PORT NOTE: AnyBlob is not Copy in Rust; reborrow through a raw ptr
-        // so the slice borrow doesn't conflict with `&mut self` below.
-        // SAFETY: `self.blob`'s backing bytes are owned by the context and
-        // outlive the `try_end`/`on_writable` calls below; detaching the
-        // borrow lets `&mut *self` reborrow disjoint fields without aliasing.
-        let bytes: &[u8] = unsafe { bun_ptr::detach_lifetime(self.blob.slice()) };
-        if let Some(resp) = self.resp {
+    pub(crate) fn render_bytes(&self) {
+        let Some(resp) = self.resp.get() else { return };
+        let bytes: &[u8] = self.blob.get().slice();
+        // SAFETY: FFI handle
+        if !resp.try_end(bytes, bytes.len(), self.should_close_connection()) {
+            self.flags.set_has_marked_pending(true);
             // SAFETY: FFI handle
-            if !resp.try_end(bytes, bytes.len(), self.should_close_connection()) {
-                self.flags.set_has_marked_pending(true);
-                // SAFETY: FFI handle
-                resp.on_writable(
-                    |this, off, resp| Self::on_writable_bytes(this, off, resp),
-                    self,
-                );
-                return;
-            }
+            resp.on_writable(Self::on_writable_bytes, self.as_ctx_ptr());
+            return;
         }
-        self.detach_response();
+        let _base_ref = self.detach_response();
         self.end_request_streaming_and_drain();
-        self.deref();
     }
 
     /// Replace the tracked Response. Drops the previous weak ref (if any)
     /// before taking a new one so the old Response's allocation can be
     /// freed once its own strong refs go to zero.
-    fn set_response(&mut self, response: &mut Response) {
-        if self
-            .response_weakref
-            .get()
-            .map(std::ptr::from_mut::<Response>)
-            == Some(std::ptr::from_mut(response))
-        {
+    fn set_response(&self, response: &WrapperGuard<'_, Response>) {
+        let ptr = response.as_ptr();
+        if self.response_weakref.with_mut(|weak| weak.get()) == NonNull::new(ptr) {
             return;
         }
-        self.response_weakref.deref();
-        self.response_weakref = response::WeakRef::init_ref(response);
+        // SAFETY: every caller got the guard from `from_js`, so this is the pointer of the ref that the wrapper holds.
+        self.response_weakref
+            .set(unsafe { response::WeakRef::init_ref(ptr) });
+        let global_this = self.server().global_this();
+        crate::dispatch::fold(response.prepare_headers_for_send(global_this));
     }
 
-    pub fn render(&mut self, response: &mut Response) {
+    fn render(&self, response: WrapperGuard<'_, Response>) {
         ctx_log!("render");
-        self.set_response(response);
+        self.forbid_upgrade();
 
-        if matches!(response.status_code(), 101 | 103 | 204 | 205 | 304) {
-            self.do_render_blob();
+        // A HEAD response never carries content (RFC 9110 §9.3.2). The normal
+        // handler path branches to `do_render_head_response` before reaching
+        // here, but the `error()` handler paths call `render()` directly.
+        if self.method == Method::HEAD {
+            if let Some(resp) = self.resp.get() {
+                let pair = HeaderResponsePair {
+                    this: self,
+                    response,
+                };
+                resp.run_corked_with_type(Self::do_render_head_response, &pair);
+            }
+            return;
+        }
+
+        self.set_response(&response);
+
+        if HTTPStatusText::is_null_body(response.status_code()) {
+            self.do_render_null_body_status();
             return;
         }
 
         self.do_render();
     }
 
-    /// # Safety
-    /// `this` must be the live `RequestContext` user-data pointer registered with uWS.
+    /// [`Self::render`] for the Response a handler just returned. A file or
+    /// streaming body is still being sent after this frame returns, so for
+    /// those `response_root` roots the wrapper first; in-memory bodies leave
+    /// it unrooted.
+    fn protect_for_body_and_render(&self, response: WrapperGuard<'_, Response>) {
+        self.set_response(&response);
+        let body_value = response.get_body_value();
+        let sent_after_return = match body_value {
+            Body::Value::Blob(blob) => shim::blob_needs_to_read_file(blob),
+            Body::Value::Locked(_) => true,
+            _ => false,
+        };
+        if sent_after_return {
+            self.response_root
+                .set_rooted(response.to_js(), self.server().global_this());
+        }
+        self.render(response);
+    }
+
     pub(crate) fn on_buffered_body_chunk(this: *mut Self, chunk: &[u8], last: bool) {
         ctx_log!("onBufferedBodyChunk {} {}", chunk.len(), last);
-        // SAFETY: caller upholds the fn-level contract — `this` is the live
-        // `RequestContext` user-data pointer registered with uWS.
-        let this = unsafe { &mut *this };
-        debug_assert!(this.resp.is_some());
+        let pinned = RequestContextRef::pin(this);
+        let this = pinned.ctx();
+        debug_assert!(this.resp.get().is_some());
 
         this.flags.set_is_waiting_for_request_body(!last);
         if this.is_aborted_or_ended() || this.flags.has_marked_complete() {
@@ -3567,7 +3798,6 @@ where
             // We have to ignore those chunks unless it's the last one
             return;
         }
-        // SAFETY: BACKREF
         let server = this.server();
         let vm = server.vm();
         let global_this = server.global_this();
@@ -3575,197 +3805,184 @@ where
         // After the user does request.body,
         // if they then do .text(), .arrayBuffer(), etc
         // we can no longer hold the strong reference from the body value ref.
-        if let Some(readable) = this.request_body_readable_stream_ref.get(global_this) {
-            debug_assert!(this.request_body_buf.is_empty());
-
-            // Cap streamed bytes against maxRequestBodySize too — the up-front
-            // check only sees Content-Length (see the buffering branch below).
-            this.request_body_streamed_len =
-                this.request_body_streamed_len.saturating_add(chunk.len());
-            if this.request_body_streamed_len > server.config().max_request_body_size {
-                this.resp.expect("infallible: resp bound").clear_on_data();
-                this.flags.set_is_waiting_for_request_body(false);
-
-                let _exit = vm.enter_event_loop_scope();
-
-                // Release the strong stream ref like the `last` arm does, then
-                // error the stream so a pending or future read rejects instead
-                // of hanging forever.
-                let _strong = core::mem::take(&mut this.request_body_readable_stream_ref);
-
-                readable.value.ensure_still_alive();
-                if let Some(bytes) = readable.ptr.bytes() {
-                    let mut err = Body::ValueError::Message(BunString::static_(
-                        "Request body exceeded maxRequestBodySize",
-                    ));
-                    let js_err = err.to_js(global_this);
-                    js_err.ensure_still_alive();
-                    // TODO: properly propagate exception upwards
-                    let _ = bytes.on_data(WebCore::streams::Result::Err(
-                        WebCore::streams::StreamError::JSValue(js_err),
-                    ));
-                    err.reset();
-                }
-
-                // Route through the normal end path so this.resp is detached
-                // and the base ref released (see the buffering branch below).
-                // SAFETY: FFI handle
-                if let Some(resp) = this.resp {
-                    if !resp.has_responded() {
-                        this.flags.set_has_written_status(true);
-                        // SAFETY: FFI handle
-                        resp.write_status(b"413 Payload Too Large");
-                    }
-                }
-                this.end_without_body(!HTTP3);
-                return;
-            }
+        let readable = this.request_body_readable_stream_ref.get().get();
+        if let Some(readable) = readable {
+            debug_assert!(this.request_body_buf.get().is_empty());
 
             let _exit = vm.enter_event_loop_scope();
 
-            // `RawSlice` is non-owning; ownership of `chunk` stays with the
-            // caller for the duration of the synchronous `on_data` call.
-            let borrowed = bun_ptr::RawSlice::new(chunk);
             if !last {
                 let readable_stream::Source::Bytes(bytes_ptr) = readable.ptr else {
                     return;
                 };
-                // BACKREF: `Source::Bytes` payload is the live non-null `m_ctx`
-                // heap `ByteStream` kept alive by `readable` for this call.
+                // BACKREF: `readable` keeps its `ByteStream` alive for this call.
                 let bytes = bun_ptr::BackRef::from(
                     NonNull::new(bytes_ptr).expect("Source::Bytes payload is non-null"),
                 );
-                // TODO: properly propagate exception upwards
-                let _ = bytes.on_data(WebCore::streams::Result::Temporary(borrowed));
+                bytes.on_data(WebCore::streams::Result::Temporary(chunk));
+
+                // What `on_data` buffered; `on_stream_drained` resumes once it empties.
+                let buffered = bytes.buffered_len();
+                if bytes.buffer_action.get().is_some()
+                    || (bytes.sink.get().is_some() && !bytes.sink_paused.get())
+                {
+                    // buffer-action / draining sink: no `on_pull`; keep reading.
+                    this.resume_request_body_socket();
+                } else if buffered >= REQUEST_BODY_HIGH_WATER_MARK {
+                    this.pause_request_body_socket();
+                }
             } else {
+                this.resume_request_body_socket();
                 // Moved out so the Strong (and its underlying GC handle) is
                 // released at scope exit via `Drop` on `strong::Optional`.
-                let _strong = core::mem::take(&mut this.request_body_readable_stream_ref);
+                let _strong = this
+                    .request_body_readable_stream_ref
+                    .replace(readable_stream::Strong::default());
                 this.request_body_take_unref();
 
                 readable.value.ensure_still_alive();
                 let readable_stream::Source::Bytes(bytes_ptr) = readable.ptr else {
                     return;
                 };
-                // BACKREF: `Source::Bytes` payload is the live non-null `m_ctx`
-                // heap `ByteStream` kept alive by `readable` for this call.
+                // BACKREF: `readable` keeps its `ByteStream` alive for this call.
                 let bytes = bun_ptr::BackRef::from(
                     NonNull::new(bytes_ptr).expect("Source::Bytes payload is non-null"),
                 );
-                // TODO: properly propagate exception upwards
-                let _ = bytes.on_data(WebCore::streams::Result::TemporaryAndDone(borrowed));
+                let source = bytes.parent_const();
+                source.producer.set(WebCore::streams::SourceHandle::None);
+                bytes.on_data(WebCore::streams::Result::TemporaryAndDone(chunk));
             }
 
             return;
         }
 
         // This is the start of a task, so it's a good time to drain
+        // The pooled body slot is a separate allocation decoupled from `*this`.
         if let Some(body) = this.request_body_mut() {
-            // The up-front maxRequestBodySize check in server.zig only
-            // sees Content-Length. HTTP/3 (and H1 chunked) bodies may
-            // omit it, so cap accumulated bytes here too — otherwise a
-            // single CL-less stream can grow request_body_buf without
-            // bound.
-            if this.request_body_buf.len().saturating_add(chunk.len())
-                > server.config().max_request_body_size
-            {
-                this.request_body_buf = Vec::new();
-                this.resp.expect("infallible: resp bound").clear_on_data();
-                this.flags.set_is_waiting_for_request_body(false);
-
-                let _exit = vm.enter_event_loop_scope();
-                // Reject the pending body first so endRequestStreaming()
-                // below (via this.endWithoutBody) doesn't substitute a
-                // generic ConnectionClosed. toErrorInstance handles
-                // .Locked itself (rejects the promise, deinits the
-                // readable, calls onReceiveValue).
-                let _ = body.to_error_instance(
-                    Body::ValueError::Message(BunString::static_(
-                        "Request body exceeded maxRequestBodySize",
-                    )),
-                    global_this,
-                );
-
-                // Route through the normal end path so this.resp is
-                // detached and the base ref released. Writing directly on
-                // the raw uWS response left this.resp pointing at a
-                // completed (and soon freed) response — uWS markDone()
-                // clears onAborted so no abort ever fires to release the
-                // ref, and a later handleResolve()/handleReject() from an
-                // async handler would dereference the stale pointer.
-                // SAFETY: FFI handle
-                if let Some(resp) = this.resp {
-                    if !resp.has_responded() {
-                        this.flags.set_has_written_status(true);
-                        // SAFETY: FFI handle
-                        resp.write_status(b"413 Payload Too Large");
-                    }
-                }
-                this.end_without_body(!HTTP3);
-                return;
-            }
-
             if last {
-                let bytes = &mut this.request_body_buf;
-
-                let mut old = core::mem::replace(body, Body::Value::Null);
+                let mut bytes = this.request_body_buf.replace(Vec::new());
 
                 let total = bytes.len() + chunk.len();
-                'getter: {
-                    // if (total <= jsc.WebCore.InlineBlob.available_bytes) {
-                    //     if (total == 0) {
-                    //         body.value = .{ .Empty = {} };
-                    //         break :getter;
-                    //     }
-                    //
-                    //     body.value = .{ .InlineBlob = jsc.WebCore.InlineBlob.concat(bytes.items, chunk) };
-                    //     this.request_body_buf.clearAndFree(this.allocator);
-                    // } else {
-                    // TODO(port): ensureTotalCapacityPrecise can OOM in Zig; Rust Vec aborts.
-                    bytes.reserve_exact(total.saturating_sub(bytes.len()));
-                    bytes.extend_from_slice(chunk);
-                    debug_assert_eq!(bytes.len(), total);
-                    *body = Body::Value::InternalBlob(WebCore::InternalBlob {
-                        bytes: core::mem::take(bytes),
-                        was_string: false,
-                    });
-                    // }
-                    break 'getter;
-                }
-                this.request_body_buf = Vec::new();
+                // Vec aborts on OOM (repo-wide abort-on-OOM policy).
+                bytes.reserve_exact(total.saturating_sub(bytes.len()));
+                bytes.extend_from_slice(chunk);
+                debug_assert_eq!(bytes.len(), total);
 
-                if matches!(old, Body::Value::Locked(_)) {
+                {
                     let _exit = vm.enter_event_loop_scope();
-
-                    let _ = Body::Value::resolve(&mut old, body, global_this, None); // TODO: properly propagate exception upwards
+                    let context = this.script_context();
+                    let _ = body.fulfill(bytes, &global_this.js_thread(context)); // TODO: properly propagate exception upwards
                 }
+                // A complete body belongs to the `Request` alone, so ending the request can't fail it.
+                this.request_body_take_unref();
                 return;
             }
 
-            if this.request_body_buf.capacity() == 0 {
-                this.request_body_buf.reserve_exact(
-                    this.request_body_content_len
-                        .min(MAX_REQUEST_BODY_PREALLOCATE_LENGTH),
-                );
+            this.request_body_buf.with_mut(|buf| {
+                if buf.capacity() == 0 {
+                    // A multiplexed peer controls content-length on up to
+                    // MAX_CONCURRENT_STREAMS requests at once; don't let the
+                    // first byte of each reserve more than its initial window.
+                    let cap = if MUX {
+                        MUX_REQUEST_BODY_PREALLOCATE_LENGTH
+                    } else {
+                        MAX_REQUEST_BODY_PREALLOCATE_LENGTH
+                    };
+                    buf.reserve_exact(this.request_body_content_len.get().min(cap));
+                }
+                buf.extend_from_slice(chunk);
+            });
+
+            // Pre-stream backpressure; resumed by `on_stream_drained` / `on_start_buffering`.
+            let mark = if MUX {
+                MUX_REQUEST_BODY_HIGH_WATER_MARK
+            } else {
+                REQUEST_BODY_HIGH_WATER_MARK
+            };
+            if !this.flags.request_body_buffer_all() && this.request_body_buf.get().len() >= mark {
+                this.pause_request_body_socket();
             }
-            this.request_body_buf.extend_from_slice(chunk);
         }
     }
 
-    pub fn on_start_streaming_request_body(&mut self) -> WebCore::DrainResult {
+    fn pause_request_body_socket(&self) {
+        if self.flags.request_body_paused() {
+            return;
+        }
+        let Some(resp) = self.resp.get() else {
+            return;
+        };
+        ctx_log!("pauseRequestBodySocket");
+        self.flags.set_request_body_paused(true);
+        resp.pause();
+    }
+
+    fn resume_request_body_socket(&self) {
+        if !self.flags.request_body_paused() {
+            return;
+        }
+        ctx_log!("resumeRequestBodySocket");
+        self.flags.set_request_body_paused(false);
+        if let Some(resp) = self.live_resp() {
+            resp.resume();
+        }
+    }
+
+    /// `resp` for everything outside the end/abort paths (`server.requestIP()`,
+    /// `server.timeout()`, request-body resume): `None` once a streaming sink
+    /// has set `ended_response`, after which `resp` may point at a freed
+    /// `us_socket_t` (see `end_already_responded_stream`; the sink resumed it).
+    #[inline]
+    fn live_resp(&self) -> Option<uws::AnyResponse> {
+        if let Some(sink) = self.sink.get() {
+            // SAFETY: `sink` is owned by this context and freed in `handle_resolve_stream`/`deinit`.
+            if unsafe { (*sink.as_ptr()).ended_response } {
+                return None;
+            }
+        }
+        self.resp.get()
+    }
+
+    /// Detach the body ByteStream's producer back-pointer (the stream can outlive this ctx in JS).
+    fn detach_request_body_producer(&self) {
+        let Some(readable) = self.request_body_readable_stream_ref.get().get() else {
+            return;
+        };
+        if let Some(bytes) = readable.ptr.bytes() {
+            let source = bytes.parent_const();
+            source.producer.set(WebCore::streams::SourceHandle::None);
+        }
+    }
+
+    pub(crate) fn on_request_body_stream_drained(&self) {
+        let this = self;
+        if !this.flags.request_body_paused() {
+            return;
+        }
+        this.flags.set_request_body_paused(false);
+        if this.resp.get().is_none()
+            || this.flags.aborted()
+            || this.try_server().is_none_or(|s| s.terminated())
+        {
+            return;
+        }
+        if let Some(resp) = this.live_resp() {
+            resp.resume();
+        }
+    }
+
+    pub(crate) fn on_start_streaming_request_body(&self) -> WebCore::DrainResult {
         ctx_log!("onStartStreamingRequestBody");
         if self.is_aborted_or_ended() {
             return WebCore::DrainResult::Aborted;
         }
 
+        if let Some(resp) = self.live_resp() {
+            resp.grow_request_window();
+        }
         // This means we have received part of the body but not the whole thing
-        if !self.request_body_buf.is_empty() {
-            let emptied = core::mem::take(&mut self.request_body_buf);
-            // Count the drained pre-stream bytes against maxRequestBodySize so
-            // the streaming-path limit check sees the full body length, not
-            // just the chunks that arrive after the stream becomes active.
-            self.request_body_streamed_len =
-                self.request_body_streamed_len.saturating_add(emptied.len());
+        let emptied = self.request_body_buf.replace(Vec::new());
+        if !emptied.is_empty() {
             let cap = emptied.capacity();
             return WebCore::DrainResult::Owned {
                 list: emptied,
@@ -3776,19 +3993,29 @@ where
                 },
             };
         }
+        self.request_body_buf.set(emptied);
 
-        WebCore::DrainResult::EstimatedSize(self.request_body_content_len)
+        WebCore::DrainResult::EstimatedSize(self.request_body_content_len.get())
     }
 
-    pub fn on_start_buffering(&mut self) {
-        if let Some(server) = self.server {
+    pub(crate) fn on_start_buffering(&self) {
+        if let Some(server) = self.try_server() {
             ctx_log!("onStartBuffering");
+            // `.text()`/`.json()` want the whole body; disable pre-stream backpressure.
+            self.flags.set_request_body_buffer_all(true);
+            self.resume_request_body_socket();
+            if let Some(resp) = self.live_resp() {
+                resp.grow_request_window();
+            }
             // TODO: check if is someone calling onStartBuffering other than onStartBufferingCallback
             // if is not, this should be removed and only keep protect + setAbortHandler
             // HTTP/3 (RFC 9114): Content-Length is optional; the body is
             // delimited by stream FIN, so the H1 "no CL + no TE ⇒ empty"
             // shortcut would drop it.
-            if !HTTP3 && !self.flags.is_transfer_encoding() && self.request_body_content_len == 0 {
+            if !MUX
+                && !self.flags.is_transfer_encoding()
+                && self.request_body_content_len.get() == 0
+            {
                 // no content-length or 0 content-length
                 // no transfer-encoding
                 if let Some(body) = self.request_body_mut() {
@@ -3797,50 +4024,44 @@ where
                         l.on_receive_value = None;
                     }
                     let mut new_body: Body::Value = Body::Value::Null;
-                    // SAFETY: BACKREF
                     let global_this = server.global_this();
-                    let _ = Body::Value::resolve(&mut old, &mut new_body, global_this, None); // TODO: properly propagate exception upwards
+                    let _ = Body::Value::resolve(
+                        &mut old,
+                        &mut new_body,
+                        &global_this.js_thread(server.context()),
+                    ); // TODO: properly propagate exception upwards
                     *body = new_body;
                 }
             }
         }
     }
 
-    /// # Safety
-    /// `ptr` must be a `*mut RequestContext` previously registered as the body callback context.
     pub(crate) fn on_request_body_readable_stream_available(
-        ptr: *mut c_void,
+        ptr: NonNull<c_void>,
         global_this: &JSGlobalObject,
         readable: WebCore::ReadableStream,
     ) {
-        // SAFETY: caller upholds the fn-level contract — `ptr` is the
-        // `*mut RequestContext` registered as the body callback context.
-        let this = unsafe { bun_ptr::callback_ctx::<Self>(ptr) };
-        debug_assert!(!this.request_body_readable_stream_ref.has());
-        this.request_body_readable_stream_ref =
-            readable_stream::Strong::init(readable, global_this);
+        // SAFETY: `ptr` is the registered live body-callback context.
+        let this = unsafe { ptr.cast::<Self>().as_ref() };
+        debug_assert!(!this.request_body_readable_stream_ref.with_mut(|s| s.has()));
+        this.request_body_readable_stream_ref
+            .set(readable_stream::Strong::init(readable, global_this));
     }
 
-    /// # Safety
-    /// `this` must be a `*mut RequestContext` previously registered as the body callback context.
-    pub(crate) fn on_start_buffering_callback(this: *mut c_void) {
-        // SAFETY: caller upholds the fn-level contract — `this` is the
-        // `*mut RequestContext` registered as the body callback context.
-        unsafe { bun_ptr::callback_ctx::<Self>(this) }.on_start_buffering();
+    pub(crate) fn on_start_buffering_callback(this: NonNull<c_void>) {
+        // SAFETY: `this` is the registered live body-callback context.
+        unsafe { this.cast::<Self>().as_ref() }.on_start_buffering();
     }
 
-    /// # Safety
-    /// `this` must be a `*mut RequestContext` previously registered as the body callback context.
     pub(crate) fn on_start_streaming_request_body_callback(
-        this: *mut c_void,
+        this: NonNull<c_void>,
     ) -> WebCore::DrainResult {
-        // SAFETY: caller upholds the fn-level contract — `this` is the
-        // `*mut RequestContext` registered as the body callback context.
-        unsafe { bun_ptr::callback_ctx::<Self>(this) }.on_start_streaming_request_body()
+        // SAFETY: `this` is the registered live body-callback context.
+        unsafe { this.cast::<Self>().as_ref() }.on_start_streaming_request_body()
     }
 
-    pub fn get_remote_socket_info(&self) -> Option<uws::SocketAddress> {
-        let resp = self.resp?;
+    pub(crate) fn get_remote_socket_info(&self) -> Option<uws::SocketAddress> {
+        let resp = self.live_resp()?;
         // `AnyResponse::get_remote_socket_info` returns the uws_sys
         // variant; convert to the owned `bun_uws::SocketAddress`.
         // SAFETY: FFI handle
@@ -3852,20 +4073,11 @@ where
         })
     }
 
-    pub fn set_timeout(&mut self, seconds: c_uint) -> bool {
-        if let Some(resp) = self.resp {
+    pub(crate) fn set_timeout(&self, seconds: c_uint) -> bool {
+        if let Some(resp) = self.live_resp() {
             // SAFETY: FFI handle
             resp.timeout(seconds.min(255) as u8);
-            if seconds > 0 {
-                // we only set the timeout callback if we wanna the timeout event to be triggered
-                // the connection will be closed so the abort handler will be called after the timeout
-                if let Some(req) = self.request_weakref.get() {
-                    if shim::iec_has_callback(&req.internal_event_callback) {
-                        self.set_timeout_handler();
-                    }
-                }
-            } else {
-                // if the timeout is 0, we don't need to trigger the timeout event
+            if seconds == 0 {
                 // SAFETY: FFI handle
                 resp.clear_timeout();
             }
@@ -3876,174 +4088,224 @@ where
 }
 
 const MAX_REQUEST_BODY_PREALLOCATE_LENGTH: usize = 1024 * 256;
+const MUX_REQUEST_BODY_PREALLOCATE_LENGTH: usize = 64 * 1024;
 
-// Trap host fn for the `(false, _, true)` arms of `exported_host_fns`. Those
-// `RequestContext` monomorphs (plain-HTTP/3) are type-reachable via the
-// blanket H3 impls but never serve requests at runtime — HTTP/3 always
-// implies TLS. If a future refactor ever routes a promise reaction through
-// one, fail loudly here instead of silently mismatching `promiseHandlerID`.
-bun_jsc::jsc_host_abi! {
-    #[cold]
-    unsafe fn unreachable_host_fn(_g: *mut JSGlobalObject, _f: *mut CallFrame) -> JSValue {
-        unreachable!("RequestContext promise reaction for non-TLS HTTP/3 instantiation");
+/// Pause socket reads at this many unconsumed request-body bytes (two 512 KB uWS recv buffers).
+const REQUEST_BODY_HIGH_WATER_MARK: usize = 1024 * 1024;
+/// For an HTTP/2 or HTTP/3 body no handler has asked for yet. Under half of the HTTP/3 stream window, so the pause lands before lsquic raises the limit.
+const MUX_REQUEST_BODY_HIGH_WATER_MARK: usize = 256 * 1024;
+
+/// `RequestContext.bind.ts` has one set of reactions for each instantiation.
+const fn exported_host_fns(
+    ssl: bool,
+    debug: bool,
+    mux: bool,
+) -> (
+    bun_jsc::JSHostFn,
+    bun_jsc::JSHostFn,
+    bun_jsc::JSHostFn,
+    bun_jsc::JSHostFn,
+) {
+    use crate::generated_bindgen::request_context::*;
+    match (ssl, debug, mux) {
+        (false, false, false) => (
+            Bun__HTTPRequestContext__onResolve,
+            Bun__HTTPRequestContext__onReject,
+            Bun__HTTPRequestContext__onResolveStream,
+            Bun__HTTPRequestContext__onRejectStream,
+        ),
+        (true, false, false) => (
+            Bun__HTTPRequestContextTLS__onResolve,
+            Bun__HTTPRequestContextTLS__onReject,
+            Bun__HTTPRequestContextTLS__onResolveStream,
+            Bun__HTTPRequestContextTLS__onRejectStream,
+        ),
+        (false, true, false) => (
+            Bun__HTTPRequestContextDebug__onResolve,
+            Bun__HTTPRequestContextDebug__onReject,
+            Bun__HTTPRequestContextDebug__onResolveStream,
+            Bun__HTTPRequestContextDebug__onRejectStream,
+        ),
+        (true, true, false) => (
+            Bun__HTTPRequestContextDebugTLS__onResolve,
+            Bun__HTTPRequestContextDebugTLS__onReject,
+            Bun__HTTPRequestContextDebugTLS__onResolveStream,
+            Bun__HTTPRequestContextDebugTLS__onRejectStream,
+        ),
+        (false, false, true) => (
+            Bun__HTTPRequestContextMux__onResolve,
+            Bun__HTTPRequestContextMux__onReject,
+            Bun__HTTPRequestContextMux__onResolveStream,
+            Bun__HTTPRequestContextMux__onRejectStream,
+        ),
+        (true, false, true) => (
+            Bun__HTTPRequestContextMuxTLS__onResolve,
+            Bun__HTTPRequestContextMuxTLS__onReject,
+            Bun__HTTPRequestContextMuxTLS__onResolveStream,
+            Bun__HTTPRequestContextMuxTLS__onRejectStream,
+        ),
+        (false, true, true) => (
+            Bun__HTTPRequestContextDebugMux__onResolve,
+            Bun__HTTPRequestContextDebugMux__onReject,
+            Bun__HTTPRequestContextDebugMux__onResolveStream,
+            Bun__HTTPRequestContextDebugMux__onRejectStream,
+        ),
+        (true, true, true) => (
+            Bun__HTTPRequestContextDebugMuxTLS__onResolve,
+            Bun__HTTPRequestContextDebugMuxTLS__onReject,
+            Bun__HTTPRequestContextDebugMuxTLS__onResolveStream,
+            Bun__HTTPRequestContextDebugMuxTLS__onRejectStream,
+        ),
     }
 }
 
-// ─── per-monomorphization C-ABI exports ──────────────────────────────────────
-// Zig: `comptime { @export(&jsc.toJSHostFn(onResolve), .{ .name = export_prefix ++ "__onResolve" }); ... }`
-// where `export_prefix = "Bun__HTTPRequestContext" ++ (debug ? "Debug" : "") ++ (h3 ? "H3" : ssl ? "TLS" : "")`.
-// Rust generics cannot own `#[no_mangle]` symbols, so each of the 6 concrete
-// instantiations × 4 callbacks is spelled out via `request_ctx_exports!`. The
-// generic body lives on the `impl<ThisServer, ..> RequestContext` block above
-// (`on_resolve` / `on_reject` / `on_resolve_stream` / `on_reject_stream`); each
-// shim is the `toJSHostFn` result-mapping (`JsResult<JSValue>` → raw `JSValue`,
-// `.zero` on error) over the monomorphic associated fn.
-macro_rules! request_ctx_exports {
-    ($(
-        ($srv:ty, $ssl:literal, $dbg:literal, $h3:literal) =>
-        $on_resolve:ident, $on_reject:ident, $on_resolve_stream:ident, $on_reject_stream:ident
-    );* $(;)?) => {$(
-        // Named C-ABI symbols for the C++ side. The bodies forward to the
-        // generic `host_on_*` shims monomorphized at this tuple — `#[no_mangle]`
-        // pins the link name (Zig: `@export(&jsc.toJSHostFn(onResolve), …)`).
-        #[unsafe(no_mangle)]
-        #[bun_jsc::host_call]
-        pub fn $on_resolve(g: *mut JSGlobalObject, f: *mut CallFrame) -> JSValue {
-            host_on_resolve::<$srv, $ssl, $dbg, $h3>(g, f)
-        }
-        #[unsafe(no_mangle)]
-        #[bun_jsc::host_call]
-        pub fn $on_reject(g: *mut JSGlobalObject, f: *mut CallFrame) -> JSValue {
-            host_on_reject::<$srv, $ssl, $dbg, $h3>(g, f)
-        }
-        #[unsafe(no_mangle)]
-        #[bun_jsc::host_call]
-        pub fn $on_resolve_stream(g: *mut JSGlobalObject, f: *mut CallFrame) -> JSValue {
-            host_on_resolve_stream::<$srv, $ssl, $dbg, $h3>(g, f)
-        }
-        #[unsafe(no_mangle)]
-        #[bun_jsc::host_call]
-        pub fn $on_reject_stream(g: *mut JSGlobalObject, f: *mut CallFrame) -> JSValue {
-            host_on_reject_stream::<$srv, $ssl, $dbg, $h3>(g, f)
-        }
-    )*
+/// Returns what inspecting `value` threw: that can run user code (`[inspect.custom]`, `toString`).
+#[cold]
+fn print_invalid_response_error(global_this: &JSGlobalObject, value: JSValue) -> Option<JSValue> {
+    let class_name = value.get_class_info_name().unwrap_or(b"");
+    let mut inspect_error: Option<JSValue> = None;
 
-    /// Map the `(SSL, DEBUG, H3)` const-generic tuple to the concrete
-    /// `#[no_mangle]` promise-reaction exports above. Used by the blanket
-    /// `RequestContextHostFns` impl so `Self::ON_*` resolves to the *same*
-    /// address C++'s `GlobalObject::promiseHandlerID` compares against.
-    ///
-    /// Only the six instantiations spelled out in `request_ctx_exports!` are
-    /// ever constructed; the remaining `(false, _, true)` arms (plain-HTTP/3
-    /// without TLS) are unreachable and fall back to the generic shims so the
-    /// const-eval has a value of the right type.
-    const fn exported_host_fns(
-        ssl: bool,
-        debug: bool,
-        h3: bool,
-    ) -> (
-        bun_jsc::JSHostFn,
-        bun_jsc::JSHostFn,
-        bun_jsc::JSHostFn,
-        bun_jsc::JSHostFn,
-    ) {
-        match (ssl, debug, h3) {
-            $(
-                ($ssl, $dbg, $h3) => (
-                    $on_resolve,
-                    $on_reject,
-                    $on_resolve_stream,
-                    $on_reject_stream,
-                ),
-            )*
-            // `(false, _, true)` — plain-HTTP/3 — is type-instantiated by the
-            // blanket H3 impls in server_body.rs but never reaches the promise
-            // path at runtime (HTTP/3 requires TLS). We can't const-panic here
-            // because rustc evaluates this assoc const for every monomorph; a
-            // runtime trap keeps the failure loud without breaking the build.
-            _ => (
-                unreachable_host_fn,
-                unreachable_host_fn,
-                unreachable_host_fn,
-                unreachable_host_fn,
+    Output::enable_buffering();
+    let mut writer = Output::error_writer();
+
+    if class_name == b"Response" {
+        bun_core::err_generic!(
+            "Expected a native Response object, but received a polyfilled Response object. Bun.serve() only supports native Response objects.",
+        );
+    } else if !value.is_empty() && !global_this.has_exception() {
+        let mut formatter = jsc::ConsoleObject::Formatter::new(global_this);
+        formatter.quote_strings = true;
+        let mut received: Vec<u8> = Vec::new();
+        match formatter.format_value::<false>(value, &mut received) {
+            Ok(()) => bun_core::err_generic!(
+                "Expected a Response object, but received '{}'",
+                bstr::BStr::new(&received),
             ),
+            Err(err) => {
+                bun_core::err_generic!("Expected a Response object");
+                inspect_error = Some(global_this.take_error(err));
+            }
         }
+        // `formatter` drops here.
+    } else {
+        bun_core::err_generic!("Expected a Response object");
     }
-    };
-}
-request_ctx_exports! {
-    (crate::server::HTTPServer,       false, false, false) =>
-        Bun__HTTPRequestContext__onResolve,
-        Bun__HTTPRequestContext__onReject,
-        Bun__HTTPRequestContext__onResolveStream,
-        Bun__HTTPRequestContext__onRejectStream;
-    (crate::server::HTTPSServer,      true,  false, false) =>
-        Bun__HTTPRequestContextTLS__onResolve,
-        Bun__HTTPRequestContextTLS__onReject,
-        Bun__HTTPRequestContextTLS__onResolveStream,
-        Bun__HTTPRequestContextTLS__onRejectStream;
-    (crate::server::DebugHTTPServer,  false, true,  false) =>
-        Bun__HTTPRequestContextDebug__onResolve,
-        Bun__HTTPRequestContextDebug__onReject,
-        Bun__HTTPRequestContextDebug__onResolveStream,
-        Bun__HTTPRequestContextDebug__onRejectStream;
-    (crate::server::DebugHTTPSServer, true,  true,  false) =>
-        Bun__HTTPRequestContextDebugTLS__onResolve,
-        Bun__HTTPRequestContextDebugTLS__onReject,
-        Bun__HTTPRequestContextDebugTLS__onResolveStream,
-        Bun__HTTPRequestContextDebugTLS__onRejectStream;
-    (crate::server::HTTPSServer,      true,  false, true)  =>
-        Bun__HTTPRequestContextH3__onResolve,
-        Bun__HTTPRequestContextH3__onReject,
-        Bun__HTTPRequestContextH3__onResolveStream,
-        Bun__HTTPRequestContextH3__onRejectStream;
-    (crate::server::DebugHTTPSServer, true,  true,  true)  =>
-        Bun__HTTPRequestContextDebugH3__onResolve,
-        Bun__HTTPRequestContextDebugH3__onReject,
-        Bun__HTTPRequestContextDebugH3__onResolveStream,
-        Bun__HTTPRequestContextDebugH3__onRejectStream;
+
+    Output::flush();
+    if !global_this.has_exception() {
+        jsc::ConsoleObject::write_trace(&mut writer, global_this);
+    }
+    Output::flush();
+    inspect_error
 }
 
-pub struct StreamPair<'a, ThisServer, const SSL: bool, const DBG: bool, const H3: bool> {
-    pub this: &'a mut RequestContext<ThisServer, SSL, DBG, H3>,
+/// The file behind a `Bun.file()` response body.
+struct BodyFile {
+    fd: bun_sys::Fd,
+    /// `None` if `fd` is the caller's.
+    opened: Option<bun_sys::File>,
+    file_type: bun_io::FileType,
+    pollable: bool,
+    is_regular: bool,
+    size: BlobSizeType,
+}
+
+impl BodyFile {
+    /// The errno of a failure is there when it says something about the path.
+    #[inline(never)] // Once, not once for each kind of `RequestContext`.
+    fn open(
+        pathlike: &crate::webcore::node_types::PathOrFileDescriptor<'_>,
+        global_this: &JSGlobalObject,
+    ) -> Result<Self, (JSValue, Option<bun_sys::E>)> {
+        use crate::webcore::node_types::PathOrFileDescriptor;
+        let with_pathlike = |err: bun_sys::Error| match pathlike {
+            PathOrFileDescriptor::Path(path) => err.with_path(path.slice()),
+            PathOrFileDescriptor::Fd(fd) => err.with_fd(*fd),
+        };
+
+        let (fd, opened) = match pathlike {
+            PathOrFileDescriptor::Fd(fd) => (*fd, None),
+            PathOrFileDescriptor::Path(path) => {
+                let mut file_buf = bun_paths::Path::new();
+                let file = bun_sys::File::open(
+                    path.slice_z(&mut file_buf),
+                    bun_sys::O::RDONLY | bun_sys::O::NONBLOCK | bun_sys::O::CLOEXEC,
+                    0,
+                )
+                .map_err(|err| {
+                    let errno = err.get_errno();
+                    (with_pathlike(err).to_js(global_this), Some(errno))
+                })?;
+                (file.fd(), Some(file))
+            }
+        };
+
+        let stat =
+            bun_sys::fstat(fd).map_err(|err| (with_pathlike(err).to_js(global_this), None))?;
+
+        let mode = stat.st_mode as bun_sys::Mode;
+        if bun_sys::S::ISDIR(mode) {
+            let err = with_pathlike(bun_sys::Error {
+                errno: bun_sys::E::EISDIR as _,
+                syscall: bun_sys::Tag::read,
+                ..Default::default()
+            });
+            let mut sys: jsc::SystemError = err.to_system_error().into();
+            sys.message = BunString::static_("Cannot stream a directory as a response body");
+            return Err((sys.to_error_instance(global_this), Some(bun_sys::E::EISDIR)));
+        }
+        let (file_type, pollable) = if bun_sys::S::ISFIFO(mode) || bun_sys::S::ISCHR(mode) {
+            (bun_io::FileType::Pipe, true)
+        } else if bun_sys::S::ISSOCK(mode) {
+            (bun_io::FileType::Socket, true)
+        } else {
+            (bun_io::FileType::File, false)
+        };
+
+        Ok(Self {
+            fd,
+            opened,
+            file_type,
+            pollable,
+            is_regular: bun_sys::S::ISREG(mode),
+            size: BlobSizeType::try_from(stat.st_size.max(0)).unwrap(),
+        })
+    }
+}
+
+struct StreamPair<'a, const SSL: bool, const DBG: bool, const MUX: bool> {
+    pub this: &'a RequestContext<SSL, DBG, MUX>,
     pub stream: WebCore::ReadableStream,
 }
 
-pub struct HeaderResponseSizePair<'a, ThisServer, const SSL: bool, const DBG: bool, const H3: bool>
-{
-    pub this: &'a mut RequestContext<ThisServer, SSL, DBG, H3>,
-    pub size: usize,
+struct HeaderResponsePair<'a, const SSL: bool, const DBG: bool, const MUX: bool> {
+    pub this: &'a RequestContext<SSL, DBG, MUX>,
+    pub(crate) response: WrapperGuard<'a, Response>,
 }
 
-pub struct HeaderResponsePair<'a, ThisServer, const SSL: bool, const DBG: bool, const H3: bool> {
-    pub this: &'a mut RequestContext<ThisServer, SSL, DBG, H3>,
-    pub response: &'a mut Response,
+struct PathnameFormatter<'a, const SSL: bool, const DBG: bool, const MUX: bool> {
+    ctx: &'a RequestContext<SSL, DBG, MUX>,
 }
 
-pub struct PathnameFormatter<'a, ThisServer, const SSL: bool, const DBG: bool, const H3: bool> {
-    ctx: &'a RequestContext<ThisServer, SSL, DBG, H3>,
-}
-
-impl<'a, ThisServer, const SSL: bool, const DBG: bool, const H3: bool> core::fmt::Display
-    for PathnameFormatter<'a, ThisServer, SSL, DBG, H3>
-where
-    ThisServer: ServerLike + 'static,
+impl<'a, const SSL: bool, const DBG: bool, const MUX: bool> core::fmt::Display
+    for PathnameFormatter<'a, SSL, DBG, MUX>
 {
     fn fmt(&self, writer: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let this = self.ctx;
 
-        if !this.pathname.is_empty() {
-            return write!(writer, "{}", this.pathname);
+        let pathname = this.pathname.get();
+        if !pathname.is_empty() {
+            return write!(writer, "{}", pathname);
         }
 
         if !this.flags.has_abort_handler() {
-            if let Some(req) = this.req {
+            if let Some(req) = this.req.get() {
                 // Inlined `req_url` body to avoid carrying the
                 // `Transport`/`NativePromiseContextType` bounds onto this
                 // formatter impl.
                 // SAFETY: req is the live uWS request handle.
                 let url: &[u8] = unsafe {
-                    if H3 {
+                    if MUX {
                         (*req.cast::<bun_uws_sys::h3::Request>()).url()
                     } else {
                         (*req.cast::<bun_uws_sys::Request>()).url()
@@ -4057,41 +4319,26 @@ where
     }
 }
 
-// `WebCore::Wrap<Self>::init(this)` requires `Self: PipeHandler`.
-impl<ThisServer, const SSL_ENABLED: bool, const DEBUG_MODE: bool, const HTTP3: bool>
-    WebCore::PipeHandler for RequestContext<ThisServer, SSL_ENABLED, DEBUG_MODE, HTTP3>
-where
-    ThisServer: ServerLike + 'static,
-{
-    fn on_pipe(&mut self, stream: WebCore::streams::Result) {
-        // Forward to the inherent associated fn (not method-dispatched to avoid
-        // recursing into this trait impl).
-        RequestContext::on_pipe(self, stream)
-    }
-}
-
 // Retained only for `renderMetadata` to compute Content-Range / Content-Length
 // for file-blob bodies; the actual fd/socket bookkeeping lives in
 // `FileResponseStream` now.
 #[derive(Default, Clone, Copy)]
-pub struct SendfileContext {
-    pub remain: BlobSizeType,
+pub(crate) struct SendfileContext {
+    pub(crate) remain: BlobSizeType,
     pub offset: BlobSizeType,
     /// When non-zero, the Content-Range total (`/{total}` instead of `/*`).
-    pub total: BlobSizeType,
+    pub(crate) total: BlobSizeType,
 }
 
-// `NewFlags(comptime debug_mode: bool)` — packed struct(u16). All fields are bool
-// (with two debug-conditional ones), so `bitflags!` over u16 works. The Zig void/padding
-// fields collapse to absent bits in release; here we keep all bits and just gate the
-// `is_web_browser_navigation` / `has_finalized` accessors on the const params.
+// All flags are bool (with two debug-conditional ones). We keep all bits in
+// every build and just gate the `is_web_browser_navigation` / `has_finalized`
+// accessors on the const params.
 bitflags::bitflags! {
     #[derive(Default, Clone, Copy)]
-    pub struct FlagsBits: u16 {
+    struct FlagsBits: u32 {
         const HAS_MARKED_COMPLETE         = 1 << 0;
         const HAS_MARKED_PENDING          = 1 << 1;
         const HAS_ABORT_HANDLER           = 1 << 2;
-        const HAS_TIMEOUT_HANDLER         = 1 << 3;
         const HAS_SENDFILE_CTX            = 1 << 4;
         const HAS_CALLED_ERROR_HANDLER    = 1 << 5;
         const NEEDS_CONTENT_LENGTH        = 1 << 6;
@@ -4104,26 +4351,32 @@ bitflags::bitflags! {
         /// Used to avoid looking at the uws.Request struct after it's been freed
         const IS_WEB_BROWSER_NAVIGATION   = 1 << 10;
         const HAS_WRITTEN_STATUS          = 1 << 11;
-        const RESPONSE_PROTECTED          = 1 << 12;
         const ABORTED                     = 1 << 13;
         const HAS_FINALIZED               = 1 << 14;
-        const IS_ERROR_PROMISE_PENDING    = 1 << 15;
+        /// Socket reads are paused because the request-body buffer is over its high-water mark.
+        const REQUEST_BODY_PAUSED         = 1 << 16;
+        /// `on_start_buffering` fired (`.text()` etc.); skip pre-stream backpressure.
+        const REQUEST_BODY_BUFFER_ALL     = 1 << 17;
+        /// The body outgrew `maxRequestBodySize`, so its reads reject with that error.
+        const REQUEST_BODY_REFUSED        = 1 << 18;
     }
 }
 
 #[repr(transparent)]
-#[derive(Default, Clone, Copy)]
-pub struct Flags<const DEBUG_MODE: bool>(FlagsBits);
+#[derive(Default)]
+pub(crate) struct Flags<const DEBUG_MODE: bool>(Cell<FlagsBits>);
 
 macro_rules! flag_accessor {
     ($get:ident, $set:ident, $bit:ident) => {
         #[inline]
-        pub fn $get(&self) -> bool {
-            self.0.contains(FlagsBits::$bit)
+        pub(crate) fn $get(&self) -> bool {
+            self.0.get().contains(FlagsBits::$bit)
         }
         #[inline]
-        pub fn $set(&mut self, v: bool) {
-            self.0.set(FlagsBits::$bit, v)
+        pub(crate) fn $set(&self, v: bool) {
+            let mut bits = self.0.get();
+            bits.set(FlagsBits::$bit, v);
+            self.0.set(bits);
         }
     };
 }
@@ -4140,11 +4393,6 @@ impl<const DEBUG_MODE: bool> Flags<DEBUG_MODE> {
         HAS_MARKED_PENDING
     );
     flag_accessor!(has_abort_handler, set_has_abort_handler, HAS_ABORT_HANDLER);
-    flag_accessor!(
-        has_timeout_handler,
-        set_has_timeout_handler,
-        HAS_TIMEOUT_HANDLER
-    );
     flag_accessor!(has_sendfile_ctx, set_has_sendfile_ctx, HAS_SENDFILE_CTX);
     flag_accessor!(
         has_called_error_handler,
@@ -4176,67 +4424,68 @@ impl<const DEBUG_MODE: bool> Flags<DEBUG_MODE> {
         set_has_written_status,
         HAS_WRITTEN_STATUS
     );
-    flag_accessor!(
-        response_protected,
-        set_response_protected,
-        RESPONSE_PROTECTED
-    );
     flag_accessor!(aborted, set_aborted, ABORTED);
     flag_accessor!(
-        is_error_promise_pending,
-        set_is_error_promise_pending,
-        IS_ERROR_PROMISE_PENDING
+        request_body_paused,
+        set_request_body_paused,
+        REQUEST_BODY_PAUSED
+    );
+    flag_accessor!(
+        request_body_buffer_all,
+        set_request_body_buffer_all,
+        REQUEST_BODY_BUFFER_ALL
+    );
+    flag_accessor!(
+        request_body_refused,
+        set_request_body_refused,
+        REQUEST_BODY_REFUSED
     );
 
     #[inline]
-    pub fn is_web_browser_navigation(self) -> bool {
-        DEBUG_MODE && self.0.contains(FlagsBits::IS_WEB_BROWSER_NAVIGATION)
+    pub(crate) fn is_web_browser_navigation(&self) -> bool {
+        DEBUG_MODE && self.0.get().contains(FlagsBits::IS_WEB_BROWSER_NAVIGATION)
     }
     #[inline]
-    pub fn set_is_web_browser_navigation(&mut self, v: bool) {
+    pub(crate) fn set_is_web_browser_navigation(&self, v: bool) {
         if DEBUG_MODE {
-            self.0.set(FlagsBits::IS_WEB_BROWSER_NAVIGATION, v)
+            let mut bits = self.0.get();
+            bits.set(FlagsBits::IS_WEB_BROWSER_NAVIGATION, v);
+            self.0.set(bits);
         }
     }
 
     #[inline]
-    pub fn has_finalized(self) -> bool {
-        cfg!(debug_assertions) && self.0.contains(FlagsBits::HAS_FINALIZED)
+    pub(crate) fn has_finalized(&self) -> bool {
+        cfg!(debug_assertions) && self.0.get().contains(FlagsBits::HAS_FINALIZED)
     }
+    #[cfg(debug_assertions)]
     #[inline]
-    pub fn set_has_finalized(&mut self, v: bool) {
-        #[cfg(debug_assertions)]
-        self.0.set(FlagsBits::HAS_FINALIZED, v);
-        #[cfg(not(debug_assertions))]
-        let _ = v;
+    pub(crate) fn set_has_finalized(&self, v: bool) {
+        let mut bits = self.0.get();
+        bits.set(FlagsBits::HAS_FINALIZED, v);
+        self.0.set(bits);
     }
 }
 
-fn get_content_type(headers: Option<&mut FetchHeaders>, blob: &AnyBlob) -> (MimeType, bool, bool) {
+/// RFC 9110 5.6.4 `qdtext`: a byte a quoted-string can carry without a backslash escape.
+fn is_qdtext(byte: u8) -> bool {
+    matches!(byte, b'\t' | b' ' | 0x21 | 0x23..=0x5B | 0x5D..=0x7E | 0x80..=0xFF)
+}
+
+fn get_content_type(headers: Option<&FetchHeaders>, blob: &AnyBlob) -> (MimeType, bool) {
     let mut needs_content_type = true;
-    let mut content_type_needs_free = false;
 
     let content_type: MimeType = 'brk: {
         if let Some(headers_) = headers {
             if let Some(content) = headers_.fast_get(jsc::HTTPHeaderName::ContentType) {
                 needs_content_type = false;
 
-                let content_slice = content.to_slice();
-                // Zig: `if (content_slice.allocator.isNull()) null else allocator` —
-                // i.e. dupe only when the latin1/utf16 slice was heap-converted.
-                let dupe = matches!(content_slice, bun_core::ZigStringSlice::Owned(_));
-                let mt = MimeType::init(
-                    content_slice.slice(),
-                    dupe,
-                    Some(&mut content_type_needs_free),
-                );
-                drop(content_slice);
-                break 'brk mt;
+                break 'brk MimeType::init(content.to_utf8().slice());
             }
         }
 
         if !blob.content_type().is_empty() {
-            bun_http_types::MimeType::by_name(blob.content_type())
+            MimeType::init(blob.content_type())
         } else if let Some(content) = bun_http_types::MimeType::sniff(blob.slice()) {
             content
         } else if blob.was_string() {
@@ -4248,12 +4497,7 @@ fn get_content_type(headers: Option<&mut FetchHeaders>, blob: &AnyBlob) -> (Mime
         }
     };
 
-    (content_type, needs_content_type, content_type_needs_free)
+    (content_type, needs_content_type)
 }
 
-// `ServerLike` lives in `crate::server` (mod.rs) and is impl'd for the four
-// `NewServer` monomorphizations.
-
 static WELCOME_PAGE_HTML_GZ: &[u8] = include_bytes!("../api/welcome-page.html.gz");
-
-// ported from: src/runtime/server/RequestContext.zig

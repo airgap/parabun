@@ -1,5 +1,7 @@
 // @ts-nocheck
 import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isASAN, isDebug, normalizeBunSnapshot } from "harness";
+import { join } from "node:path";
 import DecoratedClass from "./decorator-export-default-class-fixture";
 import DecoratedAnonClass from "./decorator-export-default-class-fixture-anon";
 
@@ -1019,6 +1021,24 @@ test("export default class works (anonymous name)", () => {
   expect(new DecoratedAnonClass()["methoddecorated"]).toBe(true);
 });
 
+test("field with supra-BMP string-literal key and initializer is assigned under the correct key", () => {
+  function dec(_t: any, _k: any) {}
+  class Foo {
+    @dec "\u{20BB7}\u{91BB6}": number = 42;
+    @dec static "\u{20BB7}\u{91BB6}": number = 7;
+  }
+  const f = new Foo();
+  expect({
+    instance: f["\u{20BB7}\u{91BB6}"],
+    instanceKeys: Object.getOwnPropertyNames(f),
+    staticVal: Foo["\u{20BB7}\u{91BB6}"],
+  }).toEqual({
+    instance: 42,
+    instanceKeys: ["\u{20BB7}\u{91BB6}"],
+    staticVal: 7,
+  });
+});
+
 test("decorator and declare", () => {
   let counter = 0;
   function d1() {
@@ -1035,4 +1055,130 @@ test("decorator and declare", () => {
 
   new A();
   expect(counter).toBe(1);
+});
+
+test("removes decorated declare and abstract fields from a class expression", async () => {
+  const source = `
+    const A = class {
+      @dec declare a: number;
+      @dec static declare b: number;
+      @dec abstract c: string;
+      @dec declare [key]: number;
+      @dec declare private d: number;
+      e = 1;
+      @dec f = 2;
+      @dec m() {}
+    };
+  `;
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const transpiler = new Bun.Transpiler({
+          loader: "ts",
+          tsconfig: { compilerOptions: { experimentalDecorators: true } },
+        });
+        process.stdout.write(transpiler.transformSync(${JSON.stringify(source)}));
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(normalizeBunSnapshot(stdout)).toMatchInlineSnapshot(`
+    "const A = class {
+      e = 1;
+      f = 2;
+      m() {}
+    };"
+  `);
+  expect(exitCode).toBe(0);
+});
+
+test("lowering many decorated instance fields into a large constructor body stays linear", async () => {
+  // M fields and N statements together cost what each costs alone, 1x to 1.3x the sum. If the splice-after-super()
+  // were O(M*N) instead of O(M+N), it would be ~3x (debug) / over 100x (release).
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        function gen(M, N) {
+          let src = "function d(t,k){}\\nclass Base {}\\nclass Foo extends Base {\\n";
+          for (let i = 0; i < M; i++) src += "@d f" + i + " = " + i + ";\\n";
+          src += "constructor() {\\nsuper();\\n";
+          src += Buffer.alloc(N * 2, "{}").toString();
+          src += "\\n}\\n}\\n";
+          return src;
+        }
+        const t = new Bun.Transpiler({
+          loader: "ts",
+          tsconfig: { compilerOptions: { experimentalDecorators: true } },
+        });
+        function time(M, src) {
+          const start = process.cpuUsage();
+          const out = t.transformSync(src);
+          const { user, system } = process.cpuUsage(start);
+          if (!out.includes("this.f0 = 0") || !out.includes("this.f" + (M - 1) + " = " + (M - 1)))
+            throw new Error("instance-field initializers missing from lowered constructor at M=" + M);
+          return (user + system) / 1000;
+        }
+        // In time of the processor, and added up: Windows counts it in ticks of 15.6 ms.
+        const [fields, statements, both] = [gen(50000, 100), gen(100, 500000), gen(50000, 500000)];
+        let [apart, together] = [0, 0];
+        for (let i = 0; i < ${isDebug ? 1 : 7}; i++) {
+          apart += time(50000, fields) + time(100, statements);
+          together += time(50000, both);
+        }
+        console.log(JSON.stringify({ apart, together }));
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 60_000,
+    killSignal: "SIGKILL",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toMatchObject({
+    stdout: expect.stringMatching(/^\{"apart":[\d.]+,"together":[\d.]+\}\n$/),
+    exitCode: 0,
+  });
+  const { apart, together } = JSON.parse(stdout);
+  expect(together / apart).toBeLessThan(2);
+}, 90_000);
+
+test.skipIf(!isASAN)("the metadata of a dotted type does not leak", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        // Out of the module loader's stack, whose leaks are suppressed.
+        await new Promise(resolve => setImmediate(resolve));
+        const compilerOptions = { experimentalDecorators: true, emitDecoratorMetadata: true };
+        const t = new Bun.Transpiler({ loader: "ts", tsconfig: { compilerOptions } });
+        for (const type of ["a.b", "a.b.c.d", "a.b<T>.c", "(a.b).c", "a.b!.c"]) {
+          const out = t.transformSync("class A { @d p: " + type + " }");
+          console.log(out.match(/"design:type", .* Object : (.*)\\)/)[1]);
+        }
+      `,
+    ],
+    env: {
+      ...bunEnv,
+      ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=1"].filter(Boolean).join(":"),
+      LSAN_OPTIONS: `print_suppressions=0:suppressions=${join(import.meta.dirname, "../../leaksan.supp")}`,
+      BUN_DESTRUCT_VM_ON_EXIT: "1",
+    },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "a.b\na.b.c.d\na.b.c\na.b.c\na.b.c\n",
+    stderr: "",
+    exitCode: 0,
+  });
 });

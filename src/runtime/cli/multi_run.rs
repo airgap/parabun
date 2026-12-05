@@ -1,29 +1,31 @@
-use core::ffi::{c_char, c_void};
-use core::ptr;
+use core::cell::Cell;
+#[cfg(unix)]
+use core::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use crate::Error;
 use bun_collections::{StringArrayHashMap, VecExt};
 use bun_core::strings;
-use bun_core::{self as bun, Error, Global, Output, UnwrapOrOom, err};
+use bun_core::{self as bun, Global, Output, UnwrapOrOom, ZStr};
 use bun_event_loop::EventLoopHandle;
 use bun_event_loop::MiniEventLoop::MiniEventLoop;
-use bun_io::BufferedReader;
-use bun_paths::{self as path, PathBuffer};
-use bun_resolver::package_json::{IncludeDependencies, IncludeScripts};
+use bun_install::lifecycle_script_runner::ScriptArgv;
+use bun_install::package_manager::workspace_selection;
+use bun_io::{BufferedReader, IoEvent, Owner, PollTag};
+use bun_paths as path;
 
 use crate::Command;
 use crate::filter_arg as FilterArg;
-use crate::run_command::RunCommand;
+use crate::run_command::{ConfigureEnvOptions, RunCommand};
 
 // `bun.spawn` (Process/Status/SpawnOptions/Rusage/spawnProcess) —
-// lives under src/runtime/api/bun/process.zig → crate::api::bun::process.
-#[cfg(unix)]
+// lives under crate::api::bun::process.
 use crate::api::bun::process::SpawnResultExt as _;
 use crate::api::bun::process::{
-    self as spawn, Process, Rusage, SpawnOptions, SpawnProcessResult, Status,
-    event_loop_handle_to_ctx,
+    self as spawn, SpawnOptions, SpawnResult, Status, event_loop_handle_to_ctx,
 };
+use bun_collections::index_sort;
 use bun_dotenv::Loader as DotEnvLoader;
 type OutputWriter = bun_core::io::Writer;
 
@@ -38,229 +40,220 @@ type OwnedScriptsMap = StringArrayHashMap<Box<[u8]>>;
 
 struct ScriptConfig {
     label: Box<[u8]>,
+    /// Of the script in package.json. Empty: it is not one.
+    name: Box<[u8]>,
     command: Box<[u8]>,
     cwd: Box<[u8]>,
     /// PATH env var value for this script
     path: Box<[u8]>,
+    /// Index of its group: pre, main and post scripts run in turn and share a color.
+    group: usize,
 }
 
-/// Wraps a BufferedReader and tracks whether it represents stdout or stderr,
-/// so output can be routed to the correct parent stream.
-pub struct PipeReader<'a> {
-    reader: BufferedReader,
-    handle: *const ProcessHandle<'a>, // set in ProcessHandle::start()
+/// What the callbacks of every script need.
+struct Shared {
+    event_loop: &'static MiniEventLoop,
+    max_label_len: usize,
+    use_colors: bool,
+    /// A process has exited since `State::finish_exited` last looked.
+    has_exits: Cell<bool>,
+    has_failure: Cell<bool>,
+}
+
+impl Shared {
+    fn write_prefix(&self, config: &ScriptConfig, writer: &OutputWriter) -> Result<(), Error> {
+        if self.use_colors {
+            writer.write_all(COLORS[config.group % COLORS.len()])?;
+        }
+
+        writer.write_all(&config.label)?;
+        let padding = self.max_label_len.saturating_sub(config.label.len());
+        for _ in 0..padding {
+            writer.write_all(b" ")?;
+        }
+
+        if self.use_colors {
+            writer.write_all(RESET)?;
+        }
+
+        writer.write_all(b" | ")?;
+        Ok(())
+    }
+}
+
+/// Prints what a script writes to stdout or to stderr, line by line.
+struct ScriptOutput<'a> {
+    shared: &'a Shared,
+    config: &'a ScriptConfig,
     is_stderr: bool,
     line_buffer: Vec<u8>,
 }
 
-impl<'a> PipeReader<'a> {
-    fn new(is_stderr: bool) -> Self {
-        Self {
-            // BufferedReader::init(This) — Zig passes the parent type for vtable.
-            reader: BufferedReader::init::<Self>(),
-            handle: ptr::null(),
-            is_stderr,
-            line_buffer: Vec::new(),
+impl ScriptOutput<'_> {
+    /// Child stdout -> parent stdout, child stderr -> parent stderr
+    fn writer(&self) -> &'static OutputWriter {
+        if self.is_stderr {
+            Output::error_writer()
+        } else {
+            Output::writer()
         }
     }
 
-    fn event_loop_ptr(&self) -> *mut MiniEventLoop<'static> {
-        // SAFETY: handle is a backref set in ProcessHandle::start() before any read; State
-        // outlives all handles (lives on `run`'s stack frame for the whole event loop).
-        unsafe { (*(*self.handle).state).event_loop }
+    fn read_chunk(&mut self, chunk: &[u8]) -> Result<(), Error> {
+        self.line_buffer.extend_from_slice(chunk);
+        let writer = self.writer();
+
+        // Process complete lines
+        while let Some(newline_pos) = strings::index_of_char_usize(&self.line_buffer, b'\n') {
+            self.shared.write_prefix(self.config, writer)?;
+            writer.write_all(&self.line_buffer[0..newline_pos + 1])?;
+            // Remove processed line from buffer
+            self.line_buffer.drain_front(newline_pos + 1);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        if let Some(&last) = self.line_buffer.last() {
+            let writer = self.writer();
+            self.shared.write_prefix(self.config, writer)?;
+            writer.write_all(&self.line_buffer)?;
+            if last != b'\n' {
+                let _ = writer.write_all(b"\n");
+            }
+            self.line_buffer.clear();
+        }
+        Ok(())
     }
 }
 
-// Callbacks here touch only `line_buffer` / `handle` / the State backref,
-// never `reader`. Backrefs set in `ProcessHandle::start()`; `State` outlives
-// all handles (lives on `run`'s stack frame for the whole event loop).
-bun_io::impl_buffered_reader_parent! {
-    MultiRunPipeReader for PipeReader<'a>;
-    has_on_read_chunk = true;
-    on_read_chunk = |this, chunk, _has_more| {
-        let state = &mut *((*(*this).handle).state as *mut State);
-        let _ = state.read_chunk(&mut *this, chunk);
-        true
-    };
-    on_reader_done  = |_this| {};
-    on_reader_error = |_this, _err| {};
-    loop_           = |this| bun_io::uws_to_native((*(*this).event_loop_ptr()).loop_);
-    event_loop      = |this| (*(*(*this).handle).state).event_loop_handle.as_event_loop_ctx();
+pub(crate) struct PipeReader<'a> {
+    reader: BufferedReader,
+    output: ScriptOutput<'a>,
+}
+
+impl<'a> PipeReader<'a> {
+    fn new(shared: &'a Shared, config: &'a ScriptConfig, is_stderr: bool) -> Self {
+        Self {
+            reader: BufferedReader::init(),
+            output: ScriptOutput {
+                shared,
+                config,
+                is_stderr,
+                line_buffer: Vec::new(),
+            },
+        }
+    }
+
+    pub(crate) fn read(&mut self, event: Option<IoEvent>) {
+        let event_loop = self.output.shared.event_loop.as_event_loop_ctx();
+        // Ignored: `on_process_exit` ends the script.
+        let _ = self.reader.read_chunks(event_loop, event, |chunk, _| {
+            let _ = self.output.read_chunk(&chunk);
+            true
+        });
+    }
+
+    /// After the exit: a leftover child may hold the pipe open, so its EOF may never come.
+    fn drain_and_close(&mut self) {
+        #[cfg(windows)]
+        if let Some(event) = self.reader.try_read() {
+            self.read(Some(event));
+        }
+        #[cfg(unix)]
+        if !self.reader.is_done() && self.reader.get_fd() != bun_sys::Fd::INVALID {
+            self.read(None);
+        }
+        if !self.reader.is_done() {
+            self.reader.deinit();
+        }
+    }
 }
 
 struct ProcessSlot {
-    /// Intrusively ref-counted; allocated via `heap::alloc` in
-    /// `PosixSpawnResult::to_process`. Freed via `Process::deref`.
-    ptr: *mut Process,
+    process: spawn::ProcessHandle,
     status: Status,
+    start_time: Instant,
+    /// Set together with `status` when the exit arrives.
+    end_time: Option<Instant>,
 }
 
 pub(crate) struct ProcessHandle<'a> {
     config: &'a ScriptConfig,
-    state: *const State<'a>,
-    color_idx: usize,
+    shared: &'a Shared,
 
     stdout_reader: PipeReader<'a>,
     stderr_reader: PipeReader<'a>,
 
     process: Option<ProcessSlot>,
-    options: SpawnOptions,
+    options: SpawnOptions<'static>,
 
-    start_time: Option<Instant>,
-    end_time: Option<Instant>,
-
-    remaining_dependencies: usize,
-    /// Dependents within the same script group (pre->main->post chain).
-    /// These are NOT started if this handle fails, even with --no-exit-on-error.
-    group_dependents: Vec<*mut ProcessHandle<'a>>,
-    /// Dependents across sequential groups (group N -> group N+1).
-    /// These ARE started even if this handle fails when --no-exit-on-error is set.
-    next_dependents: Vec<*mut ProcessHandle<'a>>,
+    /// Counted out of `remaining_scripts`.
+    finished: bool,
 }
 
 impl<'a> ProcessHandle<'a> {
-    fn start(&mut self) -> Result<(), Error> {
-        // SAFETY: state is a backref into the `State` on `run`'s stack; lives for the whole loop.
-        let state = unsafe { &mut *self.state.cast_mut() };
-        state.remaining_scripts += 1;
+    fn start(
+        &mut self,
+        shell_bin: Option<&'static ZStr>,
+        env: &mut DotEnvLoader,
+    ) -> Result<(), Error> {
+        let argv = ScriptArgv::new(shell_bin, ZStr::from_slice_with_nul(&self.config.command))?;
 
-        // TODO(port): argv as null-terminated array of `?[*:0]const u8` — exact ABI for
-        // spawnProcess. Using *const c_char placeholders.
-        let argv: [*const c_char; 4] = [
-            state.shell_bin.as_ptr().cast::<c_char>(),
-            if cfg!(unix) {
-                c"-c".as_ptr()
-            } else {
-                c"exec".as_ptr()
-            },
-            self.config.command.as_ptr().cast::<c_char>(),
-            ptr::null(),
-        ];
-
-        self.start_time = Instant::now().into();
-        // TODO(port): narrow error set
-        // PERF(port): was arena bulk-free — envp built into a temporary arena freed at scope
-        // end; allocates on heap here. Profile if it shows up on a hot path.
+        let start_time = Instant::now();
         let envp;
-        let env_ptr = state.env;
-        let spawned: SpawnProcessResult = {
-            // SAFETY: state.env points at the process-lifetime DotEnv loader.
-            let env = unsafe { &mut *env_ptr };
+        let mut spawned: SpawnResult = {
             let original_path: Box<[u8]> = env.map.get(b"PATH").map(Box::from).unwrap_or_default();
             let _ = env.map.put(b"PATH", &self.config.path);
-            let _restore = scopeguard::guard(original_path, move |original_path| {
-                // SAFETY: env_ptr is the process-lifetime loader; outlives this scope.
-                let _ = unsafe { (*env_ptr).map.put(b"PATH", &original_path) };
+            let mut env = scopeguard::guard(env, move |env| {
+                let _ = env.map.put(b"PATH", &original_path);
             });
-            // SAFETY: same loader; the `_restore` guard's closure has not fired yet.
-            envp = unsafe { (*env_ptr).map.create_null_delimited_env_map()? };
-            // SAFETY: `argv`/`envp` are local null-terminated C-string arrays
-            // with argv[0] non-null; valid for this call.
-            unsafe {
-                spawn::spawn_process(
-                    &self.options,
-                    argv.as_ptr(),
-                    envp.as_ptr().cast::<*const c_char>(),
-                )
-            }?
-            .map_err(Error::from)?
+            envp = crate::cli::script_or_command::with_package_script(
+                &mut env,
+                &self.config.name,
+                &self.config.cwd,
+                |env| env.map.to_envp(),
+            );
+            spawn::spawn_process(&self.options, argv.as_list(), Some(envp.as_list()))?
+                .map_err(Error::from)?
         };
-        // `mut` needed on Windows where `WindowsSpawnResult::to_process` takes `&mut self`
-        // and the stdout/stderr pipes are `.take()`n below; on POSIX `to_process` consumes
-        // `self` by value.
-        #[cfg(windows)]
-        let mut spawned = spawned;
-        // POSIX-only: pipe FDs are read before `to_process` consumes `spawned`.
-        // On Windows the readers are wired via `Source::Pipe` taken from
-        // `spawned.stdout/stderr` below, and `WindowsStdioResult` is not `Copy`.
-        #[cfg(unix)]
-        let stdout_fd = spawned.stdout;
-        #[cfg(unix)]
-        let stderr_fd = spawned.stderr;
-        let process = spawned.to_process(EventLoopHandle::init_mini(state.event_loop), false);
+        let (stdout_pipe, stderr_pipe) = (spawned.stdout.take(), spawned.stderr.take());
+        let process = spawned.to_process_handle(EventLoopHandle::init_mini(self.shared.event_loop));
 
-        self.stdout_reader.handle = std::ptr::from_ref(self);
-        self.stderr_reader.handle = std::ptr::from_ref(self);
-        // PORT NOTE: compute parent ptrs before calling `set_parent` to avoid
-        // borrowck seeing two simultaneous &mut borrows of the same field.
-        let stdout_parent = (&raw mut self.stdout_reader).cast::<c_void>();
-        self.stdout_reader.reader.set_parent(stdout_parent);
-        let stderr_parent = (&raw mut self.stderr_reader).cast::<c_void>();
-        self.stderr_reader.reader.set_parent(stderr_parent);
-
-        #[cfg(windows)]
-        {
-            // Zig: `this.stdout_reader.reader.source = .{ .pipe = this.options.stdout.buffer }`.
-            // In the Rust port `spawn_process_windows` has *already* reclaimed
-            // sole ownership of that heap pipe into
-            // `WindowsStdioResult::Buffer(Box<uv::Pipe>)` (see
-            // src/spawn/process.rs WindowsStdio::Buffer doc). Reconstructing a
-            // second Box from `self.options.stdout` here would alias the same
-            // allocation and double-free when `spawned` drops. Instead, move
-            // the Box out of the spawn *result* — `WindowsStdioResult::take()`
-            // leaves `Unavailable` behind so `spawned`'s drop is a no-op.
-            if let spawn::WindowsStdioResult::Buffer(pipe) = spawned.stdout.take() {
-                self.stdout_reader.reader.source = Some(bun_io::Source::Pipe(pipe));
-            }
-            if let spawn::WindowsStdioResult::Buffer(pipe) = spawned.stderr.take() {
-                self.stderr_reader.reader.source = Some(bun_io::Source::Pipe(pipe));
-            }
+        for pipe in [&mut self.stdout_reader, &mut self.stderr_reader] {
+            let owner = Owner::new(PollTag::MultiRunPipeReader, std::ptr::from_mut(pipe).cast());
+            // SAFETY: `owner` points to the value that holds this reader, whose slot in `State.handles` does not move.
+            unsafe { pipe.reader.set_owner(owner) };
         }
 
-        #[cfg(unix)]
-        {
-            if let Some(stdout_fd) = stdout_fd {
-                let _ = bun_sys::set_nonblocking(stdout_fd);
-                self.stdout_reader
-                    .reader
-                    .start(stdout_fd, true)
-                    .map_err(Error::from)?;
+        for (pipe, file) in [
+            (&self.stdout_reader, stdout_pipe),
+            (&self.stderr_reader, stderr_pipe),
+        ] {
+            if let Some(file) = file {
+                let _ = bun_sys::set_nonblocking(file.fd());
+                let event_loop = self.shared.event_loop.as_event_loop_ctx();
+                let _ = pipe.reader.start_exclusive_pipe(event_loop, file)?;
             }
-            if let Some(stderr_fd) = stderr_fd {
-                let _ = bun_sys::set_nonblocking(stderr_fd);
-                self.stderr_reader
-                    .reader
-                    .start(stderr_fd, true)
-                    .map_err(Error::from)?;
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            self.stdout_reader
-                .reader
-                .start_with_current_pipe()
-                .map_err(Error::from)?;
-            self.stderr_reader
-                .reader
-                .start_with_current_pipe()
-                .map_err(Error::from)?;
         }
 
         self.process = Some(ProcessSlot {
-            ptr: process,
+            process,
             status: Status::Running,
+            start_time,
+            end_time: None,
         });
-        // SAFETY: `process` was just allocated by `to_process` (heap::alloc);
-        // owner backref set before any reap callback can fire.
-        let process = unsafe { &mut *process };
+        let self_ptr = std::ptr::from_mut::<Self>(self);
+        let process = &self.process.as_ref().unwrap().process;
         // SAFETY: `self` is the live `ProcessHandle` slot in `State.handles`;
         // it lives for the whole event loop and outlives `process`.
         process.set_exit_handler(unsafe {
-            bun_spawn::ProcessExit::new(
-                bun_spawn::ProcessExitKind::MultiRunHandle,
-                std::ptr::from_mut::<Self>(self),
-            )
+            bun_spawn::ProcessExit::new(bun_spawn::ProcessExitKind::MultiRunHandle, self_ptr)
         });
 
-        match process.watch_or_reap() {
-            Ok(_) => {}
-            Err(err) => {
-                if !process.has_exited() {
-                    // SAFETY: all-zero is a valid Rusage (POD C struct)
-                    let rusage = bun_core::ffi::zeroed::<Rusage>();
-                    process.on_exit(Status::Err(err), &rusage);
-                }
-            }
+        let mut rusage = bun_core::ffi::zeroed();
+        if let Some(exit) = process.watch_or_exit(&mut rusage) {
+            exit.dispatch(&rusage);
         }
 
         Ok(())
@@ -269,11 +262,14 @@ impl<'a> ProcessHandle<'a> {
 
 bun_spawn::link_impl_ProcessExit! {
     MultiRunHandle for ProcessHandle<'static> => |this| {
-        on_process_exit(_process, status, _rusage) => {
-            (*this).process.as_mut().unwrap().status = status;
-            (*this).end_time = Instant::now().into();
-            let state = &mut *(*this).state.cast_mut();
-            let _ = state.process_exit(&mut *this);
+        on_process_exit(status, _rusage) => {
+            let (shared, slot) = ((*this).shared, (*this).process.as_mut().unwrap());
+            if !status.is_ok() {
+                shared.has_failure.set(true);
+            }
+            shared.has_exits.set(true);
+            slot.status = status;
+            slot.end_time = Some(Instant::now());
         },
     }
 }
@@ -291,131 +287,82 @@ const RESET: &[u8] = ansi::RESET.as_bytes();
 
 struct State<'a> {
     handles: Box<[ProcessHandle<'a>]>,
-    event_loop: *mut MiniEventLoop<'static>,
-    /// Typed enum mirror of `event_loop` for the io-layer FilePoll vtable
-    /// (`bun_io::EventLoopHandle` wraps `*const EventLoopHandle`).
-    event_loop_handle: EventLoopHandle,
+    shared: &'a Shared,
     remaining_scripts: usize,
-    max_label_len: usize,
-    // NUL-terminated (last byte is 0) for argv[0].
-    shell_bin: Box<[u8]>,
+    /// The POSIX shell that the scripts run under. `None` on Windows (see `ScriptArgv`).
+    shell_bin: Option<&'static ZStr>,
     aborted: bool,
     no_exit_on_error: bool,
-    env: *mut DotEnvLoader<'static>,
-    use_colors: bool,
+    sequential: bool,
+    env: *mut DotEnvLoader,
 }
 
 impl<'a> State<'a> {
-    pub(crate) fn is_done(&self) -> bool {
+    fn is_done(&self) -> bool {
         self.remaining_scripts == 0
     }
 
-    // TODO(port): narrow error set — was `(std.Io.Writer.Error || bun.OOM)!void`
-    fn read_chunk(&mut self, pipe: &mut PipeReader<'a>, chunk: &[u8]) -> Result<(), Error> {
-        pipe.line_buffer.extend_from_slice(chunk);
-
-        // Route to correct parent stream: child stdout -> parent stdout, child stderr -> parent stderr
-        let writer = if pipe.is_stderr {
-            Output::error_writer()
-        } else {
-            Output::writer()
-        };
-
-        // Process complete lines
-        while let Some(newline_pos) = pipe.line_buffer.iter().position(|&b| b == b'\n') {
-            let line = &pipe.line_buffer[0..newline_pos + 1];
-            // SAFETY: pipe.handle backref set in ProcessHandle::start()
-            let handle = unsafe { &*pipe.handle };
-            self.write_line_with_prefix(handle, line, writer)?;
-            // Remove processed line from buffer
-            pipe.line_buffer.drain_front(newline_pos + 1);
+    fn start(&mut self, index: usize) {
+        self.remaining_scripts += 1;
+        // SAFETY: the process-lifetime DotEnv loader; nothing else reaches it during `start`.
+        let env = unsafe { &mut *self.env };
+        if let Err(err) = self.handles[index].start(self.shell_bin, env) {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: Failed to start <b>{}<r>: {}",
+                bstr::BStr::new(&self.handles[index].config.label),
+                bstr::BStr::new(err.name()),
+            );
+            Global::exit(1);
         }
-        Ok(())
     }
 
-    // TODO(port): narrow error set — was `std.Io.Writer.Error!void`
-    fn write_line_with_prefix(
-        &self,
-        handle: &ProcessHandle,
-        line: &[u8],
-        writer: &mut OutputWriter,
-    ) -> Result<(), Error> {
-        self.write_prefix(handle, writer)?;
-        writer.write_all(line)?;
-        Ok(())
-    }
-
-    // TODO(port): narrow error set — was `std.Io.Writer.Error!void`
-    fn write_prefix(&self, handle: &ProcessHandle, writer: &mut OutputWriter) -> Result<(), Error> {
-        if self.use_colors {
-            writer.write_all(COLORS[handle.color_idx % COLORS.len()])?;
-        }
-
-        writer.write_all(&handle.config.label)?;
-        let padding = self.max_label_len.saturating_sub(handle.config.label.len());
-        for _ in 0..padding {
-            writer.write_all(b" ")?;
-        }
-
-        if self.use_colors {
-            writer.write_all(RESET)?;
-        }
-
-        writer.write_all(b" | ")?;
-        Ok(())
-    }
-
-    // TODO(port): narrow error set — was `std.Io.Writer.Error!void`
-    fn flush_pipe_buffer(
-        &self,
-        handle: &ProcessHandle<'a>,
-        pipe: &mut PipeReader<'a>,
-    ) -> Result<(), Error> {
-        if !pipe.line_buffer.is_empty() {
-            let line = &pipe.line_buffer[..];
-            let needs_newline = !line.is_empty() && line[line.len() - 1] != b'\n';
-            let writer = if pipe.is_stderr {
-                Output::error_writer()
-            } else {
-                Output::writer()
-            };
-            self.write_line_with_prefix(handle, line, writer)?;
-            if needs_newline {
-                let _ = writer.write_all(b"\n");
+    fn finish_exited(&mut self) {
+        // A script that is started here can have exited by the time it is watched.
+        while self.shared.has_exits.take() {
+            for index in 0..self.handles.len() {
+                let _ = self.maybe_finish(index);
             }
-            pipe.line_buffer.clear();
+            if self.must_abort() {
+                self.abort();
+            }
         }
-        Ok(())
     }
 
-    // TODO(port): narrow error set — was `std.Io.Writer.Error!void`
-    fn process_exit(&mut self, handle: &mut ProcessHandle<'a>) -> Result<(), Error> {
+    fn must_abort(&self) -> bool {
+        self.shared.has_failure.get() && !self.no_exit_on_error
+    }
+
+    fn maybe_finish(&mut self, index: usize) -> Result<(), Error> {
+        let handle = &mut self.handles[index];
+        let exited = matches!(&handle.process, Some(p) if !matches!(p.status, Status::Running));
+        if handle.finished || !exited {
+            return Ok(());
+        }
+        handle.finished = true;
         self.remaining_scripts -= 1;
 
-        // Flush remaining buffers (stdout first, then stderr)
-        // PORT NOTE: reshaped for borrowck — `flush_pipe_buffer` would need both
-        // `&ProcessHandle` and `&mut handle.stdout_reader` which overlap. Route
-        // through a raw ptr (the State/handle backref pattern is already
-        // raw-ptr-based throughout this file).
-        let handle_ptr = std::ptr::from_mut::<ProcessHandle>(handle);
-        // SAFETY: handle_ptr is live for this call; flush_pipe_buffer reads only
-        // `config`/`color_idx` from `handle` and writes only `pipe.line_buffer`.
-        unsafe {
-            self.flush_pipe_buffer(&*handle_ptr, &mut (*handle_ptr).stdout_reader)?;
-            self.flush_pipe_buffer(&*handle_ptr, &mut (*handle_ptr).stderr_reader)?;
+        // Aborted runs finish on exit alone; their pending output is dropped.
+        if !self.aborted {
+            handle.stdout_reader.drain_and_close();
+            handle.stderr_reader.drain_and_close();
         }
+
+        // Flush remaining buffers (stdout first, then stderr)
+        handle.stdout_reader.output.flush()?;
+        handle.stderr_reader.output.flush()?;
 
         // Print exit status to stderr (status messages always go to stderr)
         let writer = Output::error_writer();
-        self.write_prefix(handle, writer)?;
+        self.shared.write_prefix(handle.config, writer)?;
 
-        match &handle.process.as_ref().unwrap().status {
+        let slot = handle.process.as_ref().unwrap();
+        match &slot.status {
             Status::Exited(exited) => {
                 if exited.code != 0 {
                     writeln!(writer, "Exited with code {}", exited.code)?;
                 } else {
-                    if let (Some(start), Some(end)) = (handle.start_time, handle.end_time) {
-                        let duration = end.duration_since(start);
+                    if let Some(end) = slot.end_time {
+                        let duration = end.duration_since(slot.start_time);
                         let ms = duration.as_nanos() as f64 / 1_000_000.0;
                         if ms > 1000.0 {
                             writeln!(writer, "Done in {:.2}s", ms / 1000.0)?;
@@ -436,89 +383,42 @@ impl<'a> State<'a> {
             }
         }
 
-        // Check if we should abort on error
-        let failed = match &handle.process.as_ref().unwrap().status {
-            Status::Exited(exited) => exited.code != 0,
-            Status::Signaled(_) => true,
-            _ => true,
-        };
-
-        if failed && !self.no_exit_on_error {
-            self.abort();
-            return Ok(());
-        }
-
-        if failed {
-            // Pre->main->post chain is broken -- skip group dependents.
-            // PORT NOTE: reshaped for borrowck — clone the dependent ptr slices to avoid
-            // borrowing `handle` while iterating self.handles via the raw ptrs.
-            let group = handle.group_dependents.clone();
-            let next = handle.next_dependents.clone();
-            self.skip_dependents(&group);
-            // But cascade to next-group dependents (sequential --no-exit-on-error).
-            if !self.aborted {
-                Self::start_dependents(&next);
-            }
-            return Ok(());
-        }
-
-        // Success: cascade to all dependents
-        if !self.aborted {
-            let group = handle.group_dependents.clone();
-            let next = handle.next_dependents.clone();
-            Self::start_dependents(&group);
-            Self::start_dependents(&next);
+        let failed = !slot.status.is_ok();
+        if !self.aborted && !self.must_abort() {
+            self.start_next(index, failed);
         }
         Ok(())
     }
 
-    fn start_dependents(dependents: &[*mut ProcessHandle]) {
-        for &dependent in dependents {
-            // SAFETY: dependent points into State.handles which outlives this call
-            let dependent = unsafe { &mut *dependent };
-            dependent.remaining_dependencies -= 1;
-            if dependent.remaining_dependencies == 0 {
-                if dependent.start().is_err() {
-                    bun_core::pretty_errorln!("<r><red>error<r>: Failed to start process");
-                    Global::exit(1);
-                }
-            }
+    /// Starts the script that waits for the one at `index`.
+    fn start_next(&mut self, index: usize, failed: bool) {
+        let group = self.handles[index].config.group;
+        let in_group = |handle: &ProcessHandle| handle.config.group == group;
+        let rest = &self.handles[index + 1..];
+        // A failure ends the pre->main->post chain, even with --no-exit-on-error.
+        let skipped = if failed {
+            rest.iter().take_while(|h| in_group(h)).count()
+        } else {
+            0
+        };
+        if (rest.get(skipped)).is_some_and(|next| self.sequential || in_group(next)) {
+            self.start(index + 1 + skipped);
         }
     }
 
-    /// Skip group dependents that will never start because their predecessor
-    /// failed. Recursively skip their group dependents too.
-    fn skip_dependents(&mut self, dependents: &[*mut ProcessHandle]) {
-        for &dependent in dependents {
-            // SAFETY: dependent points into State.handles which outlives this call
-            let dependent = unsafe { &mut *dependent };
-            dependent.remaining_dependencies -= 1;
-            if dependent.remaining_dependencies == 0 {
-                let group = dependent.group_dependents.clone();
-                let next = dependent.next_dependents.clone();
-                self.skip_dependents(&group);
-                // Still cascade next_dependents so sequential chains continue
-                if !self.aborted {
-                    Self::start_dependents(&next);
-                }
-            }
+    fn abort(&mut self) {
+        if self.aborted {
+            return;
         }
-    }
-
-    pub(crate) fn abort(&mut self) {
         self.aborted = true;
-        for handle in self.handles.iter_mut() {
-            if let Some(proc) = &mut handle.process {
-                if matches!(proc.status, Status::Running) {
-                    // SAFETY: proc.ptr is a live intrusively-ref-counted Process
-                    // allocated in `ProcessHandle::start`.
-                    let _ = unsafe { (*proc.ptr).kill(bun_sys::SignalCode::SIGINT.0) };
-                }
+        for proc in self.handles.iter().filter_map(|h| h.process.as_ref()) {
+            if matches!(proc.status, Status::Running) {
+                let _ = proc.process.kill(bun_sys::SignalCode::SIGINT.0);
             }
         }
     }
 
-    pub(crate) fn finalize(&self) -> u8 {
+    fn finalize(&self) -> u8 {
         for handle in self.handles.iter() {
             if let Some(proc) = &handle.process {
                 match &proc.status {
@@ -528,7 +428,7 @@ impl<'a> State<'a> {
                         }
                     }
                     Status::Signaled(signal) => {
-                        return bun_sys::SignalCode(*signal).to_exit_code().unwrap_or(1);
+                        return bun_sys::SignalCode(*signal).to_exit_code();
                     }
                     _ => return 1,
                 }
@@ -563,7 +463,7 @@ impl AbortHandler {
         bun_sys::windows::FALSE
     }
 
-    pub(crate) fn install() {
+    fn install() {
         #[cfg(unix)]
         {
             // bun_sys::posix::Sigaction is a re-export of libc::sigaction; construct
@@ -580,23 +480,25 @@ impl AbortHandler {
         }
         #[cfg(not(unix))]
         {
-            // TODO(port): move to <area>_sys
             let res = bun_sys::windows::SetConsoleCtrlHandler(
                 Some(Self::windows_ctrl_handler),
                 bun_sys::windows::TRUE,
             );
             if res == 0 {
-                if cfg!(debug_assertions) {
+                if bun_core::env::IS_DEBUG {
                     bun_core::warn!("Failed to set abort handler\n");
                 }
             }
         }
     }
 
-    pub(crate) fn uninstall() {
+    fn uninstall() {
         #[cfg(windows)]
         {
-            let _ = bun_sys::windows::SetConsoleCtrlHandler(None, bun_sys::windows::FALSE);
+            let _ = bun_sys::windows::SetConsoleCtrlHandler(
+                Some(Self::windows_ctrl_handler),
+                bun_sys::windows::FALSE,
+            );
         }
     }
 }
@@ -632,11 +534,6 @@ fn matches_glob(pattern: &[u8], name: &[u8]) -> bool {
     true
 }
 
-struct GroupInfo {
-    start: usize,
-    count: usize,
-}
-
 /// Add configs for a single script name (with pre/post handling).
 /// When `label_prefix` is non-null, labels become "{prefix}:{name}" (for workspace runs).
 ///
@@ -646,15 +543,13 @@ struct GroupInfo {
 /// can share this code. The script bytes are only ever read here, never stored.
 fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
     configs: &mut Vec<ScriptConfig>,
-    group_infos: &mut Vec<GroupInfo>,
     raw_name: &[u8],
     scripts_map: Option<&StringArrayHashMap<V>>,
     cwd: &[u8],
     path: &[u8],
     label_prefix: Option<&[u8]>,
 ) -> Result<(), Error> {
-    // TODO(port): narrow error set
-    let group_start = configs.len();
+    let group = configs.last().map_or(0, |last| last.group + 1);
 
     let label: Box<[u8]> = if let Some(prefix) = label_prefix {
         let mut v = Vec::with_capacity(prefix.len() + 1 + raw_name.len());
@@ -665,6 +560,11 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
     } else {
         Box::from(raw_name)
     };
+    // The label is only ever printed, never used to look up a script, so escaping it is safe.
+    let label: Box<[u8]> = bun_core::fmt::escape_control_chars(&label)
+        .to_string()
+        .into_bytes()
+        .into();
 
     let script_content = scripts_map.and_then(|sm| sm.get(raw_name));
 
@@ -692,9 +592,11 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
             cmd_buf.push(0);
             configs.push(ScriptConfig {
                 label: label.clone(),
+                name: pre_name.into_boxed_slice(),
                 command: cmd_buf.into_boxed_slice(),
                 cwd: Box::from(cwd),
                 path: Box::from(path),
+                group,
             });
         }
 
@@ -705,9 +607,11 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
             cmd_buf.push(0);
             configs.push(ScriptConfig {
                 label: label.clone(),
+                name: Box::from(raw_name),
                 command: cmd_buf.into_boxed_slice(),
                 cwd: Box::from(cwd),
                 path: Box::from(path),
+                group,
             });
         }
 
@@ -717,9 +621,11 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
             cmd_buf.push(0);
             configs.push(ScriptConfig {
                 label,
+                name: post_name.into_boxed_slice(),
                 command: cmd_buf.into_boxed_slice(),
                 cwd: Box::from(cwd),
                 path: Box::from(path),
+                group,
             });
         }
     } else {
@@ -727,8 +633,7 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
         // If it looks like a file path, prefix with bun executable
         let is_file = !raw_name.is_empty()
             && (raw_name[0] == b'.'
-                || raw_name[0] == b'/'
-                || (cfg!(windows) && raw_name[0] == b'\\')
+                || bun_paths::is_sep(raw_name[0])
                 || has_runnable_extension(raw_name));
         let command_z: Box<[u8]> = if is_file {
             let bun_path: &[u8] = bun::self_exe_path().map(|z| z.as_bytes()).unwrap_or(b"bun");
@@ -750,20 +655,18 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
         };
         configs.push(ScriptConfig {
             label,
+            name: Box::default(),
             command: command_z,
             cwd: Box::from(cwd),
             path: Box::from(path),
+            group,
         });
     }
 
-    group_infos.push(GroupInfo {
-        start: group_start,
-        count: configs.len() - group_start,
-    });
     Ok(())
 }
 
-// TODO(port): `!noreturn` — Zig returns either an error or diverges. Using
+// Returns either an error or diverges:
 // `Result<Infallible, Error>` so callers can `?` it; all Ok paths call Global::exit.
 pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infallible, Error> {
     // Validate flags
@@ -776,7 +679,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
 
     // Collect script names from positionals + passthrough
     // For RunCommand: positionals[0] is "run", skip it. For AutoCommand: no "run" prefix.
-    // PORT NOTE: cloned to owned so the &mut ctx borrow below doesn't conflict.
+    // Cloned to owned so the &mut ctx borrow below doesn't conflict.
     let mut script_names: Vec<Box<[u8]>> = Vec::new();
 
     let mut positionals: &[Box<[u8]>] = &ctx.positionals;
@@ -803,82 +706,52 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
 
     // Set up the transpiler/environment
     let _ = bun_resolver::fs::FileSystem::init(None)?;
-    // Out-param init pattern — Zig writes into `var this_transpiler: Transpiler = undefined;`
-    let mut this_transpiler_slot =
-        ::core::mem::MaybeUninit::<bun_bundler::Transpiler<'static>>::uninit();
-    let _ = RunCommand::configure_env_for_run(ctx, &mut this_transpiler_slot, None, true, false)?;
-    // SAFETY: `configure_env_for_run` fully writes the slot on the success path.
-    let this_transpiler = unsafe { this_transpiler_slot.assume_init_mut() };
-    let cwd: &[u8] = bun_resolver::fs::FileSystem::get().top_level_dir;
+    let mut this_transpiler_slot = None;
+    let (this_transpiler, _) = RunCommand::configure_env_for_run(
+        ctx,
+        &mut this_transpiler_slot,
+        None,
+        ConfigureEnvOptions {
+            log_errors: true,
+            store_root_fd: false,
+        },
+    )?;
+    let cwd: &[u8] = bun_resolver::fs::FileSystem::get().top_level_dir();
 
     // SAFETY: transpiler.env is a process-lifetime *mut Loader set in init.
-    let env_ptr: *mut DotEnvLoader<'static> = this_transpiler.env;
+    let env_ptr: *mut DotEnvLoader = this_transpiler.env;
     let event_loop = bun_event_loop::MiniEventLoop::init_global(
         // SAFETY: env_ptr is the process-lifetime DotEnv loader; no other borrow of it is live yet.
         Some(unsafe { &mut *env_ptr }),
-        None,
     );
+    // Windows: recursive kill-on-close Job so cmd.exe/.cmd-shim grandchildren
+    // (which escape the spawn's SILENT_BREAKAWAY job) die with us. POSIX: no-op.
+    bun_io::ParentDeathWatchdog::ensure_kill_on_close_job();
     // --no-orphans: register the macOS kqueue parent watch on this MiniEventLoop
     // (the VirtualMachine.init path is never reached for --parallel). Linux is
     // already covered by prctl in enable() + linux_pdeathsig on each spawn.
     bun_io::ParentDeathWatchdog::install_on_event_loop(event_loop_handle_to_ctx(
         EventLoopHandle::init_mini(event_loop),
     ));
-    // shell_bin is NUL-terminated ([:0]const u8) for argv use.
-    let shell_bin: Box<[u8]> = if cfg!(unix) {
+    let shell_bin: Option<&'static ZStr> = if cfg!(unix) {
         // SAFETY: env_ptr is the process-lifetime DotEnv loader; the &mut borrow passed to
         // init_global above has been released, so this read does not alias a live &mut.
         let path_env = unsafe { (*env_ptr).get(b"PATH") }.unwrap_or(b"");
-        Box::from(
-            RunCommand::find_shell(path_env, cwd)
-                .ok_or_else(|| err!("MissingShell"))?
-                .as_bytes_with_nul(),
-        )
+        Some(RunCommand::find_shell(path_env, cwd).ok_or(crate::Error::MissingShell)?)
     } else {
-        Box::from(
-            bun::self_exe_path()
-                .map_err(|_| err!("MissingShell"))?
-                .as_bytes_with_nul(),
-        )
+        None
     };
 
     // Build ScriptConfigs and ProcessHandles
     // Each script name can produce up to 3 handles (pre, main, post)
     let mut configs: Vec<ScriptConfig> = Vec::new();
-    let mut group_infos: Vec<GroupInfo> = Vec::new();
 
     if !ctx.filters.is_empty() || ctx.workspaces {
         // Workspace-aware mode: iterate over matching workspace packages
-        let filter_instance = if ctx.workspaces {
-            FilterArg::FilterSet::init::<&[u8]>(&[b"*"], cwd)?
-        } else {
-            FilterArg::FilterSet::init(&ctx.filters, cwd)?
-        };
-        let mut patterns: Vec<Box<[u8]>> = Vec::new();
+        let selected = FilterArg::select_packages(&*ctx, &mut this_transpiler.resolver, cwd)?;
+        let resolve_root: &[u8] = &selected.root_dir;
 
-        let mut root_buf = PathBuffer::uninit();
-        let resolve_root = FilterArg::get_candidate_package_patterns(
-            // SAFETY: single-threaded CLI path; the returned `&mut Log` is the only live borrow
-            // of the process-static log for the duration of this call.
-            unsafe { ctx.log_mut() },
-            &mut patterns,
-            cwd,
-            &mut root_buf,
-        )?;
-
-        let mut package_json_iter =
-            FilterArg::PackageFilterIterator::init(&patterns, resolve_root)?;
-        // Drop handles deinit
-
-        // Phase 1: Collect matching packages (filesystem order is nondeterministic)
-        //
-        // `scripts` owns its bytes (`OwnedScriptsMap`): the `ScriptsMap` values
-        // parsed from each package.json borrow that package's `source_contents`,
-        // which is freed when the standalone `PackageJSON` drops at the end of
-        // each loop iteration below. Storing the borrowed map here would dangle
-        // (heap-use-after-free, #31636) — unlike the single-package path, whose
-        // package.json is kept alive by the process-lifetime DirInfo cache — so
-        // we deep-copy keys and values into owned storage before `pkgjson` drops.
+        // Phase 1: collect packages; `scripts` is deep-copied so MatchedPackage sorts independently of `selected`.
         struct MatchedPackage {
             name: Box<[u8]>,
             dirpath: Box<[u8]>,
@@ -887,35 +760,10 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         }
         let mut matched_packages: Vec<MatchedPackage> = Vec::new();
 
-        while let Some(package_json_path) = package_json_iter.next()? {
-            let dirpath: Box<[u8]> =
-                Box::from(bun_core::dirname(&package_json_path).unwrap_or_else(|| Global::crash()));
-            let pkg_path = strings::without_trailing_slash(&dirpath);
-
-            // When using --workspaces, skip the root package to prevent recursion
-            if ctx.workspaces && pkg_path == resolve_root {
-                continue;
-            }
-
-            let Some(pkgjson) = bun_resolver::PackageJSON::parse::<{ IncludeDependencies::Main }>(
-                &mut this_transpiler.resolver,
-                &dirpath,
-                bun_sys::Fd::INVALID,
-                None,
-                IncludeScripts::IncludeScripts,
-            ) else {
+        for package in &selected.packages {
+            let Some(pkg_scripts) = &package.json.scripts else {
                 continue;
             };
-
-            if !filter_instance.matches(pkg_path, &pkgjson.name) {
-                continue;
-            }
-
-            let Some(pkg_scripts) = &pkgjson.scripts else {
-                continue;
-            };
-            // Deep-copy the scripts map while `pkgjson` (and the `source_contents`
-            // the borrowed `&'static [u8]` values point into) is still alive.
             let mut owned_scripts = OwnedScriptsMap::with_capacity(pkg_scripts.count());
             for (key, value) in pkg_scripts.iter() {
                 owned_scripts
@@ -924,34 +772,25 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
             }
 
             let run_in_bun = ctx.debug.run_in_bun;
-            let pkg_path_env = RunCommand::configure_path_for_run_with_package_json_dir(
-                ctx,
-                &dirpath,
-                this_transpiler,
+            let pkg_path_env = RunCommand::path_for_run(
+                this_transpiler.env_mut(),
+                &package.dir,
                 None,
-                &dirpath,
+                &package.dir,
                 run_in_bun,
             )?;
-            let pkg_name: Box<[u8]> = if !pkgjson.name.is_empty() {
-                Box::<[u8]>::from(&pkgjson.name[..])
-            } else {
-                // Fallback: use relative path from workspace root
-                Box::from(bun_paths::resolve_path::relative_platform::<
-                    bun_paths::resolve_path::platform::Posix,
-                    false,
-                >(resolve_root, pkg_path))
-            };
+            let pkg_name = package.display_name(resolve_root);
 
             matched_packages.push(MatchedPackage {
                 name: pkg_name,
-                dirpath,
+                dirpath: package.dir.clone(),
                 scripts: owned_scripts,
                 path: pkg_path_env.into(),
             });
         }
 
         // Phase 2: Sort by package name, then by path as tiebreaker for deterministic ordering
-        matched_packages.sort_by(|a, b| {
+        index_sort::sort_slice_by(&mut matched_packages, |a, b| {
             let name_order = a.name.cmp(&b.name);
             if name_order != core::cmp::Ordering::Equal {
                 return name_order;
@@ -962,7 +801,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         // Phase 3: Build configs from sorted packages
         for pkg in &matched_packages {
             for raw_name in &script_names {
-                if raw_name.contains(&b'*') {
+                if strings::contains_char(raw_name, b'*') {
                     // Glob: expand against this package's scripts
                     let mut matches: Vec<&[u8]> = Vec::new();
                     for key in pkg.scripts.keys() {
@@ -970,11 +809,10 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
                             matches.push(key);
                         }
                     }
-                    matches.as_mut_slice().sort();
+                    index_sort::sort_slice_by(&mut matches, |a, b| a.cmp(b));
                     for matched_name in &matches {
                         add_script_configs(
                             &mut configs,
-                            &mut group_infos,
                             matched_name,
                             Some(&pkg.scripts),
                             &pkg.dirpath,
@@ -986,7 +824,6 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
                     if pkg.scripts.get(raw_name).is_some() {
                         add_script_configs(
                             &mut configs,
-                            &mut group_infos,
                             raw_name,
                             Some(&pkg.scripts),
                             &pkg.dirpath,
@@ -1009,32 +846,23 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
             if ctx.if_present {
                 Global::exit(0);
             }
-            if ctx.workspaces {
-                bun_core::pretty_errorln!(
-                    "<r><red>error<r>: No workspace packages have matching scripts"
-                );
-            } else {
-                bun_core::pretty_errorln!("<r><red>error<r>: No packages matched the filter");
-            }
-            Global::exit(1);
+            let names: Vec<&[u8]> = script_names.iter().map(|n| &**n).collect();
+            selected.error_script_not_found(ctx, &workspace_selection::quote_patterns(&names));
         }
     } else {
         // Single-package mode: use the root package.json
         let run_in_bun = ctx.debug.run_in_bun;
-        let path_env = RunCommand::configure_path_for_run_with_package_json_dir(
-            ctx,
-            b"",
-            this_transpiler,
-            None,
-            cwd,
-            run_in_bun,
-        )?;
+        let path_env =
+            RunCommand::path_for_run(this_transpiler.env_mut(), b"", None, cwd, run_in_bun)?;
 
         // Load package.json scripts
         let root_dir_info = match this_transpiler.resolver.read_dir_info(cwd) {
             Ok(Some(info)) => info,
             Ok(None) | Err(_) => {
-                bun_core::pretty_errorln!("<r><red>error<r>: Failed to read directory");
+                bun_core::pretty_errorln!(
+                    "<r><red>error<r>: Failed to read the directory {}",
+                    bun_core::fmt::quote(cwd)
+                );
                 Global::exit(1);
             }
         };
@@ -1044,7 +872,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
 
         for raw_name in &script_names {
             // Check if this is a glob pattern
-            if raw_name.contains(&b'*') {
+            if strings::contains_char(raw_name, b'*') {
                 if let Some(sm) = scripts_map {
                     // Collect matching script names
                     let mut matches: Vec<&[u8]> = Vec::new();
@@ -1055,7 +883,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
                     }
 
                     // Sort alphabetically
-                    matches.as_mut_slice().sort();
+                    index_sort::sort_slice_by(&mut matches, |a, b| a.cmp(b));
 
                     if matches.is_empty() {
                         bun_core::pretty_errorln!(
@@ -1068,7 +896,6 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
                     for matched_name in &matches {
                         add_script_configs(
                             &mut configs,
-                            &mut group_infos,
                             matched_name,
                             scripts_map,
                             cwd,
@@ -1084,15 +911,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
                     Global::exit(1);
                 }
             } else {
-                add_script_configs(
-                    &mut configs,
-                    &mut group_infos,
-                    raw_name,
-                    scripts_map,
-                    cwd,
-                    &path_env,
-                    None,
-                )?;
+                add_script_configs(&mut configs, raw_name, scripts_map, cwd, &path_env, None)?;
             }
         }
     }
@@ -1110,124 +929,68 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         }
     }
 
-    let use_colors = Output::enable_ansi_colors_stderr();
-
-    let mut state = State {
-        handles: Box::default(),
+    let shared = Shared {
         event_loop,
-        event_loop_handle: EventLoopHandle::init_mini(event_loop),
-        remaining_scripts: 0,
         max_label_len,
-        shell_bin,
-        aborted: false,
-        no_exit_on_error: ctx.no_exit_on_error,
-        env: env_ptr,
-        use_colors,
+        use_colors: Output::enable_ansi_colors_stderr(),
+        has_exits: Cell::new(false),
+        has_failure: Cell::new(false),
     };
 
     // Initialize handles
     let mut handles: Vec<ProcessHandle> = Vec::with_capacity(configs.len());
-    for (i, config) in configs.iter().enumerate() {
-        // Find which group this belongs to, for color assignment
-        let mut color_idx: usize = 0;
-        for (gi, group) in group_infos.iter().enumerate() {
-            if i >= group.start && i < group.start + group.count {
-                color_idx = gi;
-                break;
-            }
-        }
-
+    for config in &configs {
         handles.push(ProcessHandle {
-            state: &raw const state,
+            shared: &shared,
             config,
-            color_idx,
-            stdout_reader: PipeReader::new(false),
-            stderr_reader: PipeReader::new(true),
+            stdout_reader: PipeReader::new(&shared, config, false),
+            stderr_reader: PipeReader::new(&shared, config, true),
             process: None,
-            start_time: None,
-            end_time: None,
-            remaining_dependencies: 0,
-            group_dependents: Vec::new(),
-            next_dependents: Vec::new(),
+            finished: false,
             options: SpawnOptions {
                 stdin: spawn::Stdio::Ignore,
-                #[cfg(unix)]
                 stdout: spawn::Stdio::Buffer,
-                #[cfg(not(unix))]
-                stdout: spawn::Stdio::Buffer(bun_core::heap::into_raw(Box::new(
-                    bun_core::ffi::zeroed::<bun_sys::windows::libuv::Pipe>(),
-                ))),
-                #[cfg(unix)]
                 stderr: spawn::Stdio::Buffer,
-                #[cfg(not(unix))]
-                stderr: spawn::Stdio::Buffer(bun_core::heap::into_raw(Box::new(
-                    bun_core::ffi::zeroed::<bun_sys::windows::libuv::Pipe>(),
-                ))),
                 cwd: config.cwd.clone(),
-                #[cfg(windows)]
-                windows: spawn::WindowsOptions {
-                    loop_: EventLoopHandle::init_mini(event_loop),
-                    ..Default::default()
-                },
                 stream: true,
+                #[cfg(windows)]
+                inherits_all_handles: true,
                 ..Default::default()
             },
         });
     }
-    state.handles = handles.into_boxed_slice();
-    // PORT NOTE: `state` field of each handle was set above as a raw ptr before `state.handles`
-    // was assigned — the address of `state` does not change, so the backref remains valid.
+    let mut state = State {
+        handles: handles.into_boxed_slice(),
+        shared: &shared,
+        remaining_scripts: 0,
+        shell_bin,
+        aborted: false,
+        no_exit_on_error: ctx.no_exit_on_error,
+        sequential: ctx.sequential,
+        env: env_ptr,
+    };
 
-    // Set up pre->main->post chaining within each group
-    for group in &group_infos {
-        if group.count > 1 {
-            let mut j = group.start;
-            while j < group.start + group.count - 1 {
-                let dep = &raw mut state.handles[j + 1];
-                state.handles[j].group_dependents.push(dep);
-                // SAFETY: dep points into state.handles; distinct index from j
-                unsafe { (*dep).remaining_dependencies += 1 };
-                j += 1;
-            }
-        }
-    }
-
-    // For sequential mode, chain groups together
-    if ctx.sequential {
-        let mut gi: usize = 0;
-        while gi < group_infos.len() - 1 {
-            let current_group = &group_infos[gi];
-            let next_group = &group_infos[gi + 1];
-            // Last handle of current group -> first handle of next group
-            let last_in_current = current_group.start + current_group.count - 1;
-            let first_in_next = next_group.start;
-            let dep = &raw mut state.handles[first_in_next];
-            state.handles[last_in_current].next_dependents.push(dep);
-            // SAFETY: dep points into state.handles; distinct index from last_in_current
-            unsafe { (*dep).remaining_dependencies += 1 };
-            gi += 1;
-        }
-    }
-
-    // Start handles with no dependencies
-    for handle in state.handles.iter_mut() {
-        if handle.remaining_dependencies == 0 {
-            if handle.start().is_err() {
-                bun_core::pretty_errorln!("<r><red>error<r>: Failed to start process");
-                Global::exit(1);
+    state.start(0);
+    if !ctx.sequential {
+        for index in 1..configs.len() {
+            if configs[index].group != configs[index - 1].group {
+                state.start(index);
             }
         }
     }
 
     AbortHandler::install();
 
-    while !state.is_done() {
+    loop {
+        state.finish_exited();
+        if state.is_done() {
+            break;
+        }
         if SHOULD_ABORT.load(Ordering::SeqCst) && !state.aborted {
             AbortHandler::uninstall();
             state.abort();
         }
-        // SAFETY: event_loop points at the thread-lifetime MiniEventLoop singleton.
-        unsafe { (*event_loop).tick_once((&raw const state).cast_mut().cast::<c_void>()) };
+        event_loop.tick_once(core::ptr::null_mut());
     }
 
     let status = state.finalize();
@@ -1241,5 +1004,3 @@ fn has_runnable_extension(name: &[u8]) -> bool {
     };
     loader.can_be_run_by_bun()
 }
-
-// ported from: src/cli/multi_run.zig

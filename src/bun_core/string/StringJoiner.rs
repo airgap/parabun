@@ -2,11 +2,11 @@
 //! Implemented as a flat `Vec` of borrowed-or-owned slices plus a running
 //! length, so the join-time output buffer can be sized exactly once.
 
-use crate::string::strings;
+use crate::strings;
 use bun_alloc::AllocError;
 
-// PORT NOTE: Zig's `std.mem.Allocator` param field dropped — global mimalloc is used for
-// node and duplicated-string allocations.
+// Node and duplicated-string allocations use the global allocator (mimalloc);
+// there is no per-joiner allocator field.
 #[derive(Default)]
 pub struct StringJoiner<'a> {
     /// Total length of all nodes
@@ -23,7 +23,7 @@ pub struct StringJoiner<'a> {
 
 enum Node<'a> {
     /// Borrowed for `'a`; the caller's data must stay valid until the joiner's
-    /// last read (`done`/`done_with_end`/`node_slices`/`contains`/`last_byte`).
+    /// last read (`done`/`done_with_end`/`move_to`/`node_slices`/`contains`/`last_byte`).
     Borrowed(&'a [u8]),
     /// Heap-allocated by this joiner (via `push_owned`/`push_cloned`); freed
     /// when the node drops.
@@ -76,10 +76,6 @@ impl<'a> StringJoiner<'a> {
         self.push_owned(Box::from(data));
     }
 
-    // PORT NOTE: Zig signature was `push(data: []const u8, ?Allocator param)`.
-    // The optional allocator only encoded ownership of `data`, which has no Rust
-    // analogue for a borrowed `&[u8]`; callers wanting owned semantics use
-    // `push_owned`/`push_cloned` instead.
     pub fn push(&mut self, data: &'a [u8]) {
         if data.is_empty() {
             return;
@@ -141,19 +137,23 @@ impl<'a> StringJoiner<'a> {
             return Ok(Box::default());
         }
         let len = self.len;
-        self.len = 0;
 
-        // Zig: `allocator.alloc(u8, this.len)` — allocates uninitialized.
-        // `Vec::with_capacity` + `extend_from_slice` is also zero-fill-free
+        // `Vec::with_capacity` + `extend_from_slice` is zero-fill-free
         // (each push is a `memcpy` into spare capacity), and since the final
         // `len == capacity` the `into_boxed_slice` is a no-realloc move.
         let mut out = Vec::<u8>::with_capacity(len);
+        self.move_to(&mut out);
+        debug_assert_eq!(out.len(), len);
+        Ok(out.into_boxed_slice())
+    }
+
+    /// For a caller that has reserved the room by itself.
+    pub fn move_to(&mut self, out: &mut Vec<u8>) {
+        self.len = 0;
         for node in self.nodes.drain(..) {
             out.extend_from_slice(node.slice());
             // `drop(node)` frees the buffer when owned.
         }
-        debug_assert_eq!(out.len(), len);
-        Ok(out.into_boxed_slice())
     }
 
     /// Same as `.done`, but appends extra slice `end`
@@ -311,5 +311,3 @@ mod tests {
         assert_eq!(&*detached.done().unwrap(), b"KEY borrowed cloned KEY");
     }
 }
-
-// ported from: src/string/StringJoiner.zig

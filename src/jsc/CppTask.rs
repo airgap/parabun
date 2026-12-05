@@ -1,45 +1,48 @@
+use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use crate::{JSGlobalObject, JsResult, VirtualMachineRef as VirtualMachine};
+use crate::vm_handle::KeepAliveTicket;
+use crate::{JSGlobalObject, JsResult};
 use bun_event_loop::{TaskTag, Taskable, task_tag};
 use bun_threading::work_pool::{Task as WorkPoolTask, WorkPool};
 
-// TODO(port): move to jsc_sys
-#[allow(improper_ctypes)] // VirtualMachine is opaque to C++; passed as `void*`
 unsafe extern "C" {
+    safe fn Bun__performTask(global: &JSGlobalObject, task: CppTask);
+    fn Bun__deleteEventLoopTask(task: NonNull<c_void>);
     fn Bun__EventLoopTaskNoContext__performTask(task: *mut EventLoopTaskNoContext);
-    safe fn Bun__EventLoopTaskNoContext__createdInBunVm(
-        task: &EventLoopTaskNoContext,
-    ) -> *mut VirtualMachine;
 }
 
-bun_opaque::opaque_ffi! {
-    /// A task created from C++ code, usually via ScriptExecutionContext.
-    pub struct CppTask;
+/// A task created from C++ code, usually via ScriptExecutionContext. Deleted on drop.
+#[repr(transparent)]
+pub struct CppTask(NonNull<c_void>);
+
+impl Drop for CppTask {
+    fn drop(&mut self) {
+        // SAFETY: `self` is the only owner.
+        unsafe { Bun__deleteEventLoopTask(self.0) }
+    }
 }
 
 impl Taskable for CppTask {
     const TAG: TaskTag = task_tag::CppTask;
-}
-
-impl CppTask {
-    pub fn run(&mut self, global: &JSGlobalObject) -> JsResult<()> {
-        crate::mark_binding!();
-        // SAFETY: self is a valid C++ EventLoopTask; global outlives the call.
-        //
-        // `Bun__performTask` is `[[ZIG_EXPORT(check_slow)]]` — the task body
-        // (a `ScriptExecutionContext::postTask` lambda) may declare its own
-        // throw scope (e.g. `JSUint8Array::create`, `JSC::call`) without an
-        // enclosing one, so we must go through the generated `cpp::` wrapper
-        // (which opens a `TopExceptionScope` and `return_if_exception`s) rather
-        // than the raw FFI. Calling the raw extern left the simulated throw
-        // unchecked, which then tripped `drainMicrotasks`'s scope ctor under
-        // `BUN_JSC_validateExceptionChecks=1`.
-        unsafe { crate::cpp::Bun__performTask(global, std::ptr::from_mut::<CppTask>(self)) }
+    type Payload = Self;
+    /// Its captured `Ref`s drop against the still-live heap.
+    fn release_unrun(_: Self) {}
+    /// A `WebCore::EventLoopTask`: C++ posted it to a context and checks that context there.
+    fn context(_: &Self) -> bun_event_loop::ContextId {
+        bun_event_loop::ContextId::NONE
     }
 }
 
-bun_opaque::opaque_ffi! { pub struct EventLoopTaskNoContext; }
+impl CppTask {
+    pub fn run(self, global: &JSGlobalObject) -> JsResult<()> {
+        crate::mark_binding!();
+        // The task may declare a throw scope of its own without an enclosing one.
+        crate::call_check_slow(global, || Bun__performTask(global, self))
+    }
+}
+
+bun_opaque::opaque_handle! { pub struct EventLoopTaskNoContext; }
 
 impl EventLoopTaskNoContext {
     /// Deallocates `this`
@@ -47,56 +50,39 @@ impl EventLoopTaskNoContext {
         // SAFETY: caller guarantees `this` is a valid C++ EventLoopTaskNoContext; performTask consumes/frees it.
         unsafe { Bun__EventLoopTaskNoContext__performTask(this) }
     }
-
-    /// Get the VM that created this task. `VirtualMachine` is process-lifetime
-    /// (PORTING.md §Global mutable state), so a [`BackRef`] is the right
-    /// non-owning handle: callers project `&VirtualMachine` via `Deref` and
-    /// route mutation through the VM's safe interior accessors (e.g.
-    /// `event_loop_shared()`).
-    pub fn get_vm(&self) -> Option<bun_ptr::BackRef<VirtualMachine>> {
-        NonNull::new(Bun__EventLoopTaskNoContext__createdInBunVm(self)).map(bun_ptr::BackRef::from)
-    }
 }
 
-/// A task created from C++ code that runs inside the workpool, usually via ScriptExecutionContext.
+/// A task created from C++ code that runs inside the workpool (WebCrypto's
+/// `PhonyWorkQueue`). Holds the creating VM's ticket: the C++ closure captures
+/// context-affine objects and posts its result back by context id.
 #[repr(C)]
 pub struct ConcurrentCppTask {
-    pub cpp_task: *mut EventLoopTaskNoContext,
-    pub workpool_task: WorkPoolTask,
+    pub(crate) cpp_task: *mut EventLoopTaskNoContext,
+    _ticket: KeepAliveTicket,
+    pub(crate) workpool_task: WorkPoolTask,
 }
 
 bun_threading::owned_task!(ConcurrentCppTask, workpool_task);
 
 impl ConcurrentCppTask {
+    #[allow(clippy::boxed_local)] // `owned_task!`'s required signature
     fn run_owned(self: Box<Self>) {
-        // Extract all the info we need from `self` and `cpp_task` before we call functions that
-        // free them.
-        let cpp_task = self.cpp_task;
-        // `EventLoopTaskNoContext` is an `opaque_ffi!` ZST handle; `opaque_ref`
-        // is the centralised non-null deref proof. Valid until `run` consumes it.
-        let maybe_vm = EventLoopTaskNoContext::opaque_ref(cpp_task).get_vm();
-        drop(self);
         // SAFETY: `cpp_task` is the valid C++ handle stored by `ConcurrentCppTask__createAndRun`;
-        // `opaque_ref` above proved it non-null and it has not yet been freed — `run` consumes it here.
-        unsafe { EventLoopTaskNoContext::run(cpp_task) };
-        if let Some(vm) = maybe_vm {
-            vm.event_loop_shared().unref_concurrently();
-        }
+        // `run` consumes it here.
+        unsafe { EventLoopTaskNoContext::run(self.cpp_task) };
     }
 }
 
+/// JS thread (`PhonyWorkQueue::dispatch`).
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn ConcurrentCppTask__createAndRun(cpp_task: *mut EventLoopTaskNoContext) {
+extern "C" fn ConcurrentCppTask__createAndRun(
+    global: &JSGlobalObject,
+    cpp_task: *mut EventLoopTaskNoContext,
+) {
     crate::mark_binding!();
-    // `EventLoopTaskNoContext` is an `opaque_ffi!` ZST handle; `opaque_ref` is
-    // the centralised non-null deref proof. C++ just handed it over.
-    if let Some(vm) = EventLoopTaskNoContext::opaque_ref(cpp_task).get_vm() {
-        vm.event_loop_shared().ref_concurrently();
-    }
     WorkPool::schedule_new(ConcurrentCppTask {
         cpp_task,
+        _ticket: global.bun_vm().keep_alive_ticket(),
         workpool_task: WorkPoolTask::default(),
     });
 }
-
-// ported from: src/jsc/CppTask.zig

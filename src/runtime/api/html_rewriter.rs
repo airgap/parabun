@@ -1,2466 +1,2235 @@
 //! HTMLRewriter API — wraps lol-html for JS.
-//!
-//! Ported from src/runtime/api/html_rewriter.zig.
 
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
+use core::ffi::c_void;
 use core::ptr::NonNull;
-use std::io::Write as _;
-use std::rc::Rc;
+use std::borrow::Cow;
 
-use bun_collections::LinearFifo;
-use bun_collections::linear_fifo::DynamicBuffer;
-use bun_core::MutableString;
-use bun_jsc::{
-    self as jsc, CallFrame, GlobalRef, JSGlobalObject, JSValue, JsCell, JsResult, ProtectedJSValue,
-    StrongOptional, SystemError, bun_string_jsc,
-};
-// PORT NOTE: `bun_jsc::VirtualMachine` is a *module* re-export
-// (`pub use self::virtual_machine as VirtualMachine;`). The struct lives at
-// `bun_jsc::virtual_machine::VirtualMachine` — import that directly so the
-// name resolves as a type at `&mut VirtualMachine` annotations and as the
-// owner of the `on_quiet_unhandled_rejection_handler_capture_value` assoc fn.
 use bun_jsc::virtual_machine::VirtualMachine;
-// `ZigString` re-exports `bun_core::ZigString`; JSC-side methods
-// (`to_js`, `with_encoding`, …) come from the `ZigStringJsc` extension trait.
-use bun_jsc::ZigStringJsc as _;
-use bun_jsc::zig_string::ZigString;
-// PORT NOTE: there is no `bun_lolhtml` safe-wrapper crate yet — the safe
-// surface lives directly in `bun_lolhtml_sys::lol_html`. Code below references
-// both `lolhtml::Foo` (safe wrappers) and `lolhtml_sys::Foo` (raw opaque
-// handles); they resolve to the same module, so alias both names.
-use crate::webcore::response::HeadersRef;
-use crate::webcore::streams::{self, Signal, StreamResult, Writable};
-use crate::webcore::{self, Response};
-use bun_core::String as BunString;
-use bun_jsc::call_frame::ArgumentsSlice;
-use bun_lolhtml_sys::lol_html as lolhtml;
-use bun_lolhtml_sys::lol_html as lolhtml_sys;
-use bun_lolhtml_sys::lol_html::Opaque as _;
-use bun_sys;
+use bun_jsc::{
+    self as jsc, CommonAbortReason, CommonAbortReasonExt as _, GlobalRef, JSGlobalObject,
+    JSPromise, JSValue, JsCell, JsCellRefExt as _, JsRef, JsResult, SystemError, bun_string_jsc,
+};
+
+use bun_bundler::HTMLScanner::{OutputBuffer, OutputSink};
+use bun_collections::ByteVecExt;
+use bun_collections::smallvec::SmallVec;
+use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsWrapper};
+use bun_ptr::{AsCtxPtr as _, Attached, BackRef, Detach, DetachablePtr, RefPtr};
+use bun_sys::Error as SysError;
+
+use crate::api::native_promise_context::{self, Claim, DeferredDerefTask};
+use crate::generated_bindgen::html_rewriter::{
+    AttributeIteratorResult, ContentOptions, js_AttributeIterator, js_Comment, js_DocEnd,
+    js_DocType, js_Element, js_EndTag, js_HTMLRewriter, js_HTMLRewriterTransform, js_TextChunk,
+};
+use crate::generated_bindgen::html_rewriter_internals::{
+    Bun__HTMLRewriter__onHandlerReject, Bun__HTMLRewriter__onHandlerResolve,
+    Bun__HTMLRewriter__onRejectInputStream, Bun__HTMLRewriter__onResolveInputStream,
+};
+use crate::generated_bindgen::response::js_Response;
+use crate::webcore::blob::{BodyFacts, SizeType as BlobSizeType};
+use crate::webcore::sink::{AnyControlledSink, ReadableSinkController};
+use crate::webcore::streams::{
+    self, SourceHandle, Start, StreamError, StreamResult, Writable, WritablePending,
+};
+use crate::webcore::{self, ByteStream, DrainResult, ReadableStream, Response, SinkHandle};
+use bun_core::{EncodedSlice, String as BunString};
+use bun_jsc::EncodedSliceJsc as _;
+use lol_html::errors::{MemoryLimitExceededError, RewritingError};
+use lol_html::html_content::{self as lol, UserData as _};
+
+// Lifetime-erased so a wrapper's `DetachablePtr` can hold the unit while a [`LentUnit`] lives.
+type RawElement = lol::Element<'static, 'static>;
+type RawTextChunk = lol::TextChunk<'static>;
+type RawComment = lol::Comment<'static>;
+type RawDoctype = lol::Doctype<'static>;
+type RawDocumentEnd = lol::DocumentEnd<'static>;
+type RawEndTag = lol::EndTag<'static>;
 
 // ───────────────────── local helpers ─────────────────────────────────────
 
-/// `HTMLString.toJS` — JSC bridge lives in the sibling `lolhtml_jsc` module
-/// (keeps `bun_lolhtml_sys` free of JSC types).
-use crate::api::lolhtml_jsc::html_string_to_js;
-
-/// `HTMLString` → owned `bun.String` (clone + free original).
-fn html_string_to_bun_string(s: lolhtml::HTMLString) -> BunString {
-    let out = BunString::clone_utf8(s.slice());
-    s.deinit();
-    out
-}
-
-/// Construct a `SystemError` with code+message and remaining fields defaulted.
-fn system_error(code: &'static str, message: &'static str) -> SystemError {
-    SystemError {
-        code: BunString::static_(code),
-        message: BunString::static_(message),
-        ..Default::default()
+fn content_type(opts: &ContentOptions) -> lol::ContentType {
+    if opts.html {
+        lol::ContentType::Html
+    } else {
+        lol::ContentType::Text
     }
 }
 
-type SelectorMap = Vec<*mut lolhtml::HTMLSelector>;
-
-// ─────────────────── wrapInstanceMethod arg-decode helpers ───────────────
-//
-// PORT NOTE: Zig's `host_fn.wrapInstanceMethod` is a comptime
-// type-directed argument decoder (see host_fn.zig:493-648). The
-// `#[bun_jsc::host_fn(method)]` proc-macro that will eventually replace it
-// hasn't landed, so the per-type decode arms used by HTMLRewriter
-// (`ZigString`, `?ContentOptions`, `JSValue`) are open-coded here as small
-// helpers. They mirror the Zig branches exactly: same error messages, same
-// undefined/null handling, same eat order.
-
-/// `wrapInstanceMethod` arm for `jsc.ZigString` — eat next arg, throw
-/// "Missing argument" if absent, "Expected string" if undefined/null,
-/// otherwise `getZigString`.
-fn eat_zig_string(iter: &mut ArgumentsSlice<'_>, global: &JSGlobalObject) -> JsResult<ZigString> {
-    let Some(value) = iter.next_eat() else {
-        return Err(global.throw_invalid_arguments(format_args!("Missing argument")));
-    };
-    if value.is_undefined_or_null() {
-        return Err(global.throw_invalid_arguments(format_args!("Expected string")));
-    }
-    value.get_zig_string(global)
-}
-
-/// `wrapInstanceMethod` arm for `jsc.JSValue` (required) — eat next arg or
-/// throw "Missing argument".
-fn eat_js_value(iter: &mut ArgumentsSlice<'_>, global: &JSGlobalObject) -> JsResult<JSValue> {
-    iter.next_eat()
-        .ok_or_else(|| global.throw_invalid_arguments(format_args!("Missing argument")))
-}
-
-/// `wrapInstanceMethod` arm for `?ContentOptions` — peek next arg, read
-/// `.html` and coerce to bool. `None` if no arg or no `.html` property.
-fn eat_content_options(
-    iter: &mut ArgumentsSlice<'_>,
-    global: &JSGlobalObject,
-) -> JsResult<Option<ContentOptions>> {
-    let Some(arg) = iter.next_eat() else {
-        return Ok(None);
-    };
-    match arg.get(global, "html")? {
-        Some(html_val) => Ok(Some(ContentOptions {
-            html: html_val.to_boolean(),
-        })),
-        None => Ok(None),
-    }
-}
-
-/// Common `(content: ZigString, contentOptions: ?ContentOptions)` pair —
-/// every `before/after/replace/append/prepend/setInnerContent` wrapper
-/// decodes exactly this shape.
-fn eat_content_args(
-    global: &JSGlobalObject,
-    call_frame: &CallFrame,
-) -> JsResult<(ZigString, Option<ContentOptions>)> {
-    let args = call_frame.arguments_old::<2>();
-    let mut iter = ArgumentsSlice::init(global.bun_vm_ref(), args.slice());
-    let content = eat_zig_string(&mut iter, global)?;
-    let opts = eat_content_options(&mut iter, global)?;
-    Ok((content, opts))
-}
-
-/// Emit the per-wrapper `content_handler` plus one `(${name}_, $name)` pair
-/// per lol-html content op. Restores the Zig shape (`host_fn.wrapInstanceMethod`
-/// invoked N×) that the Rust port hand-expanded for lack of comptime reflection,
-/// and additionally collapses the 5× duplicated `content_handler` body that Zig
-/// never deduped.
-///
-/// - `$Raw`      — bare ident under `lolhtml::` (also paths the raw op as
-///                 `lolhtml::$Raw::$name`, which holds for all 16 ops).
-/// - `$field`    — the `Cell<*mut lolhtml_sys::$Raw>` field on `self`.
-/// - `$null_ret` — sentinel when the raw ptr is null. **Differs per wrapper**:
-///                 `JSValue::UNDEFINED` for TextChunk/Element,
-///                 `JSValue::NULL` for DocEnd/Comment/EndTag (matches Zig).
-/// - Each op arm accepts leading attrs (doc comments, `#[allow(dead_code)]`).
-///
-/// Expands inside an `impl $Wrapper { ... }` block to associated items.
-macro_rules! lol_content_ops {
-    (
-        $Raw:ident, $field:ident, $null_ret:expr;
-        $( $(#[$attr:meta])* $name:ident / $name_:ident ),* $(,)?
-    ) => {
-        fn content_handler(
-            &self,
-            callback: fn(&mut lolhtml::$Raw, &[u8], bool) -> Result<(), lolhtml::Error>,
-            this_object: JSValue,
-            global_object: &JSGlobalObject,
-            content: ZigString,
-            content_options: Option<ContentOptions>,
-        ) -> JSValue {
-            let Some(raw) = lolhtml::$Raw::from_ptr(self.$field.get()) else {
-                return $null_ret;
-            };
-            let content_slice = content.to_slice();
-            if callback(
-                raw,
-                content_slice.slice(),
-                content_options.map_or(false, |o| o.html),
-            )
-            .is_err()
-            {
-                return create_lolhtml_error(global_object);
-            }
-            this_object
-        }
-
+/// One method per lol-html op on `self.raw`. `None`: the handler has returned.
+macro_rules! lol_ops {
+    (content: $($content_op:ident),*; plain: $($plain_op:ident),*) => {
         $(
-            $(#[$attr])*
-            pub fn $name_(
+            pub(crate) fn $content_op<'a>(
                 &self,
-                call_frame: &CallFrame,
-                global_object: &JSGlobalObject,
-                content: ZigString,
-                content_options: Option<ContentOptions>,
-            ) -> JSValue {
-                self.content_handler(
-                    lolhtml::$Raw::$name,
-                    call_frame.this(),
-                    global_object,
-                    content,
-                    content_options,
-                )
+                this_value: JsWrapper<'a, Self>,
+                heap: &JsHeap<'a>,
+                content: &[u8],
+                content_options: &ContentOptions,
+            ) -> bindgen::Result<'a, Option<JsWrapper<'a, Self>>> {
+                let Some(raw) = self.raw.get_mut() else {
+                    return Ok(None);
+                };
+                raw.$content_op(utf8_or_error(heap, content)?, content_type(content_options));
+                Ok(Some(this_value))
             }
-
-            // host_fn.wrapInstanceMethod hand-expansion: decode
-            // `(content: ZigString, contentOptions: ?ContentOptions)` then
-            // forward.
-            $(#[$attr])*
-            pub fn $name(
+        )*
+        $(
+            pub(crate) fn $plain_op<'a>(
                 &self,
-                global: &JSGlobalObject,
-                call_frame: &CallFrame,
-            ) -> JsResult<JSValue> {
-                let (content, opts) = eat_content_args(global, call_frame)?;
-                Ok(self.$name_(call_frame, global, content, opts))
+                this_value: JsWrapper<'a, Self>,
+            ) -> Option<JsWrapper<'a, Self>> {
+                self.raw.get_mut()?.$plain_op();
+                Some(this_value)
             }
         )*
     };
 }
 
-// ───────────────────────────── LOLHTMLContext ─────────────────────────────
+// ───────────────────────────── handler lists ─────────────────────────────
 
-#[derive(Default)]
-pub struct LOLHTMLContext {
-    pub selectors: SelectorMap,
-    // The `Box` is load-bearing: lol-html's C builder holds `NonNull` pointers
-    // into the box interiors; unboxing would dangle them on `Vec` realloc.
-    #[expect(clippy::vec_box)]
-    pub element_handlers: Vec<Box<ElementHandler>>,
-    #[expect(clippy::vec_box)]
-    pub document_handlers: Vec<Box<DocumentHandler>>,
-}
+/// Position of a callback or handler object in a [`HandlerList`].
+#[derive(Clone, Copy)]
+struct HandlerSlot(u32);
 
-impl Drop for LOLHTMLContext {
-    fn drop(&mut self) {
-        for selector in self.selectors.drain(..) {
-            // SAFETY: selector was allocated by LOLHTML.HTMLSelector.parse and is owned here.
-            unsafe { lolhtml::HTMLSelector::destroy(selector) };
+/// JS array of the `on()` / `onDocument()` callbacks and handler objects. Visited slots hold it.
+#[derive(Clone, Copy)]
+struct HandlerList(JSValue);
+
+impl HandlerList {
+    /// `rewriter`'s list, created on its first registration.
+    fn of_rewriter(rewriter: JSValue, global: &JSGlobalObject) -> JsResult<Self> {
+        if let Some(list) = Self::existing(js_HTMLRewriter::handlers_get_cached(rewriter)) {
+            return Ok(list);
         }
-        // element_handlers / document_handlers: Box<_> drops via Drop impls below.
+        let list = JSValue::create_empty_array(global, 0)?;
+        js_HTMLRewriter::handlers_set_cached(rewriter, global, list);
+        Ok(Self(list))
+    }
+
+    fn existing(slot: Option<JSValue>) -> Option<Self> {
+        slot.filter(|list| list.is_cell()).map(Self)
+    }
+
+    /// `put_index` defines an own property, so an `Array.prototype` setter never sees a handler.
+    fn append(self, global: &JSGlobalObject, value: JSValue) -> JsResult<HandlerSlot> {
+        let index = self.0.get_length(global)? as u32;
+        self.0.put_index(global, index, value)?;
+        Ok(HandlerSlot(index))
+    }
+
+    fn append_optional(
+        self,
+        global: &JSGlobalObject,
+        value: Option<JSValue>,
+    ) -> JsResult<Option<HandlerSlot>> {
+        value.map(|value| self.append(global, value)).transpose()
+    }
+
+    /// `Err` while an exception (a termination) is pending.
+    fn get(self, global: &JSGlobalObject, slot: HandlerSlot) -> JsResult<JSValue> {
+        let value = self.0.get_direct_index(global, slot.0)?;
+        debug_assert!(value.is_cell(), "HTMLRewriter handler list has a hole");
+        Ok(value)
     }
 }
+
+/// Index of a pending `onEndTag()` callback in the JS array of the cell's `endTagHandlers` slot.
+#[derive(Clone, Copy)]
+struct EndTagSlot(u32);
 
 // ───────────────────────────── HTMLRewriter ──────────────────────────────
 
-#[bun_jsc::JsClass]
-pub struct HTMLRewriter {
-    pub builder: *mut lolhtml_sys::HTMLRewriterBuilder,
-    pub context: Rc<RefCell<LOLHTMLContext>>,
+/// Holds no JS values: the handlers name theirs by [`HandlerSlot`].
+#[derive(Default)]
+pub(crate) struct HTMLRewriter {
+    element_handlers: JsCell<Vec<(lol_html::Selector, ElementHandler)>>,
+    document_handlers: JsCell<Vec<DocumentHandler>>,
 }
 
 impl HTMLRewriter {
-    // PORT NOTE: no `#[bun_jsc::host_fn]` here — `#[bun_jsc::JsClass]` on the
-    // struct already emits the C-ABI constructor shim that calls
-    // `<HTMLRewriter>::constructor(__g, __f)`.
-    pub fn constructor(
-        _global: &JSGlobalObject,
-        _frame: &CallFrame,
-    ) -> JsResult<*mut HTMLRewriter> {
-        let rewriter = bun_core::heap::into_raw(Box::new(HTMLRewriter {
-            builder: lolhtml::HTMLRewriterBuilder::init(),
-            context: Rc::new(RefCell::new(LOLHTMLContext::default())),
-        }));
+    pub(crate) fn constructor() -> Self {
         bun_core::analytics::Features::HTML_REWRITER
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        Ok(rewriter)
+        Self::default()
     }
 
-    pub fn on_(
+    pub(crate) fn on<'a>(
         &self,
-        global: &JSGlobalObject,
-        selector_name: ZigString,
-        call_frame: &CallFrame,
-        listener: JSValue,
-    ) -> JsResult<JSValue> {
-        let mut selector_slice: Vec<u8> = Vec::new();
-        write!(&mut selector_slice, "{}", selector_name).ok();
-
-        let selector = match lolhtml::HTMLSelector::parse(&selector_slice) {
+        this_value: JsWrapper<'a, Self>,
+        cx: &mut JsScope<'a>,
+        selector: JsLocal<'a>,
+        handlers: JsLocal<'a>,
+    ) -> JsResult<JsWrapper<'a, Self>> {
+        let global = cx.global();
+        if selector.to_js().is_undefined_or_null() {
+            return Err(global.throw_invalid_arguments(format_args!("Expected string")));
+        }
+        let selector_name = selector.to_js().to_utf8(global)?;
+        let selector_source = utf8_or_throw(global, &selector_name)?;
+        if selector_nesting(&selector_name) > MAX_SELECTOR_NESTING {
+            return Err(global.throw_value(create_lolhtml_error(
+                global,
+                &"Selector is nested too deeply.",
+            )));
+        }
+        let selector = match selector_source.parse::<lol_html::Selector>() {
             Ok(s) => s,
-            Err(_) => return Err(global.throw_value(create_lolhtml_error(global))),
-        };
-        let mut selector_guard = scopeguard::guard(selector, |s| unsafe {
-            // SAFETY: selector owned by us until appended to context.selectors below.
-            lolhtml::HTMLSelector::destroy(s)
-        });
-
-        let handler_ = ElementHandler::init(global, listener)?;
-        let mut handler = Box::new(handler_);
-        // Take the address ONCE as a raw pointer; `NonNull` is `Copy`, so the
-        // same allocation can be passed to multiple handler slots without ever
-        // materializing aliased `&mut` (which would be UB under Stacked
-        // Borrows even if only address-taken).
-        let handler_ptr: NonNull<ElementHandler> = NonNull::from(&mut *handler);
-
-        let has_element = handler.on_element_callback.is_some();
-        let has_comment = handler.on_comment_callback.is_some();
-        let has_text = handler.on_text_callback.is_some();
-
-        // SAFETY: builder is a valid lol-html builder; `handler_ptr` stays
-        // alive because the Box is pushed into `self.context.element_handlers`
-        // below, outliving the rewriter.
-        let res = unsafe {
-            (*self.builder).add_element_content_handlers(
-                &mut **selector_guard,
-                has_element.then_some(handler_ptr),
-                has_comment.then_some(handler_ptr),
-                has_text.then_some(handler_ptr),
-            )
-        };
-        if res.is_err() {
-            // errdefer: drop handler (Box drop runs ElementHandler::drop) + selector_guard fires.
-            return Err(global.throw_value(create_lolhtml_error(global)));
-        }
-
-        let selector = scopeguard::ScopeGuard::into_inner(selector_guard);
-        let mut ctx = self.context.borrow_mut();
-        ctx.selectors.push(selector);
-        ctx.element_handlers.push(handler);
-        Ok(call_frame.this())
-    }
-
-    pub fn on_document_(
-        &self,
-        global: &JSGlobalObject,
-        listener: JSValue,
-        call_frame: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let handler_ = DocumentHandler::init(global, listener)?;
-        let mut handler = Box::new(handler_);
-        // See `on_` — single raw `NonNull`, copied per-slot, no aliased `&mut`.
-        let handler_ptr: NonNull<DocumentHandler> = NonNull::from(&mut *handler);
-
-        let has_doc_type = handler.on_doc_type_callback.is_some();
-        let has_comment = handler.on_comment_callback.is_some();
-        let has_text = handler.on_text_callback.is_some();
-        let has_end = handler.on_end_callback.is_some();
-
-        // If this fails, subsequent calls to write or end should throw
-        // SAFETY: builder is valid; `handler_ptr` lives in
-        // `context.document_handlers`, outliving the rewriter.
-        unsafe {
-            (*self.builder).add_document_content_handlers(
-                has_doc_type.then_some(handler_ptr),
-                has_comment.then_some(handler_ptr),
-                has_text.then_some(handler_ptr),
-                has_end.then_some(handler_ptr),
-            );
-        }
-
-        self.context.borrow_mut().document_handlers.push(handler);
-        Ok(call_frame.this())
-    }
-
-    // `Box<Self>` is the JsClass finalizer thunk contract — generated codegen
-    // calls `Box::from_raw` and dispatches to this signature.
-    #[expect(clippy::boxed_local)]
-    pub fn finalize(self: Box<Self>) {
-        self.finalize_without_destroy();
-    }
-
-    pub fn finalize_without_destroy(&self) {
-        // context: Rc drop happens via field drop; builder needs explicit FFI deinit.
-        // SAFETY: builder was created by Builder::init() and not yet freed.
-        unsafe { lolhtml::HTMLRewriterBuilder::destroy(self.builder) };
-        // TODO(port): Zig calls context.deref() here explicitly; with Rc the
-        // drop happens when HTMLRewriter is dropped. If finalize_without_destroy
-        // is called without immediate drop, we'd want to swap context to a
-        // fresh Rc. Verify call sites.
-    }
-
-    pub fn begin_transform(
-        &self,
-        global: &JSGlobalObject,
-        response: &mut Response,
-    ) -> JsResult<JSValue> {
-        let new_context = Rc::clone(&self.context);
-        // SAFETY: `response` is a live `Response` whose JS wrapper is on
-        // the caller's stack (see `transform_`); `self.builder` was created by
-        // `HTMLRewriterBuilder::init` and is live until `finalize`.
-        unsafe { BufferOutputSink::init(new_context, global, response, self.builder) }
-    }
-
-    pub fn transform_(
-        &self,
-        global: &JSGlobalObject,
-        response_value: JSValue,
-    ) -> JsResult<JSValue> {
-        // PORT NOTE: `Response` doesn't yet impl `JsClass`, so use the
-        // codegen `from_js` directly instead of `JSValue::as_::<Response>()`.
-        if let Some(response) =
-            webcore::response::js::from_js(response_value).map(|p| p.cast::<Response>())
-        {
-            // SAFETY: response is the m_ctx of a live JS Response (response_value
-            // is on the stack, conservatively scanned).
-            let body_value = unsafe { (*response).get_body_value() };
-            if matches!(*body_value, webcore::body::Value::Used) {
-                return Err(
-                    global.throw_invalid_arguments(format_args!("Response body already used"))
-                );
-            }
-            // SAFETY: `response` is the live m_ctx of `response_value` (kept
-            // alive on the caller's stack), never null.
-            let out = self.begin_transform(global, unsafe { &mut *response })?;
-            // Check if the returned value is an error and throw it properly
-            if let Some(err) = out.to_error() {
-                return Err(global.throw_value(err));
-            }
-            return Ok(out);
-        }
-
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum ResponseKind {
-            String,
-            ArrayBuffer,
-            Other,
-        }
-        let kind = if response_value.is_string() {
-            ResponseKind::String
-        } else if response_value.js_type().is_typed_array_or_array_buffer() {
-            ResponseKind::ArrayBuffer
-        } else {
-            ResponseKind::Other
+            Err(e) => return Err(global.throw_value(create_lolhtml_error(global, &e))),
         };
 
-        if kind != ResponseKind::Other {
-            let body_value = webcore::body::extract(global, response_value)?;
-            let resp = bun_core::heap::into_raw(Box::new(Response::init(
-                webcore::response::Init {
-                    status_code: 200,
-                    ..Default::default()
+        let handler = ElementHandler::init(global, this_value.to_js(), handlers.to_js())?;
+        self.element_handlers
+            .with_mut(|handlers| handlers.push((selector, handler)));
+        Ok(this_value)
+    }
+
+    pub(crate) fn on_document<'a>(
+        &self,
+        this_value: JsWrapper<'a, Self>,
+        cx: &mut JsScope<'a>,
+        handlers: JsLocal<'a>,
+    ) -> JsResult<JsWrapper<'a, Self>> {
+        let handler = DocumentHandler::init(cx.global(), this_value.to_js(), handlers.to_js())?;
+        self.document_handlers
+            .with_mut(|handlers| handlers.push(handler));
+        Ok(this_value)
+    }
+
+    /// The parser of one `transform()`. `pipe` is to own it, so it outlives what points back at it.
+    fn lol_rewriter(&self, pipe: BackRef<RewriterPipe>) -> Box<LolRewriter> {
+        let elements = self.element_handlers.get().iter();
+        let documents = self.document_handlers.get().iter();
+        Box::new(lol_html::HtmlRewriter::new(
+            lol_html::Settings {
+                element_content_handlers: elements
+                    .map(|(selector, handler)| (Cow::Borrowed(selector), handler.bind(pipe)))
+                    .collect(),
+                document_content_handlers: documents.map(|handler| handler.bind(pipe)).collect(),
+                encoding: lol_html::AsciiCompatibleEncoding::utf_8(),
+                memory_settings: lol_html::MemorySettings {
+                    max_allowed_memory_usage: u32::MAX as usize,
+                    ..lol_html::MemorySettings::new()
                 },
-                body_value,
-                BunString::empty(),
-                false,
-            )));
-            // defer resp.finalize();
-            let _resp_guard = scopeguard::guard(resp, |r| {
-                // SAFETY: `r` is the `heap::into_raw` allocation from just
-                // above; finalize takes ownership and frees it exactly once.
-                Response::finalize(unsafe { Box::from_raw(r) })
-            });
-
-            // SAFETY: `resp` is a live `heap::into_raw` allocation, never null.
-            let out_response_value = self.begin_transform(global, unsafe { &mut *resp })?;
-            // Check if the returned value is an error and throw it properly
-            if let Some(err) = out_response_value.to_error() {
-                return Err(global.throw_value(err));
-            }
-            out_response_value.ensure_still_alive();
-            let Some(out_response) =
-                webcore::response::js::from_js(out_response_value).map(|p| p.cast::<Response>())
-            else {
-                return Ok(out_response_value);
-            };
-            // SAFETY: out_response is the m_ctx of out_response_value (kept alive
-            // on the stack via ensure_still_alive above).
-            let mut blob = unsafe {
-                (*out_response)
-                    .get_body_value()
-                    .use_as_any_blob_allow_non_utf8_string()
-            };
-
-            let _out_guard = scopeguard::guard((out_response_value, out_response), |(v, r)| {
-                // `Response.js.dangerouslySetPtr(v, null)` — null out the JS
-                // wrapper's `m_ctx` so its GC finalize is a no-op, then finalize
-                // the native side ourselves (Zig: html_rewriter.zig:223-226).
-                // SAFETY: `v` is the live JS wrapper (kept on stack via
-                // ensure_still_alive); `r` is its `m_ctx` pointer, detached here
-                // and finalized exactly once.
-                unsafe {
-                    let _ = bun_jsc::generated::JSResponse::dangerously_set_ptr(
-                        v,
-                        core::ptr::null_mut(),
-                    );
-                    // Manually invoke the finalizer to ensure it does what we want.
-                    // SAFETY: `r` is the detached `m_ctx` pointer, sole owner here.
-                    Response::finalize(Box::from_raw(r));
-                }
-            });
-
-            return match kind {
-                ResponseKind::String => blob.to_string(global, webcore::Lifetime::Transfer),
-                ResponseKind::ArrayBuffer => {
-                    blob.to_array_buffer(global, webcore::Lifetime::Transfer)
-                }
-                ResponseKind::Other => unreachable!(),
-            };
-        }
-
-        Err(global.throw_invalid_arguments(format_args!("Expected Response or Body")))
-    }
-
-    // ── host_fn.wrapInstanceMethod hand-expansions ───────────────────────
-    // Zig: `pub const on = host_fn.wrapInstanceMethod(HTMLRewriter, "on_", false)`
-    // etc. — see arg-decode helpers at top of file.
-
-    pub fn on(&self, global: &JSGlobalObject, call_frame: &CallFrame) -> JsResult<JSValue> {
-        let args = call_frame.arguments_old::<2>();
-        let mut iter = ArgumentsSlice::init(global.bun_vm_ref(), args.slice());
-        let selector_name = eat_zig_string(&mut iter, global)?;
-        let listener = eat_js_value(&mut iter, global)?;
-        self.on_(global, selector_name, call_frame, listener)
-    }
-
-    pub fn on_document(
-        &self,
-        global: &JSGlobalObject,
-        call_frame: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args = call_frame.arguments_old::<1>();
-        let mut iter = ArgumentsSlice::init(global.bun_vm_ref(), args.slice());
-        let listener = eat_js_value(&mut iter, global)?;
-        self.on_document_(global, listener, call_frame)
-    }
-
-    pub fn transform(&self, global: &JSGlobalObject, call_frame: &CallFrame) -> JsResult<JSValue> {
-        let args = call_frame.arguments_old::<1>();
-        let mut iter = ArgumentsSlice::init(global.bun_vm_ref(), args.slice());
-        let response_value = eat_js_value(&mut iter, global)?;
-        self.transform_(global, response_value)
-    }
-}
-
-// ─────────────────────── HTMLRewriterLoader ──────────────────────────────
-
-pub struct HTMLRewriterLoader {
-    pub rewriter: *mut lolhtml_sys::HTMLRewriter,
-    pub finalized: bool,
-    pub context: Rc<RefCell<LOLHTMLContext>>,
-    pub chunk_size: usize,
-    pub failed: bool,
-    // TODO(port): lifetime — Zig `Sink` stores `*anyopaque` (no borrow). Rust
-    // `Sink<'a>` borrows its handler; the destination handler outlives this
-    // loader (set in `setup()`), so the lifetime is erased to `'static` here.
-    pub output: webcore::Sink<'static>,
-    pub signal: Signal,
-    pub backpressure: LinearFifo<u8, DynamicBuffer<u8>>,
-}
-
-impl HTMLRewriterLoader {
-    pub fn finalize(&mut self) {
-        if self.finalized {
-            return;
-        }
-        // SAFETY: rewriter created via builder.build(); not yet freed.
-        unsafe { lolhtml::HTMLRewriter::destroy(self.rewriter) };
-        self.backpressure = LinearFifo::<u8, DynamicBuffer<u8>>::init();
-        self.finalized = true;
-    }
-
-    pub fn fail(&mut self, err: bun_sys::Error) {
-        self.signal.close(Some(err.clone()));
-        let _ = self.output.end(Some(err)); // error already surfaced via signal/fail path
-        self.failed = true;
-        self.finalize();
-    }
-
-    pub fn connect(&mut self, signal: Signal) {
-        self.signal = signal;
-    }
-
-    pub fn write_to_destination(&mut self, bytes: &[u8]) {
-        if self.backpressure.readable_length() > 0 {
-            if self.backpressure.write(bytes).is_err() {
-                self.fail(bun_sys::Error::oom());
-                self.finalize();
-            }
-            return;
-        }
-
-        // `bytes` borrowed for the synchronous `output.write` call only;
-        // the `Temporary` variant signals the sink it must copy before returning.
-        let borrowed = bun_ptr::RawSlice::new(bytes);
-        let write_result = self
-            .output
-            .write(&webcore::sink::Data::Bytes(StreamResult::Temporary(
-                borrowed,
-            )));
-
-        match write_result {
-            Writable::Err(err) => {
-                self.fail(err);
-            }
-            Writable::OwnedAndDone(_)
-            | Writable::TemporaryAndDone(_)
-            | Writable::IntoArrayAndDone(_) => {
-                self.done();
-            }
-            Writable::Pending(pending) => {
-                // PORT NOTE: Zig calls `pending.applyBackpressure(allocator,
-                // &this.output, pending, bytes)` — that decl does not exist in
-                // the Zig source (dead code; HTMLRewriterLoader.sink() is never
-                // referenced so Zig never compiles this arm). Mirror the call
-                // shape exactly; do NOT also push into `self.backpressure`
-                // here — that would double-buffer relative to the spec.
-                // SAFETY: `pending` points at a heap WritablePending owned by
-                // the destination sink; valid for the duration of this call.
-                unsafe { (*pending).apply_backpressure(&mut self.output, bytes) };
-            }
-            Writable::IntoArray(_) | Writable::Owned(_) | Writable::Temporary(_) => {
-                self.signal.ready(
-                    if self.chunk_size > 0 {
-                        Some(self.chunk_size as u64)
-                    } else {
-                        None
-                    },
-                    None,
-                );
-            }
-            Writable::Done => {
-                // PORT NOTE: Zig switch omits `.done` (dead code never
-                // compiled there); route it through `done()` like the other
-                // *AndDone arms rather than silently swallowing it.
-                self.done();
-            }
-        }
-    }
-
-    pub fn done(&mut self) {
-        let _ = self.output.end(None); // error already surfaced via signal/fail path
-        self.signal.close(None);
-        self.finalize();
-    }
-
-    /// `builder` must be a live `HTMLRewriterBuilder` (from
-    /// `HTMLRewriterBuilder::init`) not yet destroyed.
-    pub fn setup(
-        &mut self,
-        builder: &mut lolhtml_sys::HTMLRewriterBuilder,
-        context: Rc<RefCell<LOLHTMLContext>>,
-        size_hint: Option<usize>,
-        mut output: webcore::Sink<'static>,
-    ) -> Option<lolhtml::HTMLString> {
-        let chunk_size = size_hint.unwrap_or(16384).max(1024);
-        // `self` outlives the rewriter (deinit'd in finalize()).
-        let built = builder.build(
-            lolhtml::Encoding::UTF8,
-            lolhtml::MemorySettings {
-                preallocated_parsing_buffer_size: chunk_size,
-                max_allowed_memory_usage: u32::MAX as usize,
+                strict: false,
+                enable_esi_tags: false,
+                adjust_charset_on_meta_tag: false,
             },
-            false,
-            self,
-        );
-        self.rewriter = match built {
-            Ok(r) => r,
-            Err(_) => {
-                let _ = output.end(None); // error already surfaced via signal/fail path
-                // PORT NOTE: Zig returned a borrowed `[]const u8` into
-                // lol-html's threadlocal last-error buffer. Rust can't return a
-                // slice tied to a temporary, so return the owning `HTMLString`
-                // (caller calls `.slice()` then `.deinit()`).
-                return Some(lolhtml::HTMLString::last_error());
-            }
-        };
-
-        self.chunk_size = chunk_size;
-        // Share the context with the caller via Rc; the Zig version stored a
-        // POD struct copy of an `ArrayListUnmanaged`, which in Rust would
-        // double-own `Vec`/`Box` heap buffers. Clone the Rc instead.
-        self.context = context;
-        self.output = output;
-
-        None
+            OutputSink::Buffer(BackRef::new(&pipe.output_buffer)),
+        ))
     }
 
-    pub fn sink(&mut self) -> webcore::Sink<'_> {
-        webcore::Sink::init(self)
-    }
-
-    // PORT NOTE: The Zig spec (html_rewriter.zig:346-356) does not deinit on
-    // the error path at all — matched here exactly: only the Owned* arms free,
-    // and only on success (caller wraps owned bytes in `ManuallyDrop` and
-    // takes them back out on the success path).
-    fn write_bytes(&mut self, bytes: &[u8]) -> Option<bun_sys::Error> {
-        // SAFETY: rewriter valid (setup() succeeded, not yet finalized).
-        if unsafe { lolhtml::HTMLRewriter::write(self.rewriter, bytes) }.is_err() {
-            return Some(bun_sys::Error {
-                errno: 1,
-                // TODO: make this a union
-                path: Box::<[u8]>::from(lolhtml::HTMLString::last_error().slice()),
-                ..Default::default()
-            });
-        }
-        None
-    }
-
-    pub fn write(&mut self, data: &StreamResult) -> streams::Writable {
-        let bytes = data.slice();
-        let len = bytes.len() as webcore::BlobSizeType;
-        if let Some(err) = self.write_bytes(bytes) {
-            return Writable::Err(err);
-        }
-        match data {
-            StreamResult::Owned(_) => Writable::Owned(len),
-            StreamResult::OwnedAndDone(_) => Writable::OwnedAndDone(len),
-            StreamResult::TemporaryAndDone(_) => Writable::TemporaryAndDone(len),
-            StreamResult::Temporary(_) => Writable::Temporary(len),
-            _ => unreachable!(),
-        }
-    }
-
-    pub fn write_utf16(&mut self, data: &StreamResult) -> streams::Writable {
-        webcore::sink::UTF8Fallback::write_utf16(self, data, HTMLRewriterLoader::write)
-    }
-
-    pub fn write_latin1(&mut self, data: &StreamResult) -> streams::Writable {
-        webcore::sink::UTF8Fallback::write_latin1(self, data, HTMLRewriterLoader::write)
-    }
-
-    pub fn end(&mut self, err: Option<bun_sys::Error>) -> bun_sys::Result<()> {
-        // PORT NOTE: Zig HTMLRewriterLoader has no `end` (sink() is dead code
-        // there). On input-stream end, flush the rewriter (which calls
-        // OutputSink::done → self.done()) or fail.
-        if let Some(e) = err {
-            self.fail(e);
-        } else {
-            if !self.finalized {
-                // SAFETY: rewriter set by setup(); not yet finalized.
-                let _ = unsafe { lolhtml::HTMLRewriter::end(self.rewriter) };
-            }
-            self.done();
-        }
-        Ok(())
-    }
-}
-
-crate::impl_sink_handler!(HTMLRewriterLoader);
-
-impl lolhtml::OutputSink for HTMLRewriterLoader {
-    fn write(&mut self, bytes: &[u8]) {
-        self.write_to_destination(bytes);
-    }
-    fn done(&mut self) {
-        HTMLRewriterLoader::done(self);
-    }
-}
-
-// ───────────────────────── BufferOutputSink ──────────────────────────────
-
-#[derive(bun_ptr::CellRefCounted)]
-pub struct BufferOutputSink {
-    // Intrusive RefCount; *Self crosses FFI as lol-html userdata.
-    ref_count: Cell<u32>,
-    pub global: GlobalRef, // JSC_BORROW
-    pub bytes: MutableString,
-    pub rewriter: *mut lolhtml_sys::HTMLRewriter, // null when unset
-    pub context: Rc<RefCell<LOLHTMLContext>>,
-    pub response: *mut Response, // BORROW_FIELD: kept alive by response_value Strong
-    pub response_value: StrongOptional,
-    pub body_value_bufferer: Option<webcore::body::ValueBufferer<'static>>,
-    pub tmp_sync_error: Option<NonNull<JSValue>>, // TODO(port): lifetime — points at a stack local in init()
-}
-
-impl BufferOutputSink {
-    // `ref_()`/`deref()` provided by `#[derive(CellRefCounted)]`.
-
-    /// Single unsafe deref site for the set-once
-    /// `tmp_sync_error: Option<NonNull<JSValue>>` field, so the two callers in
-    /// `on_finished_buffering` stay safe. `tmp_sync_error` points at the
-    /// `sink_error: Cell<JSValue>` stack local in [`init`]; it is only written
-    /// through on the synchronous (`is_async == false`) path while `init` is
-    /// still on the stack, so the pointee is live and the `Cell`-derived
-    /// pointer carries `SharedReadWrite` provenance.
-    #[inline]
-    fn write_tmp_sync_error(sink: *mut Self, err: JSValue) {
-        // SAFETY: `sink` is a live heap allocation (refcount > 0, caller
-        // invariant); `tmp_sync_error` was set in `init()` and the synchronous
-        // caller is reached only while `init()` is still on the stack.
-        unsafe { *(*sink).tmp_sync_error.unwrap().as_ptr() = err };
-    }
-
-    /// # Safety
-    /// `original` must point to a live `Response` whose JS wrapper is kept
-    /// alive for the duration of this call. `builder` must be a live
-    /// `HTMLRewriterBuilder` not yet destroyed.
-    unsafe fn init(
-        context: Rc<RefCell<LOLHTMLContext>>,
-        global: &JSGlobalObject,
-        original: *mut Response,
-        builder: *mut lolhtml_sys::HTMLRewriterBuilder,
+    pub(crate) fn transform(
+        &self,
+        this_value: JsWrapper<'_, Self>,
+        cx: &mut JsScope<'_>,
+        input: JsLocal<'_>,
     ) -> JsResult<JSValue> {
-        let sink = bun_core::heap::into_raw(Box::new(BufferOutputSink {
-            ref_count: Cell::new(1),
-            global: GlobalRef::from(global),
-            bytes: MutableString::init_empty(),
-            rewriter: core::ptr::null_mut(),
-            context,
-            response: core::ptr::null_mut(),
-            response_value: StrongOptional::empty(),
-            body_value_bufferer: None,
-            tmp_sync_error: None,
-        }));
-        // defer sink.deref();
-        // SAFETY: `sink` is the `heap::into_raw` allocation above; refcount >= 1.
-        let _sink_guard = unsafe { bun_ptr::ScopedRef::<BufferOutputSink>::adopt(sink) };
-        // PORT NOTE: do not hold a long-lived `&mut *sink` here — the same
-        // allocation is also written through the raw pointer by the lol-html
-        // output-sink callback during `bufferer.run()` and by `deref(sink)`
-        // below. Access fields via raw-pointer place expressions instead.
+        let cx = cx.js_thread();
+        let (this_value, input) = (this_value.to_js(), input.to_js());
+        if let Some(response) = js_Response::from_js(&input) {
+            // A failed body reports its own error, not "already used".
+            let body_value = response.get_body_value();
+            if let webcore::body::Value::Error(err) = body_value {
+                return Err(cx.global().throw_value(err.to_js(cx.global())));
+            }
+            if matches!(*body_value, webcore::body::Value::Used) {
+                return Err(cx
+                    .global()
+                    .throw_invalid_arguments(format_args!("Response body already used")));
+            }
+            return RewriterPipe::init(self, this_value, &cx, &response, None);
+        }
 
-        let result = bun_core::heap::into_raw(Box::new(Response::init(
+        let is_string = input.is_string();
+        if !is_string && !input.js_type().is_array_buffer_like() {
+            return Err(cx
+                .global()
+                .throw_invalid_arguments(format_args!("Expected Response or Body")));
+        }
+
+        let response = RefPtr::new(Response::init(
+            webcore::response::Init {
+                status_code: 200,
+                ..Default::default()
+            },
+            webcore::body::extract(cx.global(), input)?,
+            BunString::EMPTY,
+            false,
+        ));
+        let noun = if is_string {
+            "a string"
+        } else {
+            "an ArrayBuffer"
+        };
+        let out = RewriterPipe::init(self, this_value, &cx, &response, Some(noun))?;
+        let Some(out_response) = js_Response::from_js(&out) else {
+            return Ok(out);
+        };
+        // Not `Locked`: with a noun the rewrite has either finished or thrown.
+        let mut blob = out_response
+            .get_body_value()
+            .use_as_any_blob_allow_non_utf8_string();
+        if is_string {
+            blob.to_string(&cx, webcore::Lifetime::Transfer)
+        } else {
+            blob.to_array_buffer(&cx, webcore::Lifetime::Transfer)
+        }
+    }
+}
+
+// ─────────────────────────── RewriterPipe ────────────────────────────────
+
+type LolRewriter = lol_html::HtmlRewriter<'static, OutputSink<'static>>;
+
+enum State {
+    Idle(Box<LolRewriter>),
+    /// A lol-html call, or the flush of its output, is on the stack. It has the rewriter.
+    Running {
+        then: Then,
+        /// Set by the handler that is suspending the call.
+        suspending: Option<LentUnit>,
+    },
+    /// A handler's promise is pending. `unit` points into `rewriter`, so it drops first.
+    Suspended {
+        then: Then,
+        unit: LentUnit,
+        rewriter: Box<LolRewriter>,
+    },
+    Done,
+}
+
+/// What follows the lol-html call that is running or suspended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Then {
+    Continue,
+    Finish,
+    /// The rewrite failed or was cancelled meanwhile.
+    Stop,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputEnd {
+    Open,
+    /// The JS pump closes the sink before its promise settles: the reaction ends the input.
+    PumpReactionOwed,
+    /// `end()` runs once the held input is through.
+    Ended,
+}
+
+#[derive(Clone, Copy)]
+enum Output {
+    /// The response's body, which nothing waits for.
+    Unread,
+    /// The pending body, which `.text()`, `Bun.write` or the like wants whole.
+    Buffering,
+    /// Kept alive by the cell's `outputStream` slot.
+    Stream(BackRef<ByteStream>),
+    /// It has ended, failed or been cancelled. A handler can still settle.
+    Over,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Demand {
+    More,
+    /// Hold the input until the reader's drain signal.
+    ReaderBehind,
+    /// Nothing will signal a drain: go on, but not within this turn.
+    Unobserved,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PullPacing {
+    YieldIfUnobserved,
+    AlreadyYielded,
+}
+
+/// [`RewriterPipe::schedule_background_pull`]'s task.
+pub(crate) struct RewriterPipeBackgroundPull;
+impl bun_event_loop::Taskable for RewriterPipeBackgroundPull {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::HTMLRewriterBackgroundPull;
+    type Payload = RefPtr<RewriterPipe>;
+    fn release_unrun(pipe: Self::Payload) {
+        pipe.background_pull_root.set(None);
+    }
+    /// See [`RewriterPipe::run_background_pull`].
+    fn context(_: &Self::Payload) -> bun_event_loop::ContextId {
+        bun_event_loop::ContextId::NONE
+    }
+}
+
+/// One `transform()`: the sink of its input and the producer of its output (`HTMLRewriterTransform` in JS).
+#[derive(bun_ptr::CellRefCounted)]
+#[repr(align(16))] // `DeferredDerefTask` packs a 4-bit tag into a pointer to this.
+pub struct RewriterPipe {
+    global: GlobalRef,
+    /// Its slots root the response, both streams and the handlers. Weak: other owners of the pipe outlive it.
+    pub(crate) cell: JsCell<JsRef>,
+    /// The context of the script that called `transform()`.
+    script_context: bun_jsc::ContextId,
+    /// What `transform()` has to return synchronously ("a string"), so no handler may suspend.
+    sync_only_noun: Option<&'static str>,
+    state: JsCell<State>,
+
+    input_source: Cell<SourceHandle>,
+    input_end: Cell<InputEnd>,
+    /// Bytes accepted from the input that lol-html has not been given yet.
+    pending_input: JsCell<Vec<u8>>,
+    /// The cell, while a [`Self::run_background_pull`] task is in the event-loop queue.
+    background_pull_root: JsCell<Option<jsc::ProtectedJSValue>>,
+    /// Cleared when a reader drives the input before that task runs.
+    background_pull_armed: Cell<bool>,
+
+    output: Cell<Output>,
+    /// What lol-html has emitted and `output` has not been given yet.
+    output_buffer: OutputBuffer,
+    /// Reaches the output body after the `Response` wrapper is swept along with the cell.
+    response: JsCell<Option<RefPtr<Response>>>,
+    /// Slots whose callback has run. Reused, so the array grows with the open elements only.
+    free_end_tag_slots: JsCell<Vec<EndTagSlot>>,
+    /// The `flush(true)` promise of a JS source.
+    pending_flush: JsCell<WritablePending>,
+
+    ref_count: Cell<u32>,
+    /// The JS-pump controller's ref, until it detaches.
+    pump_ref: Cell<Option<PipePin>>,
+}
+
+impl RewriterPipe {
+    /// How far the output may run ahead of its reader. The same as for the request body of a `fetch()`.
+    const HIGH_WATER_MARK: BlobSizeType = 16384;
+
+    fn ref_guard(&self) -> RefPtr<Self> {
+        // SAFETY: `self` is the live heap allocation.
+        unsafe { RefPtr::init_ref(self.as_ctx_ptr()) }
+    }
+
+    /// The handler's promise was collected without settling. Can run mid-sweep once the VM has stopped.
+    pub(crate) fn abandon_suspension(&self) {
+        self.state.set(State::Done);
+        // Failed for the script that is waiting (nobody, if its `Bun.ModuleGraph` has been disposed since).
+        let _context = VirtualMachine::get().enter_context(self.script_context);
+        let vm_stopped = !VirtualMachine::get().script_allowed();
+        // Held for `fail`, which allocates: nothing else on this stack reaches the cell.
+        let cell = if vm_stopped {
+            None
+        } else {
+            self.cell.try_get().map(jsc::EnsureStillAlive)
+        };
+        if cell.is_none() {
+            // Both streams are gone, or go with the VM: they must not be touched.
+            self.input_source.set(SourceHandle::None);
+            if let Output::Stream(_) = self.output.get() {
+                self.output.set(Output::Unread);
+            }
+        }
+        if !vm_stopped {
+            self.fail(webcore::body::ValueError::Message(BunString::static_(
+                "HTMLRewriter content handler returned a Promise that will never settle",
+            )));
+        }
+    }
+
+    /// For [`Self::drive`] to pick up once lol-html has unwound.
+    fn set_handler_error(&self, err: JSValue) {
+        if let Some(cell) = self.cell.try_get() {
+            js_HTMLRewriterTransform::handler_error_set_cached(cell, &self.global, err);
+        }
+    }
+
+    fn take_handler_error(&self) -> Option<JSValue> {
+        js_HTMLRewriterTransform::handler_error_take_cached(self.cell.try_get()?, &self.global)
+            .filter(|err| !err.is_undefined_or_null())
+    }
+
+    /// With `cancel`, the source is told that its consumer is gone. That re-enters: call [`Self::stop`] first.
+    fn detach_input_source(&self, cancel: Option<JSValue>) -> SourceHandle {
+        let mut src = self.input_source.replace(SourceHandle::None);
+        let mut upstream = src;
+        if let (Some(reason), SourceHandle::JSController(_)) = (cancel, upstream) {
+            upstream.cancel(reason);
+        }
+        src.detach(&self.global);
+        if cancel.is_some() {
+            match upstream {
+                SourceHandle::ByteStream(_) | SourceHandle::FileReader(_) => {
+                    upstream.close(None);
+                }
+                _ => {}
+            }
+        }
+        upstream
+    }
+
+    /// Runs last: `src` may be delivering the end, and may be all that reaches the cell.
+    fn release_input_roots(&self, src: SourceHandle) {
+        let Some(cell) = self.cell.try_get() else {
+            // Collected together with everything these edges pointed at.
+            return;
+        };
+        match src {
+            SourceHandle::ByteStream(bs) => bs.parent_const().set_sink_owner(JSValue::UNDEFINED),
+            SourceHandle::FileReader(fr) => fr.parent_const().set_sink_owner(JSValue::UNDEFINED),
+            _ => {}
+        }
+        js_HTMLRewriterTransform::input_stream_set_cached(cell, &self.global, JSValue::UNDEFINED);
+    }
+
+    fn detach_output(&self) {
+        if let Output::Stream(out) = self.output.get() {
+            self.output.set(Output::Over);
+            out.parent_const().set_owner(JSValue::UNDEFINED);
+            out.parent_const().producer.set(SourceHandle::None);
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        matches!(self.state.get(), State::Idle(_))
+    }
+
+    fn is_over(&self) -> bool {
+        match self.state.get() {
+            State::Idle(_) => false,
+            State::Running { then, .. } | State::Suspended { then, .. } => *then == Then::Stop,
+            State::Done => true,
+        }
+    }
+
+    /// Input has to wait: whatever ends the wait goes on to [`Self::advance`].
+    fn is_blocked(&self) -> bool {
+        !self.is_idle() || self.background_pull_armed.get() || self.demand() == Demand::ReaderBehind
+    }
+
+    fn demand(&self) -> Demand {
+        let staged = self.output_buffer.bytes.get().len() as BlobSizeType;
+        let out = match self.output.get() {
+            Output::Stream(out) => out,
+            Output::Unread if staged > Self::HIGH_WATER_MARK => return Demand::Unobserved,
+            Output::Unread | Output::Buffering | Output::Over => return Demand::More,
+        };
+        if out.sink_paused.get() {
+            return Demand::ReaderBehind;
+        }
+        // A body-mixin collector grows `buffered` deliberately until Done.
+        if staged + out.buffered.held_len() as BlobSizeType <= Self::HIGH_WATER_MARK
+            || out.buffer_action.get().is_some()
+        {
+            return Demand::More;
+        }
+        if self.has_reader(&out) {
+            Demand::ReaderBehind
+        } else {
+            Demand::Unobserved
+        }
+    }
+
+    fn has_reader(&self, out: &ByteStream) -> bool {
+        out.sink.get().is_some()
+            || out.pending.is_pending()
+            || (self.cell.try_get())
+                .and_then(js_HTMLRewriterTransform::output_stream_get_cached)
+                .is_some_and(|stream| {
+                    webcore::readable_stream::is_locked_value(stream, &self.global)
+                })
+    }
+
+    fn init(
+        rewriter: &HTMLRewriter,
+        rewriter_value: JSValue,
+        cx: &bun_jsc::JsThread<'_>,
+        original: &Response,
+        sync_only_noun: Option<&'static str>,
+    ) -> JsResult<JSValue> {
+        // https://github.com/oven-sh/bun/issues/3334
+        let headers = original.clone_init_headers(cx.global())?;
+
+        let pipe = RefPtr::new(RewriterPipe {
+            global: GlobalRef::from(cx.global()),
+            cell: JsCell::new(JsRef::empty()),
+            script_context: cx.context().id(),
+            sync_only_noun,
+            state: JsCell::new(State::Done),
+            input_source: Cell::new(SourceHandle::None),
+            input_end: Cell::new(InputEnd::Open),
+            pending_input: JsCell::new(Vec::new()),
+            background_pull_root: JsCell::new(None),
+            background_pull_armed: Cell::new(false),
+            output: Cell::new(Output::Unread),
+            output_buffer: OutputBuffer::default(),
+            response: JsCell::new(None),
+            free_end_tag_slots: JsCell::new(Vec::new()),
+            pending_flush: JsCell::new(WritablePending::default()),
+            ref_count: Cell::new(1),
+            pump_ref: Cell::new(None),
+        });
+        let this = BackRef::from(pipe.as_non_null());
+        this.state.set(State::Idle(rewriter.lol_rewriter(this)));
+
+        // The output stream is created when something reads `.body`.
+        let result = RefPtr::new(Response::init(
             webcore::response::Init {
                 status_code: 200,
                 ..Default::default()
             },
             webcore::Body::new({
-                let mut pv = webcore::body::PendingValue::new(global);
-                pv.task = Some(sink.cast::<core::ffi::c_void>());
+                let mut pv = webcore::body::PendingValue::new(cx.global());
+                pv.task = Some(pipe.as_non_null().cast::<c_void>());
+                pv.on_start_buffering = Some(RewriterPipe::on_start_buffering);
+                pv.on_start_streaming = Some(RewriterPipe::on_start_streaming);
+                pv.on_readable_stream_available = Some(RewriterPipe::on_readable_stream_available);
+                pv.producer = SourceHandle::HTMLRewriter(this);
+                // The output is as decoded as the input. It isn't the string the input may have been.
+                pv.facts = original.get_body_value().facts() & BodyFacts::DECODED;
+                // An input without a header list still has its type with its body.
+                if original.get_init_headers().is_none() {
+                    pv.set_content_type(original.get_body_value().content_type().clone());
+                }
                 webcore::body::Value::Locked(pv)
             }),
-            BunString::empty(),
+            BunString::EMPTY,
             false,
-        )));
+        ));
+        this.response.set(Some(result.clone()));
 
-        // SAFETY: sink was just allocated via heap::alloc above; refcount==1.
-        unsafe { (*sink).response = result };
-        // PORT NOTE (Stacked Borrows): `sink_error` is written via raw pointer
-        // by the unhandled-rejection handler during `bufferer.run()` and via
-        // `tmp_sync_error` from `on_finished_buffering`. Use a `Cell` so the
-        // exported `*mut` (via `Cell::as_ptr`, i.e. `UnsafeCell::get`) carries
-        // SharedReadWrite provenance — local `.get()` reads do NOT invalidate
-        // the stored raw pointer the way a `&`/`&mut` reborrow of a plain
-        // `mut` local would.
-        let sink_error: core::cell::Cell<JSValue> = core::cell::Cell::new(JSValue::ZERO);
-        let sink_error_ptr: *mut JSValue = sink_error.as_ptr();
-        // SAFETY: original is a live *Response passed from begin_transform; its
-        // JS wrapper is on the caller's stack.
-        let input_size = unsafe { (*original).get_body_len() };
-        // SAFETY: bun_vm() returns the live VM raw ptr; VM outlives this fn.
-        let vm: &mut VirtualMachine = global.bun_vm().as_mut();
+        result.set_init(
+            original.get_method(),
+            original.get_init_status_code(),
+            original.get_init_status_text().clone(),
+        );
 
-        // Since we're still using vm.waitForPromise, we have to also override
-        // the error rejection handler. That way, we can propagate errors to the
-        // caller.
-        let scope = vm.unhandled_rejection_scope();
-        let prev_unhandled_pending_rejection_to_capture = vm.unhandled_pending_rejection_to_capture;
-        vm.unhandled_pending_rejection_to_capture = Some(sink_error_ptr);
-        // SAFETY: sink is a live heap allocation (refcount >= 1); sink_error_ptr
-        // is non-null (addr of stack local).
-        unsafe { (*sink).tmp_sync_error = Some(NonNull::new_unchecked(sink_error_ptr)) };
-        vm.on_unhandled_rejection =
-            VirtualMachine::on_quiet_unhandled_rejection_handler_capture_value;
-        // Zig `defer sink_error.ensureStillAlive()` — read the *live* slot at
-        // scope exit (Cell shares provenance with the raw-pointer writers).
-        scopeguard::defer! {
-            sink_error.get().ensure_still_alive();
-            // SAFETY: VM outlives this guard (sync stack frame).
-            let vm = VirtualMachine::get().as_mut();
-            vm.unhandled_pending_rejection_to_capture = prev_unhandled_pending_rejection_to_capture;
-            scope.apply(vm);
+        result.set_init_headers(headers);
+
+        let result = result.wrap(&this.global);
+        let response_js_value = result.to_js();
+
+        let transform = js_HTMLRewriterTransform::wrap(pipe, cx.global());
+        transform.set_js_ref_weak();
+        let cell = transform.to_js();
+        js_HTMLRewriterTransform::response_set_cached(cell, cx.global(), response_js_value);
+        js_Response::transform_set_cached(response_js_value, cx.global(), cell);
+        // This rewrite can outlive the rewriter's wrapper. Its handlers must not die with it.
+        if let Some(handlers) = js_HTMLRewriter::handlers_get_cached(rewriter_value) {
+            js_HTMLRewriterTransform::handlers_set_cached(cell, cx.global(), handlers);
         }
 
-        // SAFETY: builder valid; sink outlives rewriter (deinit in Drop). Pass
-        // the raw `sink` (heap::alloc root) directly so the userdata pointer
-        // stored in the C rewriter shares provenance with every other
-        // `(*sink).field` access in this module — see the PORT NOTE on
-        // `HTMLRewriterBuilder::build`.
-        let built = unsafe {
-            (*builder).build(
-                lolhtml::Encoding::UTF8,
-                lolhtml::MemorySettings {
-                    preallocated_parsing_buffer_size: if input_size as u64
-                        == webcore::blob::MAX_SIZE
-                    {
-                        1024
-                    } else {
-                        input_size.max(1024) as usize
-                    },
-                    max_allowed_memory_usage: u32::MAX as usize,
-                },
-                false,
-                sink,
-            )
-        };
-        // SAFETY: sink is a live heap allocation (refcount >= 1).
-        unsafe {
-            (*sink).rewriter = match built {
-                Ok(r) => r,
-                Err(_) => {
-                    // SAFETY: `result` was heap-allocated above and never handed
-                    // to JS; reclaim ownership and finalize once.
-                    Response::finalize(Box::from_raw(result));
-                    return Ok(create_lolhtml_error(global));
-                }
-            };
+        result.set_url(original.url().clone());
+
+        let value = original.get_body_value();
+        let owned_readable_stream = original.get_body_readable_stream();
+
+        Self::wire_input(this, cell, cx, value, owned_readable_stream)?;
+
+        // Only a `sync_only_noun` rewrite leaves its error here.
+        if let Some(err) = this.take_handler_error() {
+            return Err(cx.global().throw_value(err));
         }
 
-        // SAFETY: result and original are both live *Response (result allocated
-        // above, original kept alive by caller); no aliasing &mut exists.
-        unsafe {
-            (*result).set_init(
-                (*original).get_method(),
-                (*original).get_init_status_code(),
-                (*original).get_init_status_text().clone(),
-            );
-
-            // https://github.com/oven-sh/bun/issues/3334
-            // PORT NOTE: `clone_this` takes `&mut self`, so use the `_mut`
-            // accessor (original is `*mut Response`). `clone_this` only reads
-            // `self` (FFI mutates a freshly-allocated clone, not the receiver).
-            if let Some(headers) = (*original).get_init_headers_mut() {
-                let cloned = headers.clone_this(global)?;
-                (*result).set_init_headers(cloned.map(|p| HeadersRef::adopt(p)));
-            }
-        }
-
-        // Hold off on cloning until we're actually done.
-        // SAFETY: (*sink).response == result (set above), live heap allocation.
-        let response_js_value = unsafe { (*(*sink).response).to_js(&(*sink).global) };
-        // SAFETY: sink is a live heap allocation (refcount >= 1).
-        unsafe { (*sink).response_value.set(global, response_js_value) };
-
-        // SAFETY: result/original are live *Response (see SAFETY note above).
-        // `url()` is +0 borrowed-bits; `set_url` takes +1 — `.clone()` to bump
-        // (html_rewriter.zig:492 `original.getUrl().clone()`).
-        unsafe { (*result).set_url((*original).url().clone()) };
-
-        // SAFETY: original is a live *Response kept alive by caller.
-        let value = unsafe { (*original).get_body_value() };
-        // SAFETY: original is a live *Response kept alive by caller; sink live.
-        let owned_readable_stream =
-            unsafe { (*original).get_body_readable_stream(&(*sink).global) };
-        // SAFETY: sink is a live heap allocation (refcount >= 1).
-        unsafe {
-            (*sink).ref_();
-            (*sink).body_value_bufferer = Some(webcore::body::ValueBufferer::init(
-                sink.cast::<core::ffi::c_void>(),
-                // PORT NOTE: `ValueBuffererCallback` takes `*mut c_void` for ctx;
-                // `on_finished_buffering` takes `*mut BufferOutputSink`. The
-                // wrapper trampoline restores the concrete type.
-                Self::on_finished_buffering_trampoline,
-                &(*sink).global,
-            ));
-        }
-        response_js_value.ensure_still_alive();
-
-        // SAFETY: sink is a live heap allocation; body_value_bufferer was just
-        // set to Some above. `run()` may synchronously invoke
-        // `on_finished_buffering`, which (via lol-html FFI) re-enters
-        // `<BufferOutputSink as OutputSink>::write/done` and forms a fresh
-        // `&mut *sink`. Hoist the bufferer through a raw pointer so no `&mut`
-        // derived from `*sink` is live across that callback.
-        let buffering_result: Result<(), bun_core::Error> = unsafe {
-            let bufferer: *mut webcore::body::ValueBufferer =
-                (*sink).body_value_bufferer.as_mut().unwrap();
-            (*bufferer).run(value, owned_readable_stream)
-        };
-        if let Err(buffering_error) = buffering_result {
-            // SAFETY: `sink` is a live `heap::into_raw` allocation; release the
-            // ref taken for the in-flight bufferer.
-            unsafe { BufferOutputSink::deref(sink) };
-            return Ok(match buffering_error {
-                e if e == bun_core::err!("StreamAlreadyUsed") => {
-                    let err = system_error(
-                        "ERR_STREAM_ALREADY_FINISHED",
-                        "Stream already used, please create a new one",
-                    );
-                    err.to_error_instance(global)
-                }
-                _ => {
-                    let err = system_error("ERR_STREAM_CANNOT_PIPE", "Failed to pipe stream");
-                    err.to_error_instance(global)
-                }
-            });
-        }
-
-        // sync error occurs — read via the Cell (shares SharedReadWrite
-        // provenance with the raw-pointer writers; see PORT NOTE above).
-        let captured = sink_error.get();
-        if !captured.is_empty() {
-            captured.ensure_still_alive();
-            captured.unprotect();
-            return Ok(captured);
-        }
-
-        response_js_value.ensure_still_alive();
         Ok(response_js_value)
     }
 
-    fn on_finished_buffering_trampoline(
-        ctx: *mut core::ffi::c_void,
-        bytes: &[u8],
-        js_err: Option<webcore::body::ValueError>,
-        is_async: bool,
-    ) {
-        // SAFETY: `ctx` is the `sink` heap allocation registered with the
-        // bufferer in `init()`; it was `ref_()`'d there so refcount > 0.
-        unsafe {
-            Self::on_finished_buffering(ctx.cast::<BufferOutputSink>(), bytes, js_err, is_async)
+    fn wire_input(
+        this: BackRef<Self>,
+        cell: JSValue,
+        cx: &bun_jsc::JsThread<'_>,
+        value: &mut webcore::body::Value,
+        mut stream: Option<ReadableStream>,
+    ) -> JsResult<()> {
+        if stream.is_none() {
+            let needs_stream = match value {
+                webcore::body::Value::Locked(_) => true,
+                webcore::body::Value::Blob(b) => b.needs_to_read_file() || b.is_s3(),
+                _ => false,
+            };
+            if needs_stream {
+                stream = ReadableStream::from_js(value.to_readable_stream(cx)?, cx.global())?;
+            }
+        }
+
+        // The bytes are in memory. `sync_only_noun` always lands here.
+        let Some(stream) = stream else {
+            // Encodes a string body as UTF-8.
+            let any_blob = value.use_as_any_blob();
+            // Before the feed: a handler that suspends resumes into the end.
+            this.input_end.set(InputEnd::Ended);
+            // A suspended lol-html keeps a copy of the unparsed tail.
+            if this.feed(any_blob.slice()) {
+                this.end_rewrite();
+            }
+            return Ok(());
+        };
+
+        if stream.is_locked(cx.global()) || stream.is_disturbed(cx.global()) {
+            let err = SystemError {
+                code: BunString::static_("ERR_STREAM_ALREADY_FINISHED"),
+                message: BunString::static_("Stream already used, please create a new one"),
+                ..Default::default()
+            };
+            return Err(cx.global().throw_value(err.to_error_instance(cx.global())));
+        }
+
+        js_HTMLRewriterTransform::input_stream_set_cached(cell, cx.global(), stream.value);
+        *value = webcore::body::Value::Used;
+
+        let sink_handle = SinkHandle::HTMLRewriter(this);
+        match stream.wire_native_sink(cx.global(), sink_handle, cell, |src| {
+            this.input_source.set(src)
+        }) {
+            webcore::readable_stream::NativeWireResult::Wired => return Ok(()),
+            webcore::readable_stream::NativeWireResult::EndedInline(err) => {
+                this.end_from_stream(err);
+                return Ok(());
+            }
+            webcore::readable_stream::NativeWireResult::NotNative => {}
+        }
+
+        this.pump_ref.set(Some(this.pin()));
+        let pump = ReadableSinkController::assign_to_stream(cx.global(), stream.value, this.into());
+
+        // Neither an error nor a promise: the stream drained inside `assign_to_stream`.
+        let mut err = pump.to_error();
+        if err.is_none()
+            && let Some(promise) = pump.as_any_promise()
+        {
+            match promise.status() {
+                jsc::js_promise::Status::Pending => {
+                    this.input_end.set(InputEnd::PumpReactionOwed);
+                    pump.then_with_value(
+                        cx.global(),
+                        cell,
+                        Bun__HTMLRewriter__onResolveInputStream,
+                        Bun__HTMLRewriter__onRejectInputStream,
+                    );
+                    return Ok(());
+                }
+                jsc::js_promise::Status::Fulfilled => {}
+                jsc::js_promise::Status::Rejected => {
+                    promise.set_handled(cx.global().vm());
+                    err = Some(promise.result(cx.global().vm()));
+                }
+            }
+        }
+        this.end_from_pump(err);
+        Ok(())
+    }
+
+    fn end_from_pump(&self, err: Option<JSValue>) {
+        if self.input_end.get() == InputEnd::PumpReactionOwed {
+            self.input_end.set(InputEnd::Open);
+        }
+        self.end_from_stream(
+            err.map(|err| StreamError::JSValue(jsc::strong::Optional::create(err, &self.global))),
+        );
+    }
+
+    fn on_start_buffering(ctx: NonNull<c_void>) {
+        let this = BackRef::from(ctx.cast::<RewriterPipe>());
+        this.output.set(Output::Buffering);
+        this.resume();
+    }
+
+    /// For an entry point that runs JS, which can get the cell swept mid-call.
+    fn pin(&self) -> PipePin {
+        PipePin(self.ref_guard())
+    }
+
+    /// Continues from the event loop, so an unread rewrite still runs its handlers, one chunk per turn.
+    fn schedule_background_pull(&self) {
+        self.background_pull_armed.set(true);
+        self.queue_background_pull();
+    }
+
+    #[inline(never)]
+    fn queue_background_pull(&self) {
+        if self.background_pull_root.get().is_some() {
+            return;
+        }
+        let vm = self.global.bun_vm();
+        if vm.is_shutting_down() {
+            return;
+        }
+        // Nothing else may reach the cell until then.
+        self.background_pull_root
+            .set(Some(self.cell.get_or_undefined().protected()));
+        vm.enqueue_task(bun_event_loop::Task::new::<RewriterPipeBackgroundPull>(
+            self.ref_guard(),
+        ));
+    }
+
+    pub(crate) fn run_background_pull(&self) {
+        let _root = self.background_pull_root.take();
+        let armed = self.background_pull_armed.replace(false);
+        let vm = self.global.bun_vm();
+        if !self.is_blocked()
+            && (armed || self.is_stalled())
+            && vm.is_context_live(self.script_context)
+        {
+            let context = vm.enter_context(self.script_context);
+            // Collected, not disposed: handlers of its own would have kept the graph alive.
+            let _context = (!vm.calls_nobody()).then_some(context);
+            self.advance(PullPacing::AlreadyYielded);
         }
     }
 
-    /// # Safety
-    /// `sink` must be a live `BufferOutputSink` heap allocation with
-    /// refcount > 0 (the +1 taken in `init()` is consumed here).
-    unsafe fn on_finished_buffering(
-        sink: *mut BufferOutputSink,
-        bytes: &[u8],
-        js_err: Option<webcore::body::ValueError>,
-        is_async: bool,
-    ) {
-        // SAFETY: `sink` was ref'd in `init()` before scheduling this callback;
-        // refcount > 0 so the allocation is live. `adopt` consumes that +1 on Drop.
-        let _g = unsafe { bun_ptr::ScopedRef::<BufferOutputSink>::adopt(sink) };
-        // PORT NOTE: do not materialise `&mut *sink` here — the lol-html
-        // write/end FFI calls below re-enter `<BufferOutputSink as
-        // OutputSink>::write/done` through the userdata pointer, which forms
-        // its own `&mut *sink`. Holding an outer `&mut` across that re-entry
-        // is aliased-&mut UB. Access fields via raw-pointer place expressions
-        // instead (mirroring `init()`).
-        //
-        // SAFETY: sink was ref'd in init() before scheduling this callback;
-        // refcount > 0 so the allocation is live.
-        let global = unsafe { (*sink).global };
+    fn on_start_streaming(ctx: NonNull<c_void>) -> DrainResult {
+        let this = BackRef::from(ctx.cast::<RewriterPipe>());
+        let list = this.output_buffer.bytes.replace(Vec::new());
+        if list.is_empty() {
+            return DrainResult::EstimatedSize(0);
+        }
+        let len = list.len();
+        DrainResult::Owned {
+            list,
+            size_hint: len,
+        }
+    }
 
-        if let Some(err) = js_err {
-            // SAFETY: (*sink).response is the heap Response allocated in init()
-            // and kept alive by (*sink).response_value (Strong root).
-            let sink_body_value = unsafe { (*(*sink).response).get_body_value() };
-            let sink_ptr_usize = sink as usize;
-            if matches!(sink_body_value, webcore::body::Value::Locked(l)
-                if l.task.map_or(0, |p| p as usize) == sink_ptr_usize && l.promise.is_none())
-            {
-                if let webcore::body::Value::Locked(l) = sink_body_value {
-                    l.readable.deinit();
-                }
-                *sink_body_value = webcore::body::Value::Empty;
-                // is there a pending promise?
-                // we will need to reject it
-            } else if matches!(sink_body_value, webcore::body::Value::Locked(l)
-                if l.task.map_or(0, |p| p as usize) == sink_ptr_usize && l.promise.is_some())
-            {
-                if let webcore::body::Value::Locked(l) = sink_body_value {
-                    l.on_receive_value = None;
-                    l.task = None;
-                }
-            }
-            if is_async {
-                let _ = sink_body_value.to_error_instance(err.dupe(&global), &global);
-                // TODO: properly propagate exception upwards
+    fn on_readable_stream_available(
+        ctx: NonNull<c_void>,
+        global_this: &JSGlobalObject,
+        readable: ReadableStream,
+    ) {
+        let this = BackRef::from(ctx.cast::<RewriterPipe>());
+        let Some(cell) = this.cell.try_get() else {
+            return;
+        };
+        if let Some(bytes) = readable.ptr.bytes() {
+            // The stream roots the cell, so its `producer` cannot outlive the pipe.
+            bytes.parent_const().set_owner(cell);
+            this.output.set(Output::Stream(bytes));
+        }
+        js_HTMLRewriterTransform::output_stream_set_cached(cell, global_this, readable.value);
+    }
+
+    pub fn write(&self, data: &StreamResult<'_>) -> Writable {
+        let _pin = self.pin();
+        let bytes = data.slice();
+        let len = bytes.len() as BlobSizeType;
+        let held = || {
+            if data.is_done() {
+                // There is nothing to hold back, and `Backpressure` would delay `end`.
+                Writable::Owned(len)
             } else {
-                let ret_err = create_lolhtml_error(&global);
-                ret_err.ensure_still_alive();
-                ret_err.protect();
-                Self::write_tmp_sync_error(sink, ret_err);
+                Writable::Backpressure(len)
             }
-            // SAFETY: rewriter set by init(). Read into a local before the
-            // call — `end()` re-enters `OutputSink::done(&mut *sink)`.
-            let rewriter = unsafe { (*sink).rewriter };
-            // SAFETY: `rewriter` was created via `builder.build()` in `init()`
-            // and is not yet freed (destroyed only in `Drop` at refcount zero).
-            let _ = unsafe { lolhtml::HTMLRewriter::end(rewriter) };
+        };
+        if self.is_over() {
+            return Writable::Done;
+        }
+        if self.is_blocked() {
+            self.pending_input.with_mut(|v| v.extend_from_slice(bytes));
+            return held();
+        }
+        let fed = if self.pending_input.get().is_empty() {
+            self.feed(bytes)
+        } else {
+            self.pending_input.with_mut(|v| v.extend_from_slice(bytes));
+            self.feed_held()
+        };
+        if self.is_over() {
+            // Makes a native source let go of the sink, even if a handler also suspended.
+            return Writable::Done;
+        }
+        if !fed || (!data.is_done() && !self.may_continue(PullPacing::YieldIfUnobserved)) {
+            return held();
+        }
+        if self.is_stalled() {
+            self.queue_background_pull();
+        }
+        Writable::Owned(len)
+    }
+
+    /// For a chunk that script holds: a handler can shrink or transfer its buffer while lol-html reads it.
+    #[inline(never)]
+    pub(crate) fn write_copy(&self, bytes: &[u8]) -> Writable {
+        let copy = SmallVec::<[u8; 1024]>::from_slice(bytes);
+        self.write(&StreamResult::Temporary(&copy))
+    }
+
+    /// The input ended or failed.
+    pub fn end_from_stream(&self, err: Option<StreamError>) {
+        let _pin = self.pin();
+        let src = self.detach_input_source(None);
+
+        if self.input_end.get() == InputEnd::PumpReactionOwed {
             return;
         }
 
-        // SAFETY: `sink` is live (refcount > 0, see fn safety contract).
-        if let Some(ret_err) = unsafe { Self::run_output_sink(sink, bytes, is_async) } {
-            ret_err.ensure_still_alive();
-            ret_err.protect();
-            Self::write_tmp_sync_error(sink, ret_err);
+        if self.is_over() {
+        } else if let Some(err) = err {
+            let value_error = match err {
+                StreamError::JSValue(v) => webcore::body::ValueError::JSValue(v),
+                StreamError::Error(e) => {
+                    webcore::body::ValueError::SystemError(e.to_system_error().into())
+                }
+                StreamError::AbortReason(r) => webcore::body::ValueError::AbortReason(r),
+            };
+            self.fail(value_error);
+        } else if !self.is_idle() || !self.pending_input.get().is_empty() {
+            self.input_end.set(InputEnd::Ended);
+        } else {
+            self.end_rewrite();
+        }
+        self.release_input_roots(src);
+    }
+
+    /// The output's reader wants more.
+    pub fn resume(&self) {
+        if self.is_idle() && self.demand() != Demand::ReaderBehind {
+            let _pin = self.pin();
+            self.advance(PullPacing::YieldIfUnobserved);
         }
     }
 
-    /// PORT NOTE: takes `*mut Self` (not `&mut self`) because
-    /// `lolhtml::HTMLRewriter::write/end` re-enter
-    /// `<BufferOutputSink as OutputSink>::write/done(&mut self)` through the
-    /// userdata pointer registered at build time. A `&mut self` receiver here
-    /// would alias that inner `&mut` (Stacked Borrows UB).
-    ///
-    /// # Safety
-    /// `sink` must be a live `BufferOutputSink` heap allocation with
-    /// refcount > 0; `(*sink).rewriter` and `(*sink).response` must be set.
-    unsafe fn run_output_sink(sink: *mut Self, bytes: &[u8], is_async: bool) -> Option<JSValue> {
-        // SAFETY: sink is a live heap allocation (refcount > 0, caller
-        // invariant). Read fields into locals before the FFI calls so no
-        // borrow of `*sink` is live across the re-entrant callback.
-        let (global, response, rewriter) = unsafe {
-            let _ = (*sink).bytes.grow_by(bytes.len()); // OOM/capacity: Zig aborts; port keeps fire-and-forget
-            ((*sink).global, (*sink).response, (*sink).rewriter)
+    pub(crate) fn has_all_input(&self) -> bool {
+        self.input_end.get() == InputEnd::Ended
+    }
+
+    pub fn cancel_from_output(&self, _err: Option<SysError>) {
+        let _pin = self.pin();
+        self.stop();
+        // The reader's own reason does not travel through the output `ByteStream`.
+        let src = self.detach_input_source(Some(CommonAbortReason::UserAbort.to_js(&self.global)));
+        self.release_flush();
+        // After the input's close: the reader that cancels may reach the cell only through `owner`.
+        self.detach_output();
+        self.release_input_roots(src);
+    }
+
+    /// Nothing more is delivered. A running call still gets its handlers, a parked unit stays usable.
+    fn stop(&self) {
+        self.state.with_mut(|state| match state {
+            State::Running { then, .. } | State::Suspended { then, .. } => *then = Then::Stop,
+            State::Idle(_) | State::Done => *state = State::Done,
+        });
+        self.release_when_over();
+    }
+
+    /// Something waits for [`Self::advance`], and the consumer has nothing to drain: it will not signal.
+    fn is_stalled(&self) -> bool {
+        (!self.pending_input.get().is_empty()
+            || self.input_end.get() == InputEnd::Ended
+            || self.flush_waits())
+            && match self.output.get() {
+                // A later consumer signals once it has drained the output.
+                Output::Unread | Output::Over => false,
+                Output::Buffering => true,
+                Output::Stream(out) => {
+                    out.buffer_action.get().is_some()
+                        || (out.buffered.is_empty() && self.has_reader(&out))
+                }
+            }
+    }
+
+    fn flush_waits(&self) -> bool {
+        self.pending_flush.get().state == streams::PendingState::Pending
+    }
+
+    /// Lets go of a direct stream's `pull()` that waits in `flush(true)`, so the pump promise can settle.
+    fn release_flush(&self) {
+        self.pending_flush.with_mut(|p| {
+            p.result = Writable::Done;
+            p.run();
+        });
+    }
+
+    /// `true`: idle again, ready for input. Inline: one frame less per link in a chain of rewriters.
+    #[inline(always)]
+    fn feed(&self, bytes: &[u8]) -> bool {
+        self.drive_idle(Then::Continue, |r| r.write(bytes)) == Some(Then::Continue)
+    }
+
+    /// Out of line: the frame of `write` repeats down a chain of rewriters.
+    #[inline(never)]
+    fn feed_held(&self) -> bool {
+        self.feed(&self.pending_input.take())
+    }
+
+    fn end_rewrite(&self) {
+        if self.feed_end() {
+            self.finish();
+        }
+    }
+
+    /// Out of line: its frame must not stay under `finish`, which recurses down a chain of rewriters.
+    #[inline(never)]
+    fn feed_end(&self) -> bool {
+        // Not the consuming `end`: a document-end handler can suspend.
+        self.drive_idle(Then::Finish, |r| r.end_mut()).is_some()
+    }
+
+    #[inline(always)]
+    fn drive_idle(
+        &self,
+        then: Then,
+        call: impl FnOnce(&mut LolRewriter) -> Result<(), RewritingError>,
+    ) -> Option<Then> {
+        match self.state.replace(State::Done) {
+            State::Idle(rewriter) => self.drive(rewriter, then, call),
+            state => {
+                self.state.set(state);
+                None
+            }
+        }
+    }
+
+    /// Runs one lol-html call. `None`: it suspended or failed.
+    #[inline(always)]
+    fn drive(
+        &self,
+        rewriter: Box<LolRewriter>,
+        then: Then,
+        call: impl FnOnce(&mut LolRewriter) -> Result<(), RewritingError>,
+    ) -> Option<Then> {
+        self.state.set(State::Running {
+            then,
+            suspending: None,
+        });
+        let cell = self.cell.try_get();
+        // A handler can cut every other path to the cell while lol-html has handlers left to run.
+        let _cell = jsc::EnsureStillAlive(cell.unwrap_or_default());
+        // A handler can end the input, which unroots a source that is delivering this chunk.
+        let input = cell.and_then(js_HTMLRewriterTransform::input_stream_get_cached);
+        let _input = jsc::EnsureStillAlive(input.unwrap_or_default());
+        let rewriter = self.run(rewriter, call)?;
+        // One chunk per call: each `on_data` may be a socket write or a downstream rewriter's `write`.
+        self.flush_output();
+        self.leave_completed(rewriter)
+    }
+
+    /// Out of line: the frame of `drive` repeats down a chain of rewriters.
+    #[inline(never)]
+    fn leave_completed(&self, rewriter: Box<LolRewriter>) -> Option<Then> {
+        if self.output_buffer.is_incomplete.get() {
+            let e = RewritingError::MemoryLimitExceeded(MemoryLimitExceededError);
+            self.leave_interrupted(rewriter, e);
+            return None;
+        }
+        let State::Running { then, .. } = self.state.replace(State::Done) else {
+            return None;
         };
-
-        // SAFETY: rewriter set by init().
-        if unsafe { lolhtml::HTMLRewriter::write(rewriter, bytes) }.is_err() {
-            if is_async {
-                // SAFETY: response kept alive by response_value Strong.
-                let _ = unsafe { (*response).get_body_value() }.to_error_instance(
-                    webcore::body::ValueError::Message(create_lolhtml_string_error()),
-                    &global,
-                );
-                // TODO: properly propagate exception upwards
-                return None;
-            } else {
-                return Some(create_lolhtml_error(&global));
-            }
+        match then {
+            Then::Continue => self.state.set(State::Idle(rewriter)),
+            Then::Finish => {}
+            Then::Stop => self.release_when_over(),
         }
+        Some(then)
+    }
 
-        // SAFETY: rewriter set by init() and not yet freed.
-        if unsafe { lolhtml::HTMLRewriter::end(rewriter) }.is_err() {
-            if is_async {
-                // SAFETY: response kept alive by response_value Strong.
-                let _ = unsafe { (*response).get_body_value() }.to_error_instance(
-                    webcore::body::ValueError::Message(create_lolhtml_string_error()),
-                    &global,
-                );
-                // TODO: properly propagate exception upwards
-                return None;
-            } else {
-                return Some(create_lolhtml_error(&global));
-            }
-        }
-
+    /// As [`Self::leave_completed`].
+    #[inline(never)]
+    fn run(
+        &self,
+        mut rewriter: Box<LolRewriter>,
+        call: impl FnOnce(&mut LolRewriter) -> Result<(), RewritingError>,
+    ) -> Option<Box<LolRewriter>> {
+        let Err(e) = call(&mut rewriter) else {
+            return Some(rewriter);
+        };
+        self.leave_interrupted(rewriter, e);
         None
     }
 
-    pub fn done(&mut self) {
-        // SAFETY: self.response is kept alive by self.response_value (Strong
-        // root) for the lifetime of this sink.
-        let body_value = unsafe { (*self.response).get_body_value() };
-        let mut prev_value = core::mem::replace(
-            body_value,
-            webcore::body::Value::InternalBlob(webcore::InternalBlob {
-                bytes: core::mem::replace(&mut self.bytes, MutableString::init_empty()).list,
-                was_string: false,
-            }),
+    #[cold]
+    fn leave_interrupted(&self, mut rewriter: Box<LolRewriter>, e: RewritingError) {
+        // Before the flush, which runs JS that can use the unit.
+        if let State::Running {
+            suspending: Some(unit),
+            ..
+        } = self.state.get()
+        {
+            unit.point_at(Some(&mut rewriter));
+        }
+        self.flush_output();
+        let State::Running { then, suspending } = self.state.replace(State::Done) else {
+            return;
+        };
+        if then == Then::Stop {
+            self.release_when_over();
+        }
+        match (e, suspending) {
+            (RewritingError::Suspended, Some(unit)) => {
+                self.state.set(State::Suspended {
+                    then,
+                    unit,
+                    rewriter,
+                });
+                self.begin_suspension();
+                if self.output_buffer.is_incomplete.get() {
+                    let message = MemoryLimitExceededError.to_string();
+                    self.fail(webcore::body::ValueError::Message(BunString::clone_utf8(
+                        message.as_bytes(),
+                    )));
+                }
+            }
+            (e, _) => self.on_rewriting_error(&e),
+        }
+    }
+
+    /// An output `Response` that outlives the rewrite stops retaining its handlers and input.
+    fn release_when_over(&self) {
+        if matches!(self.state.get(), State::Running { .. }) {
+            // lol-html runs the handlers for the rest of this chunk. `drive` calls again.
+            return;
+        }
+        self.pending_input.set(Vec::new());
+        self.free_end_tag_slots.set(Vec::new());
+        if let Some(cell) = self.cell.try_get() {
+            js_HTMLRewriterTransform::handlers_set_cached(cell, &self.global, JSValue::UNDEFINED);
+            js_HTMLRewriterTransform::end_tag_handlers_set_cached(
+                cell,
+                &self.global,
+                JSValue::UNDEFINED,
+            );
+        }
+    }
+
+    /// Holds `callback` for the end-tag handler that names the slot. `None`: no end tag can come.
+    fn hold_end_tag_callback(
+        &self,
+        global: &JSGlobalObject,
+        replaced: Option<EndTagSlot>,
+        callback: JSValue,
+    ) -> JsResult<Option<EndTagSlot>> {
+        // A parked element can call this after its rewrite is over, or (until the abandon) collected.
+        if self.is_over() && !matches!(self.state.get(), State::Running { .. }) {
+            return Ok(None);
+        }
+        let Some(cell) = self.cell.try_get() else {
+            return Ok(None);
+        };
+        let list = match js_HTMLRewriterTransform::end_tag_handlers_get_cached(cell) {
+            Some(list) if list.is_cell() => list,
+            _ => {
+                let list = JSValue::create_empty_array(global, 0)?;
+                js_HTMLRewriterTransform::end_tag_handlers_set_cached(cell, global, list);
+                list
+            }
+        };
+        let slot = match replaced.or_else(|| self.free_end_tag_slots.with_mut(Vec::pop)) {
+            Some(slot) => slot,
+            None => EndTagSlot(list.get_length(global)? as u32),
+        };
+        // An own property, as in `HandlerList::append`.
+        list.put_index(global, slot.0, callback)?;
+        cell.ensure_still_alive();
+        Ok(Some(slot))
+    }
+
+    /// For the one run of the handler that names `slot`.
+    fn take_end_tag_callback(&self, slot: EndTagSlot) -> JsResult<Option<Callback>> {
+        // `drive` keeps the cell alive, and the array stays until lol-html returns.
+        let list = (self.cell.try_get())
+            .and_then(js_HTMLRewriterTransform::end_tag_handlers_get_cached)
+            .filter(|list| list.is_cell());
+        debug_assert!(list.is_some(), "HTMLRewriter end-tag handler has no array");
+        let Some(list) = list else {
+            return Ok(None);
+        };
+        let function = list.get_direct_index(&self.global, slot.0)?;
+        list.put_index(&self.global, slot.0, JSValue::UNDEFINED)?;
+        self.free_end_tag_slots.with_mut(|free| free.push(slot));
+        debug_assert!(function.is_cell(), "HTMLRewriter end-tag slot is empty");
+        Ok(function.is_cell().then_some(Callback {
+            function,
+            this_object: JSValue::ZERO,
+        }))
+    }
+
+    fn flush_output(&self) {
+        if let Output::Stream(out) = self.output.get()
+            && !self.output_buffer.bytes.get().is_empty()
+        {
+            let chunk = StreamResult::Owned(self.output_buffer.bytes.take());
+            if out.try_on_data(chunk).is_err() {
+                self.output_buffer.is_incomplete.set(true);
+            }
+        }
+    }
+
+    /// `None`: a late end or error must not bring a used body back.
+    fn response_to_settle(&self) -> Option<&Response> {
+        let late = matches!(self.output.replace(Output::Over), Output::Over);
+        (self.response.get().as_deref()).filter(|response| {
+            !late || !matches!(response.get_body_value(), webcore::body::Value::Used)
+        })
+    }
+
+    fn finish(&self) {
+        self.release_when_over();
+        self.pending_flush.with_mut(|p| p.run());
+        if let Output::Stream(out) = self.output.get() {
+            out.on_data(StreamResult::Done);
+            return self.detach_output();
+        }
+        let Some(response) = self.response_to_settle() else {
+            return;
+        };
+        let bytes = self.output_buffer.bytes.replace(Vec::new());
+        let context = self.global.bun_vm().context_of(self.script_context);
+        let _ = response
+            .get_body_value()
+            .fulfill(bytes, &self.global.js_thread(context));
+    }
+
+    /// `false`: the reader's drain signal or the background pull takes over.
+    fn may_continue(&self, pacing: PullPacing) -> bool {
+        match (self.demand(), pacing) {
+            (Demand::More, _) | (Demand::Unobserved, PullPacing::AlreadyYielded) => true,
+            (Demand::ReaderBehind, _) => false,
+            (Demand::Unobserved, PullPacing::YieldIfUnobserved) => {
+                self.schedule_background_pull();
+                false
+            }
+        }
+    }
+
+    /// The rewriter is idle and nothing holds it back: feeds what is held, then ends or pulls.
+    fn advance(&self, pacing: PullPacing) {
+        let drain = || self.pending_input.get().is_empty() || self.feed_held();
+        if !drain() {
+            return;
+        }
+        // Backpressure only gates more input: finishing frees the parser and settles the body.
+        if self.input_end.get() == InputEnd::Ended {
+            // A handler or a reader may have written before it closed the input.
+            if drain() {
+                self.end_rewrite();
+            }
+            return;
+        }
+        if !self.may_continue(pacing) {
+            return;
+        }
+        self.background_pull_armed.set(false);
+        if !self.pending_input.get().is_empty() && self.is_stalled() {
+            self.queue_background_pull();
+        }
+        self.input_source.get().ready(None, None);
+        self.pending_flush.with_mut(|p| p.run());
+    }
+
+    #[cold]
+    fn on_rewriting_error(&self, e: &RewritingError) {
+        let captured = self.take_handler_error();
+        // The call can hit the memory limit after a handler suspended. lol-html parks nothing then.
+        self.take_suspension_promise();
+        if self.sync_only_noun.is_some() {
+            // `init()` is still on the stack; make `transform()` throw.
+            return self.set_handler_error(
+                captured.unwrap_or_else(|| create_lolhtml_error(&self.global, e)),
+            );
+        }
+
+        self.fail(match captured {
+            Some(err) => {
+                webcore::body::ValueError::JSValue(jsc::strong::Optional::create(err, &self.global))
+            }
+            None => {
+                webcore::body::ValueError::Message(BunString::clone_utf8(e.to_string().as_bytes()))
+            }
+        });
+    }
+
+    /// The slot only roots the promise until its reaction is attached: a dead one has to be collectible.
+    fn take_suspension_promise(&self) -> Option<JSValue> {
+        js_HTMLRewriterTransform::suspension_promise_take_cached(self.cell.try_get()?, &self.global)
+    }
+
+    #[inline(never)]
+    fn begin_suspension(&self) {
+        if self.global.has_pending_termination_exception() {
+            return;
+        }
+        // The context roots the cell, and queues `abandon_suspension` if it is collected with the promise.
+        let Some(promise) = self.take_suspension_promise() else {
+            return self.abandon_suspension();
+        };
+        let cell = self.cell.get_or_undefined();
+        let context = native_promise_context::create(&self.global, self.ref_guard(), cell);
+        promise.then_with_value(
+            &self.global,
+            context,
+            Bun__HTMLRewriter__onHandlerResolve,
+            Bun__HTMLRewriter__onHandlerReject,
         );
-
-        let _ = webcore::body::Value::resolve(&mut prev_value, body_value, &self.global, None);
-        // TODO: properly propagate exception upwards
     }
 
-    pub fn write(&mut self, bytes: &[u8]) {
-        let _ = self.bytes.append(bytes); // OOM/capacity: Zig aborts; port keeps fire-and-forget
+    /// The handler's promise resolved.
+    fn resume_suspended(&self) {
+        match self.state.replace(State::Done) {
+            State::Suspended {
+                then: Then::Stop, ..
+            } => {}
+            State::Suspended {
+                then,
+                unit,
+                rewriter,
+            } => {
+                drop(unit);
+                match self.drive(rewriter, then, |r| r.resume()) {
+                    Some(Then::Continue) => self.advance(PullPacing::YieldIfUnobserved),
+                    Some(Then::Finish) => self.finish(),
+                    Some(Then::Stop) | None => {}
+                }
+            }
+            state => self.state.set(state),
+        }
+    }
+
+    fn fail(&self, mut err: webcore::body::ValueError) {
+        let _pin = self.pin();
+        self.stop();
+        let src = self.detach_input_source(Some(err.to_js(&self.global)));
+        self.release_flush();
+        if let Output::Stream(out) = self.output.get() {
+            // Output emitted before the failure still precedes the error.
+            self.flush_output();
+            out.on_data(StreamResult::Err(err.to_stream_error(&self.global)));
+            self.detach_output();
+        } else if let Some(response) = self.response_to_settle() {
+            let _ = (response.get_body_value()).to_error_instance(err, &self.global);
+        }
+        self.release_input_roots(src);
     }
 }
 
-impl lolhtml::OutputSink for BufferOutputSink {
-    fn write(&mut self, bytes: &[u8]) {
-        BufferOutputSink::write(self, bytes);
-    }
-    fn done(&mut self) {
-        BufferOutputSink::done(self);
-    }
-}
+/// A ref that leaves the free to the event loop: whoever is on the stack may still dispatch into the pipe.
+#[must_use = "dropping immediately releases the ref"]
+struct PipePin(RefPtr<RewriterPipe>);
 
-#[derive(Clone, Copy)]
-pub enum BufferOutputSinkSync {
-    Suspended,
-    Pending,
-    Done,
-}
-
-impl Drop for BufferOutputSink {
+impl Drop for PipePin {
     fn drop(&mut self) {
-        // bytes, body_value_bufferer, context (Rc), response_value (Strong) drop automatically.
-        if !self.rewriter.is_null() {
-            // SAFETY: rewriter created via builder.build() and not yet freed.
-            unsafe { lolhtml::HTMLRewriter::destroy(self.rewriter) };
+        if self.0.ref_count.get() == 1 {
+            DeferredDerefTask::schedule(Claim::HTMLRewriterPipeFree(self.0.clone()));
         }
     }
 }
 
-// ──────────────────────── DocumentHandler ────────────────────────────────
+// ───────────────── RewriterPipe: JsSinkType (JS-pump fallback) ───────────
 
-pub struct DocumentHandler {
-    // Callbacks are GC-rooted via `ProtectedJSValue` (RAII `JSValue::protect`/
-    // `unprotect` pair). `Option::None` ⇒ no protect was taken; `Some` drops
-    // its guard on field drop, so neither the errdefer-on-init nor a manual
-    // `Drop` impl is needed.
-    pub on_doc_type_callback: Option<ProtectedJSValue>,
-    pub on_comment_callback: Option<ProtectedJSValue>,
-    pub on_text_callback: Option<ProtectedJSValue>,
-    pub on_end_callback: Option<ProtectedJSValue>,
-    /// Protected only on the success path of `init()`; starts as
-    /// `adopt(ZERO)` (drop = unprotect(ZERO) = C++ no-op for non-cells).
-    pub this_object: ProtectedJSValue,
-    pub global: GlobalRef, // JSC_BORROW
+impl crate::webcore::sink::JsSinkType for RewriterPipe {
+    const NAME: &'static str = "HTMLRewriterSink";
+
+    type Entered<'a> = &'a Self;
+    unsafe fn enter<'a>(this: NonNull<Self>) -> &'a Self {
+        // SAFETY: trait contract.
+        unsafe { this.as_ref() }
+    }
+
+    fn memory_cost(&self) -> usize {
+        self.pending_input.get().capacity() + self.output_buffer.bytes.get().capacity()
+    }
+    fn write_bytes(this: &mut Self::Entered<'_>, data: &StreamResult<'_>) -> Writable {
+        this.write_copy(data.slice())
+    }
+    fn write_utf16(this: &mut Self::Entered<'_>, text: &[u16]) -> Writable {
+        let mut buf = Vec::new();
+        let _ = buf.write_utf16(text);
+        RewriterPipe::write(this, &StreamResult::Temporary(&buf))
+    }
+    fn write_latin1(this: &mut Self::Entered<'_>, data: &StreamResult<'_>) -> Writable {
+        let bytes = data.slice();
+        if bun_core::strings::is_all_ascii(bytes) {
+            return RewriterPipe::write(this, data);
+        }
+        let mut buf = Vec::new();
+        let _ = buf.write_latin1(bytes);
+        RewriterPipe::write(this, &StreamResult::Temporary(&buf))
+    }
+    fn end(this: &mut Self::Entered<'_>, err: Option<SysError>) -> bun_sys::Result<()> {
+        this.end_from_stream(err.map(StreamError::Error));
+        bun_sys::Result::Ok(())
+    }
+    fn end_from_js(
+        this: &mut Self::Entered<'_>,
+        _cx: &bun_jsc::JsThread<'_>,
+    ) -> bun_sys::Result<JSValue> {
+        this.end_from_stream(None);
+        bun_sys::Result::Ok(JSValue::js_number(0.0))
+    }
+    fn flush_from_js(
+        this: &mut Self::Entered<'_>,
+        cx: &bun_jsc::JsThread<'_>,
+        wait: bool,
+    ) -> bun_sys::Result<JSValue> {
+        if this.flush_waits() {
+            return bun_sys::Result::Ok(this.pending_flush.with_mut(|p| p.promise(cx)));
+        }
+        if wait && !this.is_over() && this.is_blocked() {
+            return bun_sys::Result::Ok(this.pending_flush.with_mut(|p| {
+                p.result = Writable::Owned(0);
+                p.promise(cx)
+            }));
+        }
+        bun_sys::Result::Ok(JSPromise::resolved_promise_value(
+            cx.global(),
+            JSValue::js_number(0.0),
+        ))
+    }
+    fn start(
+        _this: &mut Self::Entered<'_>,
+        _config: Start,
+        _context: &bun_jsc::ScriptExecutionContext,
+    ) -> bun_sys::Result<()> {
+        bun_sys::Result::Ok(())
+    }
+}
+
+impl crate::webcore::sink::ControlledSink for RewriterPipe {
+    fn to_any_sink(this: NonNull<Self>) -> AnyControlledSink {
+        AnyControlledSink::RewriterPipe(this)
+    }
+
+    fn controller_detached(&self) {
+        self.pump_ref.set(None);
+    }
+
+    /// `controller_detached` released the controller's ref: `_this` may already be freed.
+    unsafe fn controller_finalize(_this: *mut Self) {}
+
+    unsafe fn close_with_error(
+        this: *mut Self,
+        global: &JSGlobalObject,
+        reason: JSValue,
+    ) -> bun_sys::Result<()> {
+        // SAFETY: caller contract; `end_from_stream` pins the pipe itself.
+        unsafe { &*this }.end_from_stream(Some(StreamError::JSValue(
+            jsc::strong::Optional::create(reason, global),
+        )));
+        bun_sys::Result::Ok(())
+    }
+    fn source<'a>(this: &'a mut Self::Entered<'_>) -> &'a Cell<SourceHandle> {
+        &this.input_source
+    }
+}
+
+// ───────── .then() reactions for a content handler's promise ─────────────
+
+pub(crate) fn on_handler_resolve(
+    cx: &mut JsScope<'_>,
+    _: JsLocal<'_>,
+    context: Option<RefPtr<RewriterPipe>>,
+) -> JsResult<()> {
+    // `None` means the suspension was already abandoned.
+    let Some(pipe) = context else {
+        return Ok(());
+    };
+    pipe.resume_suspended();
+    // Handler errors went to the output. A termination is still pending.
+    if cx.global().has_exception() {
+        return Err(jsc::JsError::Thrown);
+    }
+    Ok(())
+}
+
+pub(crate) fn on_handler_reject(
+    cx: &mut JsScope<'_>,
+    reason: JsLocal<'_>,
+    context: Option<RefPtr<RewriterPipe>>,
+) -> JsResult<()> {
+    let global = cx.global();
+    let Some(pipe) = context else {
+        return Ok(());
+    };
+    pipe.state.set(State::Done);
+    pipe.fail(webcore::body::ValueError::JSValue(
+        jsc::strong::Optional::create(reason.to_js(), global),
+    ));
+    if global.has_exception() {
+        return Err(jsc::JsError::Thrown);
+    }
+    Ok(())
+}
+
+// ─────────────────────────── content handlers ────────────────────────────
+
+/// Positions in the rewriter's [`HandlerList`]. `None`: the handler object had no such callback.
+struct DocumentHandler {
+    on_doc_type_callback: Option<HandlerSlot>,
+    on_comment_callback: Option<HandlerSlot>,
+    on_text_callback: Option<HandlerSlot>,
+    on_end_callback: Option<HandlerSlot>,
+    this_object: HandlerSlot,
 }
 
 impl DocumentHandler {
-    pub fn on_doc_type(this: *mut Self, value: *mut lolhtml::DocType) -> bool {
-        handler_callback::<Self, DocType, lolhtml::DocType>(
-            this,
-            value,
-            |w| w.doctype.set(core::ptr::null_mut()),
-            |h| h.on_doc_type_callback.as_ref().map(ProtectedJSValue::value),
-        )
-    }
-    pub fn on_comment(this: *mut Self, value: *mut lolhtml::Comment) -> bool {
-        handler_callback::<Self, Comment, lolhtml::Comment>(
-            this,
-            value,
-            |w| w.comment.set(core::ptr::null_mut()),
-            |h| h.on_comment_callback.as_ref().map(ProtectedJSValue::value),
-        )
-    }
-    pub fn on_text(this: *mut Self, value: *mut lolhtml::TextChunk) -> bool {
-        handler_callback::<Self, TextChunk, lolhtml::TextChunk>(
-            this,
-            value,
-            |w| w.text_chunk.set(core::ptr::null_mut()),
-            |h| h.on_text_callback.as_ref().map(ProtectedJSValue::value),
-        )
-    }
-    pub fn on_end(this: *mut Self, value: *mut lolhtml::DocEnd) -> bool {
-        handler_callback::<Self, DocEnd, lolhtml::DocEnd>(
-            this,
-            value,
-            |w| w.doc_end.set(core::ptr::null_mut()),
-            |h| h.on_end_callback.as_ref().map(ProtectedJSValue::value),
-        )
+    fn bind(&self, pipe: BackRef<RewriterPipe>) -> lol_html::DocumentContentHandlers<'static> {
+        let bound = |callback| BoundHandler(pipe, callback, self.this_object);
+        let mut handlers = lol_html::DocumentContentHandlers::default();
+        if let Some(h) = self.on_doc_type_callback.map(bound) {
+            handlers = handlers
+                .doctype(move |d: &mut lol::Doctype| h.run(LentUnit::DocType(Unit::lend(d))));
+        }
+        if let Some(h) = self.on_comment_callback.map(bound) {
+            handlers = handlers.comments(h.comments());
+        }
+        if let Some(h) = self.on_text_callback.map(bound) {
+            handlers = handlers.text(h.text());
+        }
+        if let Some(h) = self.on_end_callback.map(bound) {
+            handlers = handlers
+                .end(move |e: &mut lol::DocumentEnd| h.run(LentUnit::DocEnd(Unit::lend(e))));
+        }
+        handlers
     }
 
-    pub fn init(global: &JSGlobalObject, this_object: JSValue) -> JsResult<DocumentHandler> {
+    /// `rewriter`: the `HTMLRewriter` wrapper whose [`HandlerList`] takes the values.
+    fn init(
+        global: &JSGlobalObject,
+        rewriter: JSValue,
+        this_object: JSValue,
+    ) -> JsResult<DocumentHandler> {
         if !this_object.is_object() {
-            return Err(global.throw_invalid_arguments(format_args!("Expected object")));
+            return Err(global.throw_invalid_arguments(format_args!(
+                "HTMLRewriter.onDocument() expects an object of handlers"
+            )));
         }
 
-        // Each `Some(val.protected())` below pairs the gcProtect with the
-        // field's own drop, so an early `?` return unprotects exactly the
-        // callbacks taken so far — no scopeguard errdefer needed.
-        let mut handler = DocumentHandler {
-            on_doc_type_callback: None,
-            on_comment_callback: None,
-            on_text_callback: None,
-            on_end_callback: None,
-            this_object: ProtectedJSValue::adopt(JSValue::ZERO),
-            global: GlobalRef::from(global),
-        };
+        let doctype = callback_property(global, this_object, "doctype")?;
+        let comments = callback_property(global, this_object, "comments")?;
+        let text = callback_property(global, this_object, "text")?;
+        let end = callback_property(global, this_object, "end")?;
 
-        if let Some(val) = this_object.get(global, "doctype")? {
-            if val.is_undefined_or_null() || !val.is_cell() || !val.is_callable() {
-                return Err(
-                    global.throw_invalid_arguments(format_args!("doctype must be a function"))
-                );
-            }
-            handler.on_doc_type_callback = Some(val.protected());
-        }
-
-        if let Some(val) = this_object.get(global, "comments")? {
-            if val.is_undefined_or_null() || !val.is_cell() || !val.is_callable() {
-                return Err(
-                    global.throw_invalid_arguments(format_args!("comments must be a function"))
-                );
-            }
-            handler.on_comment_callback = Some(val.protected());
-        }
-
-        if let Some(val) = this_object.get(global, "text")? {
-            if val.is_undefined_or_null() || !val.is_cell() || !val.is_callable() {
-                return Err(global.throw_invalid_arguments(format_args!("text must be a function")));
-            }
-            handler.on_text_callback = Some(val.protected());
-        }
-
-        if let Some(val) = this_object.get(global, "end")? {
-            if val.is_undefined_or_null() || !val.is_cell() || !val.is_callable() {
-                return Err(global.throw_invalid_arguments(format_args!("end must be a function")));
-            }
-            handler.on_end_callback = Some(val.protected());
-        }
-
-        handler.this_object = this_object.protected();
-        Ok(handler)
+        let list = HandlerList::of_rewriter(rewriter, global)?;
+        Ok(DocumentHandler {
+            this_object: list.append(global, this_object)?,
+            on_doc_type_callback: list.append_optional(global, doctype)?,
+            on_comment_callback: list.append_optional(global, comments)?,
+            on_text_callback: list.append_optional(global, text)?,
+            on_end_callback: list.append_optional(global, end)?,
+        })
     }
 }
 
-impl lolhtml::DirectiveCallback<lolhtml::DocType> for DocumentHandler {
-    fn call(&mut self, container: &mut lolhtml::DocType) -> bool {
-        DocumentHandler::on_doc_type(self, container)
-    }
-}
-impl lolhtml::DirectiveCallback<lolhtml::Comment> for DocumentHandler {
-    fn call(&mut self, container: &mut lolhtml::Comment) -> bool {
-        DocumentHandler::on_comment(self, container)
-    }
-}
-impl lolhtml::DirectiveCallback<lolhtml::TextChunk> for DocumentHandler {
-    fn call(&mut self, container: &mut lolhtml::TextChunk) -> bool {
-        DocumentHandler::on_text(self, container)
-    }
-}
-impl lolhtml::DirectiveCallback<lolhtml::DocEnd> for DocumentHandler {
-    fn call(&mut self, container: &mut lolhtml::DocEnd) -> bool {
-        DocumentHandler::on_end(self, container)
-    }
-}
-
-// ───────────────────────── HandlerCallback ───────────────────────────────
-
-/// Trait abstracting the per-handler bits `HandlerCallback` needs:
-/// `global` field and (optionally) `thisObject`.
-pub trait HandlerLike {
-    fn global(&self) -> &JSGlobalObject;
-    fn this_object(&self) -> JSValue {
-        JSValue::ZERO
-    }
-}
-
-impl HandlerLike for DocumentHandler {
-    fn global(&self) -> &JSGlobalObject {
-        &self.global
-    }
-    fn this_object(&self) -> JSValue {
-        self.this_object.value()
-    }
-}
-impl HandlerLike for ElementHandler {
-    fn global(&self) -> &JSGlobalObject {
-        &self.global
-    }
-    fn this_object(&self) -> JSValue {
-        self.this_object.value()
-    }
-}
-impl HandlerLike for EndTagHandler {
-    fn global(&self) -> &JSGlobalObject {
-        &self.global
-    }
-}
-
-/// Trait abstracting the wrapper-type bits `HandlerCallback` needs.
-pub trait WrapperLike {
-    type Raw;
-    fn init(value: *mut Self::Raw) -> *mut Self;
-    fn ref_(&self);
-    /// # Safety
-    /// `this` must be a live `heap::alloc` allocation with refcount >= 1.
-    unsafe fn deref(this: *mut Self);
-    /// `jsc.Codegen.JS${T}.toJS` — wraps the *existing* heap allocation `this`
-    /// in a JS wrapper (the codegen `${T}__create`). Takes `*mut Self` (not
-    /// `&self`) because the C++ side stores the raw heap pointer in `m_ctx`;
-    /// deriving it from a `&self` would launder shared-borrow provenance into
-    /// the GC's exclusive-owner pointer.
-    ///
-    /// # Safety
-    /// `this` must be a live `heap::alloc` allocation with refcount >= 1.
-    unsafe fn to_js(this: *mut Self, global: &JSGlobalObject) -> JSValue;
-    /// Some wrapper types (Element) hand out sub-objects that borrow from the
-    /// underlying lol-html value and must be detached along with the wrapper
-    /// itself. Default: no-op (caller passes a `clear_field` closure instead).
-    fn invalidate(&self) {}
-    const HAS_INVALIDATE: bool = false;
-}
-
-/// Forwarding `WrapperLike` impl — every wrapper type's trait impl is a pure
-/// pass-through to inherent / `CellRefCounted`-derived / `JsClass`-codegen
-/// methods. Mirrors Zig's `HandlerCallback` comptime duck-typing (which needs
-/// no impl block at all — html_rewriter.zig:890). The optional `, invalidate`
-/// tail wires up types (Element) that hand out sub-objects which must be
-/// detached alongside the lol-html value.
-macro_rules! impl_wrapper_like {
-    ($ty:ty, $raw:ty $(, $invalidate:ident)?) => {
-        impl WrapperLike for $ty {
-            type Raw = $raw;
-            fn init(v: *mut Self::Raw) -> *mut Self { Self::init(v) }
-            fn ref_(&self) { self.ref_() }
-            unsafe fn deref(this: *mut Self) {
-                // SAFETY: `WrapperLike::deref` contract — `this` is a live
-                // `heap::alloc` allocation with refcount >= 1.
-                unsafe { Self::deref(this) }
-            }
-            unsafe fn to_js(this: *mut Self, g: &JSGlobalObject) -> JSValue {
-                // SAFETY: `this` is a live `heap::alloc` allocation
-                // (refcount >= 1); ownership is shared with the GC wrapper via
-                // the intrusive refcount (`${T}Class__finalize` →
-                // `Self::finalize` → `deref`).
-                unsafe { Self::to_js_ptr(this, g) }
-            }
-            $(
-                fn invalidate(&self) { Self::$invalidate(self) }
-                const HAS_INVALIDATE: bool = true;
-            )?
-        }
-    };
-}
-
-fn handler_callback<H, Z, L>(
-    this: *mut H,
-    value: *mut L,
-    clear_field: impl FnOnce(&Z),
-    get_callback: impl FnOnce(&H) -> Option<JSValue>,
-) -> bool
-where
-    H: HandlerLike,
-    Z: WrapperLike<Raw = L>,
-{
-    jsc::mark_binding();
-
-    let wrapper = Z::init(value);
-    // SAFETY: Z::init returns a fresh heap allocation.
-    unsafe { (*wrapper).ref_() };
-
-    // When using RefCount, we don't check the count value directly as it's an
-    // opaque type now. The init values are handled by Box::new with Cell::new(1).
-
-    // SAFETY: wrapper is a live heap allocation (ref'd above) for the entire
-    // scope of this guard; deref runs at most once on this path.
-    let _guard = scopeguard::guard(wrapper, |w| unsafe {
-        if Z::HAS_INVALIDATE {
-            // Some wrapper types (Element) hand out sub-objects that borrow
-            // from the underlying lol-html value and must be detached along
-            // with the wrapper itself.
-            (*w).invalidate();
-        } else {
-            clear_field(&*w);
-        }
-        Z::deref(w);
-    });
-
-    // SAFETY: `this` is the Box<ElementHandler>/Box<DocumentHandler> userdata
-    // pointer we registered with lol-html; it lives in LOLHTMLContext for the
-    // duration of the rewriter. `&` (not `&mut`) — `cb.call()` below re-enters
-    // JS, which may re-enter another `handler_callback` on the same handler
-    // (R-2); aliased `&H` is sound, aliased `&mut H` is not.
-    let this = unsafe { &*this };
-    let global = this.global();
-    // PORT NOTE: spec (html_rewriter.zig:938,954,969,972) re-derives
-    // `this.global.bunVM()` at each use site rather than caching a `&mut`.
-    // `cb.call(...)` and `wait_for_promise(...)` re-enter JS / the event loop,
-    // which mutate the same VirtualMachine through `global.bun_vm()` (and a
-    // nested handler_callback would form its own `&mut VirtualMachine`).
-    // Holding a long-lived `&mut` across those calls is two-live-&mut UB under
-    // Stacked Borrows, so re-acquire a short-lived borrow at each touch.
-    // SAFETY: bun_vm() returns the live VM raw ptr; VM outlives this call.
-    let vm = || -> &mut VirtualMachine { global.bun_vm().as_mut() };
-
-    // Use a TopExceptionScope to properly handle exceptions from the JavaScript
-    // callback (html_rewriter.zig:920-922). A post-hoc `try_take_exception()`
-    // is *not* equivalent under
-    // `BUN_JSC_validateExceptionChecks=1`: `JSGlobalObject__tryTakeException`
-    // constructs a fresh `TopExceptionScope` whose ctor calls
-    // `verifyExceptionCheckNeedIsSatisfied`, asserting if the preceding
-    // `Bun__JSValue__call` ThrowScope's `simulateThrow()` was not yet observed
-    // by an enclosing scope. Mirror the spec exactly: open the scope here, read
-    // the pending exception through it, and clear it explicitly.
-    bun_jsc::top_scope!(scope, global);
-
-    let cb = get_callback(this).expect("callback must be set if handler registered");
-    let result = match cb.call(
-        global,
-        this.this_object(),
-        // SAFETY: `wrapper` is a live heap allocation (ref'd above; guard deref
-        // runs after this call). `to_js` hands the raw pointer to the C++
-        // wrapper.
-        &[unsafe { Z::to_js(wrapper, global) }],
-    ) {
-        Ok(v) => v,
-        Err(_) => {
-            // If there's an exception in the scope, capture it for later retrieval
-            if let Some(exc) = scope.exception() {
-                let exc_value = JSValue::from_cell(exc.as_ptr());
-                // Store the exception in the VM's unhandled rejection capture
-                // mechanism if it's available (this is the same mechanism used
-                // by BufferOutputSink)
-                if let Some(err_ptr) = vm().unhandled_pending_rejection_to_capture {
-                    // SAFETY: VM-owned pointer set by BufferOutputSink::init.
-                    unsafe { *err_ptr = exc_value };
-                    exc_value.protect();
-                }
-            }
-            // Clear the exception from the scope to prevent assertion failures
-            scope.clear_exception();
-            // Return true to indicate failure to LOLHTML, which will cause the
-            // write operation to fail and the error handling logic to take over.
-            return true;
-        }
-    };
-
-    // Check if there's an exception that was thrown but not caught by the error union
-    if let Some(exc) = scope.exception() {
-        let exc_value = JSValue::from_cell(exc.as_ptr());
-        // Store the exception in the VM's unhandled rejection capture mechanism
-        if let Some(err_ptr) = vm().unhandled_pending_rejection_to_capture {
-            // SAFETY: VM-owned pointer set by BufferOutputSink::init.
-            unsafe { *err_ptr = exc_value };
-            exc_value.protect();
-        }
-        // Clear the exception to prevent assertion failures
-        scope.clear_exception();
-        return true;
-    }
-
-    if !result.is_undefined_or_null() {
-        // PORT NOTE: spec is `result.isError() or result.isAggregateError(global)`
-        // (html_rewriter.zig:964) — NOT `isAnyError`, which has different
-        // coverage (Exception cells / `Symbol.error` vs cross-realm
-        // AggregateError).
-        if result.is_error() || result.is_aggregate_error(global) {
-            return true;
-        }
-
-        if let Some(promise) = result.as_any_promise() {
-            vm().wait_for_promise(promise);
-            let fail = promise.status() == jsc::js_promise::Status::Rejected;
-            if fail {
-                vm().unhandled_rejection(global, promise.result(global.vm()), promise.as_value());
-            }
-            return fail;
-        }
-    }
-    false
-}
-
-// ───────────────────────── ElementHandler ────────────────────────────────
-
-pub struct ElementHandler {
-    // See `DocumentHandler` — `ProtectedJSValue` fields self-unprotect on drop.
-    pub on_element_callback: Option<ProtectedJSValue>,
-    pub on_comment_callback: Option<ProtectedJSValue>,
-    pub on_text_callback: Option<ProtectedJSValue>,
-    pub this_object: ProtectedJSValue,
-    pub global: GlobalRef, // JSC_BORROW
+/// See [`DocumentHandler`].
+struct ElementHandler {
+    on_element_callback: Option<HandlerSlot>,
+    on_comment_callback: Option<HandlerSlot>,
+    on_text_callback: Option<HandlerSlot>,
+    this_object: HandlerSlot,
 }
 
 impl ElementHandler {
-    pub fn init(global: &JSGlobalObject, this_object: JSValue) -> JsResult<ElementHandler> {
-        let mut handler = ElementHandler {
-            on_element_callback: None,
-            on_comment_callback: None,
-            on_text_callback: None,
-            this_object: ProtectedJSValue::adopt(JSValue::ZERO),
-            global: GlobalRef::from(global),
+    fn bind(&self, pipe: BackRef<RewriterPipe>) -> lol_html::ElementContentHandlers<'static> {
+        let bound = |callback| BoundHandler(pipe, callback, self.this_object);
+        let mut handlers = lol_html::ElementContentHandlers::default();
+        if let Some(h) = self.on_element_callback.map(bound) {
+            handlers = handlers.element(move |e: &mut lol::Element| {
+                h.run(LentUnit::Element(Element::lend(e, h.0)))
+            });
+        }
+        if let Some(h) = self.on_comment_callback.map(bound) {
+            handlers = handlers.comments(h.comments());
+        }
+        if let Some(h) = self.on_text_callback.map(bound) {
+            handlers = handlers.text(h.text());
+        }
+        handlers
+    }
+
+    /// `rewriter`: the `HTMLRewriter` wrapper whose [`HandlerList`] takes the values.
+    fn init(
+        global: &JSGlobalObject,
+        rewriter: JSValue,
+        this_object: JSValue,
+    ) -> JsResult<ElementHandler> {
+        if !this_object.is_object() {
+            return Err(global.throw_invalid_arguments(format_args!(
+                "HTMLRewriter.on() expects an object of handlers as its second argument"
+            )));
+        }
+
+        let element = callback_property(global, this_object, "element")?;
+        let comments = callback_property(global, this_object, "comments")?;
+        let text = callback_property(global, this_object, "text")?;
+
+        let list = HandlerList::of_rewriter(rewriter, global)?;
+        Ok(ElementHandler {
+            this_object: list.append(global, this_object)?,
+            on_element_callback: list.append_optional(global, element)?,
+            on_comment_callback: list.append_optional(global, comments)?,
+            on_text_callback: list.append_optional(global, text)?,
+        })
+    }
+}
+
+/// `handler[name]`, which has to be a function when it is present.
+fn callback_property(
+    global: &JSGlobalObject,
+    handler: JSValue,
+    name: &'static str,
+) -> JsResult<Option<JSValue>> {
+    let Some(val) = handler.get(global, name)? else {
+        return Ok(None);
+    };
+    if val.is_undefined_or_null() || !val.is_cell() || !val.is_callable() {
+        return Err(global.throw_invalid_arguments(format_args!("{name} must be a function")));
+    }
+    Ok(Some(val))
+}
+
+struct Callback {
+    function: JSValue,
+    this_object: JSValue,
+}
+
+/// The pipe whose lol-html calls run it, the callback, and its handler object.
+#[derive(Clone, Copy)]
+struct BoundHandler(BackRef<RewriterPipe>, HandlerSlot, HandlerSlot);
+
+impl BoundHandler {
+    fn callback(self) -> JsResult<Option<Callback>> {
+        let Self(pipe, function, this_object) = self;
+        // `drive` keeps the cell alive, and the list stays until lol-html returns.
+        let cell = pipe.cell.try_get();
+        let list =
+            HandlerList::existing(cell.and_then(js_HTMLRewriterTransform::handlers_get_cached));
+        debug_assert!(list.is_some(), "HTMLRewriter handler ran without its list");
+        let Some(list) = list else {
+            return Ok(None);
+        };
+        Ok(Some(Callback {
+            function: list.get(&pipe.global, function)?,
+            this_object: list.get(&pipe.global, this_object)?,
+        }))
+    }
+
+    #[inline(always)]
+    fn run(self, unit: LentUnit) -> lol_html::HandlerResult {
+        self.0.run_handler(self.callback(), unit)
+    }
+
+    fn comments(self) -> impl FnMut(&mut lol::Comment<'_>) -> lol_html::HandlerResult {
+        move |c| self.run(LentUnit::Comment(Unit::lend(c)))
+    }
+
+    fn text(self) -> impl FnMut(&mut lol::TextChunk<'_>) -> lol_html::HandlerResult {
+        move |t| self.run(LentUnit::TextChunk(Unit::lend(t)))
+    }
+}
+
+/// The wrapper of a unit lol-html has lent to a handler. Dropping it detaches the wrapper.
+enum LentUnit {
+    Element(RefPtr<Element>),
+    Comment(RefPtr<Comment>),
+    TextChunk(RefPtr<TextChunk>),
+    EndTag(RefPtr<EndTag>),
+    DocType(RefPtr<DocType>),
+    DocEnd(RefPtr<DocEnd>),
+}
+
+impl LentUnit {
+    #[inline(always)]
+    fn to_js(&self, global: &JSGlobalObject) -> JSValue {
+        match self {
+            Self::Element(w) => js_Element::to_js(w.clone(), global),
+            Self::Comment(w) => js_Comment::to_js(w.clone(), global),
+            Self::TextChunk(w) => js_TextChunk::to_js(w.clone(), global),
+            Self::EndTag(w) => js_EndTag::to_js(w.clone(), global),
+            Self::DocType(w) => js_DocType::to_js(w.clone(), global),
+            Self::DocEnd(w) => js_DocEnd::to_js(w.clone(), global),
+        }
+    }
+
+    /// At the heap copy that a suspended rewriter parked, or at nothing.
+    fn point_at(&self, parked: Option<&mut LolRewriter>) {
+        fn raw<T>(unit: Option<&mut T>) -> *mut T {
+            unit.map_or(core::ptr::null_mut(), core::ptr::from_mut)
+        }
+        match self {
+            Self::Element(w) => w.raw.set(raw(parked.and_then(|r| r.suspended_element()))),
+            Self::Comment(w) => w.raw.set(raw(parked.and_then(|r| r.suspended_comment()))),
+            Self::TextChunk(w) => w
+                .raw
+                .set(raw(parked.and_then(|r| r.suspended_text_chunk()))),
+            Self::EndTag(w) => w.raw.set(raw(parked.and_then(|r| r.suspended_end_tag()))),
+            Self::DocType(w) => w.raw.set(raw(parked.and_then(|r| r.suspended_doctype()))),
+            Self::DocEnd(w) => w
+                .raw
+                .set(raw(parked.and_then(|r| r.suspended_document_end()))),
+        }
+    }
+}
+
+impl Drop for LentUnit {
+    fn drop(&mut self) {
+        match self {
+            Self::Element(element) => element.invalidate(),
+            _ => self.point_at(None),
+        }
+    }
+}
+
+/// The message reaches JS when no error was recorded.
+#[cold]
+fn stopped() -> lol_html::HandlerResult {
+    Err("The rewriter has been stopped.".into())
+}
+
+impl RewriterPipe {
+    /// Inlined into each closure, where the kind of `unit` is known.
+    #[inline(always)]
+    fn run_handler(
+        &self,
+        callback: JsResult<Option<Callback>>,
+        unit: LentUnit,
+    ) -> lol_html::HandlerResult {
+        jsc::mark_binding();
+        let global = &*self.global;
+        // A pending termination stays pending, as when it stops the callback itself.
+        let Ok(Some(callback)) = callback else {
+            return stopped();
+        };
+        if self.output_buffer.is_incomplete.get() {
+            return Err(MemoryLimitExceededError.into());
+        }
+
+        // `call` returns `undefined` without calling, as if the handler had nothing to change.
+        let caller_is_listening = self.sync_only_noun.is_some();
+        if !caller_is_listening && callback.function.call_may_have_been_dropped(global) {
+            return stopped();
+        }
+
+        // Not `try_take_exception()`: the exception checker wants the call's throw seen by an enclosing scope.
+        bun_jsc::top_scope!(scope, global);
+        let args = [unit.to_js(global)];
+        let result =
+            (callback.function).call_for_running_script(global, callback.this_object, &args);
+        if let Some(exception) = scope.exception() {
+            self.record_exception(JSValue::from_cell(exception.as_ptr()));
+            scope.clear_exception_except_termination();
+            return stopped();
+        }
+        match result {
+            Ok(result) if result.is_undefined_or_null() => Ok(()),
+            Ok(result) => self.handler_returned(result, unit),
+            Err(_) => stopped(),
+        }
+    }
+
+    #[cold]
+    fn record_exception(&self, exception: JSValue) {
+        // A termination is not this handler's error: it stays pending to unwind whatever drives the rewriter.
+        if !exception.is_termination_exception() {
+            self.set_handler_error(exception.to_error().unwrap_or(exception));
+        }
+    }
+
+    #[inline(never)]
+    fn handler_returned(&self, result: JSValue, unit: LentUnit) -> lol_html::HandlerResult {
+        let global = &*self.global;
+        let fail = |err| {
+            self.set_handler_error(err);
+            stopped()
+        };
+        // Not `is_any_error`, which covers `Exception` cells and misses a cross-realm AggregateError.
+        if result.is_error() || result.is_aggregate_error(global) {
+            return fail(result);
+        }
+        let Some(promise) = result.as_any_promise() else {
+            return Ok(());
         };
 
-        if !this_object.is_object() {
-            return Err(global.throw_invalid_arguments(format_args!("Expected object")));
+        // One checkpoint settles an `async` handler that never truly waits. Any other suspends the rewrite.
+        if promise.status() == jsc::js_promise::Status::Pending
+            && (global.drain_microtasks_and_next_ticks().is_err()
+                || !global.clear_exception_except_termination())
+        {
+            return stopped();
         }
 
-        if let Some(val) = this_object.get(global, "element")? {
-            if val.is_undefined_or_null() || !val.is_cell() || !val.is_callable() {
-                return Err(
-                    global.throw_invalid_arguments(format_args!("element must be a function"))
-                );
+        match promise.status() {
+            jsc::js_promise::Status::Fulfilled => Ok(()),
+            jsc::js_promise::Status::Rejected => {
+                promise.set_handled(global.vm());
+                fail(promise.result(global.vm()))
             }
-            handler.on_element_callback = Some(val.protected());
-        }
-
-        if let Some(val) = this_object.get(global, "comments")? {
-            if val.is_undefined_or_null() || !val.is_cell() || !val.is_callable() {
-                return Err(
-                    global.throw_invalid_arguments(format_args!("comments must be a function"))
-                );
+            jsc::js_promise::Status::Pending => {
+                if let Some(noun) = self.sync_only_noun {
+                    return fail(global.create_type_error_instance(format_args!(
+                        "HTMLRewriter.transform() cannot synchronously return {noun} because a \
+                         content handler returned a Promise that did not resolve within a microtask. \
+                         Pass a Response instead and await its body"
+                    )));
+                }
+                // lol-html moves the unit as it returns. `drive` points the wrapper at the copy.
+                unit.point_at(None);
+                let Some(cell) = self.cell.try_get() else {
+                    return stopped();
+                };
+                js_HTMLRewriterTransform::suspension_promise_set_cached(cell, global, result);
+                self.state.with_mut(|state| match state {
+                    State::Running { suspending, .. } => {
+                        *suspending = Some(unit);
+                        Err(lol_html::SuspensionRequest.into())
+                    }
+                    State::Idle(_) | State::Suspended { .. } | State::Done => stopped(),
+                })
             }
-            handler.on_comment_callback = Some(val.protected());
         }
-
-        if let Some(val) = this_object.get(global, "text")? {
-            if val.is_undefined_or_null() || !val.is_cell() || !val.is_callable() {
-                return Err(global.throw_invalid_arguments(format_args!("text must be a function")));
-            }
-            handler.on_text_callback = Some(val.protected());
-        }
-
-        handler.this_object = this_object.protected();
-        Ok(handler)
     }
-
-    pub fn on_element(this: *mut Self, value: *mut lolhtml::Element) -> bool {
-        handler_callback::<Self, Element, lolhtml::Element>(
-            this,
-            value,
-            |_| {}, // Element uses HAS_INVALIDATE
-            |h| h.on_element_callback.as_ref().map(ProtectedJSValue::value),
-        )
-    }
-
-    pub fn on_comment(this: *mut Self, value: *mut lolhtml::Comment) -> bool {
-        handler_callback::<Self, Comment, lolhtml::Comment>(
-            this,
-            value,
-            |w| w.comment.set(core::ptr::null_mut()),
-            |h| h.on_comment_callback.as_ref().map(ProtectedJSValue::value),
-        )
-    }
-
-    pub fn on_text(this: *mut Self, value: *mut lolhtml::TextChunk) -> bool {
-        handler_callback::<Self, TextChunk, lolhtml::TextChunk>(
-            this,
-            value,
-            |w| w.text_chunk.set(core::ptr::null_mut()),
-            |h| h.on_text_callback.as_ref().map(ProtectedJSValue::value),
-        )
-    }
-}
-
-impl lolhtml::DirectiveCallback<lolhtml::Element> for ElementHandler {
-    fn call(&mut self, container: &mut lolhtml::Element) -> bool {
-        ElementHandler::on_element(self, container)
-    }
-}
-impl lolhtml::DirectiveCallback<lolhtml::Comment> for ElementHandler {
-    fn call(&mut self, container: &mut lolhtml::Comment) -> bool {
-        ElementHandler::on_comment(self, container)
-    }
-}
-impl lolhtml::DirectiveCallback<lolhtml::TextChunk> for ElementHandler {
-    fn call(&mut self, container: &mut lolhtml::TextChunk) -> bool {
-        ElementHandler::on_text(self, container)
-    }
-}
-
-// ───────────────────────── ContentOptions ────────────────────────────────
-
-#[derive(Default, Clone, Copy)]
-pub struct ContentOptions {
-    pub html: bool,
 }
 
 // ────────────────────────── error helpers ────────────────────────────────
 
-fn create_lolhtml_error(global: &JSGlobalObject) -> JSValue {
-    // If there was already a pending exception, we want to use that instead.
+fn create_lolhtml_error(global: &JSGlobalObject, message: &dyn core::fmt::Display) -> JSValue {
     if let Some(err) = global.try_take_exception() {
-        // it's a synchronous error
         return err;
     }
-    // SAFETY: bun_vm() returns the live VM raw ptr; VM outlives this call.
-    let vm: &VirtualMachine = global.bun_vm();
-    if let Some(err_ptr) = vm.unhandled_pending_rejection_to_capture {
-        // SAFETY: VM-owned pointer; valid while VM lives.
-        let slot = unsafe { &mut *err_ptr };
-        if !slot.is_empty() {
-            // it's a promise rejection
-            let result = *slot;
-            *slot = JSValue::ZERO;
-            return result;
-        }
-    }
-
-    let err = create_lolhtml_string_error();
-    let value = bun_string_jsc::to_error_instance(&err, global);
+    let value = global.create_error_instance(format_args!("{message}"));
     value.put(
         global,
         b"name",
-        ZigString::init(b"HTMLRewriterError").to_js(global),
+        EncodedSlice::latin1(b"HTMLRewriterError").to_js(global),
     );
     value
 }
 
-fn create_lolhtml_string_error() -> BunString {
-    // We must clone this string.
-    let err = lolhtml::HTMLString::last_error();
-    let s = BunString::clone_utf8(err.slice());
-    err.deinit();
-    s
+/// [`create_lolhtml_error`] as a `bindgen::Error`.
+#[cold]
+fn lolhtml_error<'a>(heap: &JsHeap<'a>, message: &dyn core::fmt::Display) -> bindgen::Error<'a> {
+    // SAFETY: it makes an `Error` and a string, and defines `name`.
+    let global = unsafe { heap.global() };
+    bindgen::Error::from_value(JsLocal::new(heap, create_lolhtml_error(global, message)))
 }
 
-fn html_string_value(
-    input: lolhtml::HTMLString,
-    global_object: &JSGlobalObject,
-) -> JsResult<JSValue> {
-    html_string_to_js(input, global_object)
+fn utf8_or_throw<'a>(global: &JSGlobalObject, bytes: &'a [u8]) -> JsResult<&'a str> {
+    core::str::from_utf8(bytes).map_err(|e| global.throw_value(create_lolhtml_error(global, &e)))
 }
 
-// ─────────────────────────── TextChunk ───────────────────────────────────
+/// lol-html's selector parser recurses per nested `(`: about 1,500 levels overflow a Worker's stack.
+const MAX_SELECTOR_NESTING: usize = 32;
 
-#[bun_jsc::JsClass(no_construct, no_finalize, no_constructor)]
+/// The deepest nesting of `(`. A `)` in an escape, a string or a comment closes nothing.
+fn selector_nesting(selector: &[u8]) -> usize {
+    let mut depth: usize = 0;
+    let mut deepest: usize = 0;
+    let mut bytes = selector.iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\' => {
+                bytes.next();
+            }
+            b'"' | b'\'' => {
+                while let Some(in_string) = bytes.next() {
+                    if in_string == b'\\' {
+                        bytes.next();
+                    } else if in_string == byte {
+                        break;
+                    }
+                }
+            }
+            b'/' if bytes.next_if_eq(&b'*').is_some() => {
+                while let Some(in_comment) = bytes.next() {
+                    if in_comment == b'*' && bytes.next_if_eq(&b'/').is_some() {
+                        break;
+                    }
+                }
+            }
+            b'(' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// [`utf8_or_throw`] with a `bindgen::Error`.
+fn utf8_or_error<'a, 'b>(heap: &JsHeap<'a>, bytes: &'b [u8]) -> bindgen::Result<'a, &'b str> {
+    core::str::from_utf8(bytes).map_err(|e| lolhtml_error(heap, &e))
+}
+
+/// The unit and the UTF-8 to set on it. ToString runs user code, so it comes before the `&mut`.
+fn setter_target<'a, R>(
+    raw: &DetachablePtr<R>,
+    global: &JSGlobalObject,
+    value: JsLocal<'_>,
+) -> JsResult<Option<(&'a mut R, String)>> {
+    if raw.is_detached() {
+        return Ok(None);
+    }
+    let slice = value.to_js().to_utf8(global)?;
+    let text = utf8_or_throw(global, slice.slice())?.to_owned();
+    Ok(raw.get_mut().map(|unit| (unit, text)))
+}
+
+fn string_to_js(s: &str, global: &JSGlobalObject) -> JsResult<JSValue> {
+    bun_string_jsc::create_utf8_for_js(global, s.as_bytes())
+}
+
+fn opt_string_to_js_or_null(s: Option<String>, global: &JSGlobalObject) -> JsResult<JSValue> {
+    match s {
+        None => Ok(JSValue::NULL),
+        Some(s) => string_to_js(&s, global),
+    }
+}
+
+// ──────────────────────────── units ──────────────────────────────────────
+
+/// The classes of `html_rewriter.bind.ts` that hold nothing but the lent unit.
 #[derive(bun_ptr::CellRefCounted)]
-pub struct TextChunk {
-    // Intrusive RefCount; *Self is the JS wrapper m_ctx.
+pub(crate) struct Unit<R> {
     ref_count: Cell<u32>,
-    // R-2: `Cell` so host-fns take `&self` (re-entry-safe).
-    pub text_chunk: Cell<*mut lolhtml_sys::TextChunk>,
+    raw: DetachablePtr<R>,
+}
+
+pub(crate) type TextChunk = Unit<RawTextChunk>;
+pub(crate) type DocType = Unit<RawDoctype>;
+pub(crate) type DocEnd = Unit<RawDocumentEnd>;
+pub(crate) type Comment = Unit<RawComment>;
+pub(crate) type EndTag = Unit<RawEndTag>;
+
+impl<R> Unit<R> {
+    /// `T` is `R` with lol-html's lifetimes. The ref goes into a [`LentUnit`].
+    fn lend<T>(unit: &mut T) -> RefPtr<Self> {
+        const { assert!(size_of::<T>() == size_of::<R>()) };
+        RefPtr::new(Self {
+            ref_count: Cell::new(1),
+            raw: DetachablePtr::new(core::ptr::from_mut(unit).cast()),
+        })
+    }
 }
 
 impl TextChunk {
-    // `ref_()`/`deref()` provided by `#[derive(CellRefCounted)]`.
+    lol_ops!(content: before, after, replace; plain: remove);
 
-    pub fn init(text_chunk: *mut lolhtml::TextChunk) -> *mut TextChunk {
-        bun_core::heap::into_raw(Box::new(TextChunk {
-            ref_count: Cell::new(1),
-            text_chunk: Cell::new(text_chunk),
-        }))
+    pub(crate) fn get_text(&self) -> Option<&str> {
+        Some(self.raw.get_mut()?.as_str())
     }
 
-    lol_content_ops! { TextChunk, text_chunk, JSValue::UNDEFINED;
-        before / before_,
-        after / after_,
-        replace / replace_,
+    pub(crate) fn get_removed(&self) -> Option<bool> {
+        Some(self.raw.get_mut()?.removed())
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub fn remove(&self, _global: &JSGlobalObject, call_frame: &CallFrame) -> JsResult<JSValue> {
-        let Some(chunk) = lolhtml::TextChunk::from_ptr(self.text_chunk.get()) else {
-            return Ok(JSValue::UNDEFINED);
-        };
-        chunk.remove();
-        Ok(call_frame.this())
+    pub(crate) fn get_last_in_text_node(&self) -> Option<bool> {
+        Some(self.raw.get_mut()?.last_in_text_node())
     }
-
-    #[bun_jsc::host_fn(getter)]
-    pub fn get_text(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        let Some(chunk) = lolhtml::TextChunk::from_ptr(self.text_chunk.get()) else {
-            return Ok(JSValue::UNDEFINED);
-        };
-        bun_string_jsc::create_utf8_for_js(global, chunk.get_content().slice())
-    }
-
-    #[bun_jsc::host_fn(getter)]
-    pub fn removed(&self, _global: &JSGlobalObject) -> JSValue {
-        match lolhtml::TextChunk::from_ptr(self.text_chunk.get()) {
-            Some(chunk) => JSValue::from(chunk.is_removed()),
-            None => JSValue::UNDEFINED,
-        }
-    }
-
-    #[bun_jsc::host_fn(getter)]
-    pub fn last_in_text_node(&self, _global: &JSGlobalObject) -> JSValue {
-        match lolhtml::TextChunk::from_ptr(self.text_chunk.get()) {
-            Some(chunk) => JSValue::from(chunk.is_last_in_text_node()),
-            None => JSValue::UNDEFINED,
-        }
-    }
-
-    pub fn finalize(self: Box<Self>) {
-        bun_ptr::finalize_js_box_noop(self);
-    }
-}
-
-impl_wrapper_like!(TextChunk, lolhtml::TextChunk);
-
-// ──────────────────────────── DocType ────────────────────────────────────
-
-#[bun_jsc::JsClass(no_construct, no_finalize, no_constructor)]
-#[derive(bun_ptr::CellRefCounted)]
-pub struct DocType {
-    // Intrusive RefCount; *Self is the JS wrapper m_ctx.
-    ref_count: Cell<u32>,
-    // R-2: `Cell` so host-fns take `&self` (re-entry-safe).
-    pub doctype: Cell<*mut lolhtml_sys::DocType>,
 }
 
 impl DocType {
-    // `ref_()`/`deref()` provided by `#[derive(CellRefCounted)]`.
+    lol_ops!(content: ; plain: remove);
 
-    pub fn finalize(self: Box<Self>) {
-        bun_ptr::finalize_js_box_noop(self);
-    }
-
-    pub fn init(doctype: *mut lolhtml::DocType) -> *mut DocType {
-        bun_core::heap::into_raw(Box::new(DocType {
-            ref_count: Cell::new(1),
-            doctype: Cell::new(doctype),
-        }))
-    }
-
-    /// The doctype name.
-    #[bun_jsc::host_fn(getter)]
-    pub fn name(&self, global_object: &JSGlobalObject) -> JSValue {
-        let Some(dt) = lolhtml::DocType::from_ptr(self.doctype.get()) else {
-            return JSValue::UNDEFINED;
-        };
-        let owned = dt.get_name();
-        let str = owned.slice();
-        if str.is_empty() {
-            return JSValue::NULL;
-        }
-        ZigString::init(str).to_js(global_object)
-    }
-
-    #[bun_jsc::host_fn(getter)]
-    pub fn system_id(&self, global_object: &JSGlobalObject) -> JSValue {
-        let Some(dt) = lolhtml::DocType::from_ptr(self.doctype.get()) else {
-            return JSValue::UNDEFINED;
-        };
-        let owned = dt.get_system_id();
-        let str = owned.slice();
-        if str.is_empty() {
-            return JSValue::NULL;
-        }
-        ZigString::init(str).to_js(global_object)
-    }
-
-    #[bun_jsc::host_fn(getter)]
-    pub fn public_id(&self, global_object: &JSGlobalObject) -> JSValue {
-        let Some(dt) = lolhtml::DocType::from_ptr(self.doctype.get()) else {
-            return JSValue::UNDEFINED;
-        };
-        let owned = dt.get_public_id();
-        let str = owned.slice();
-        if str.is_empty() {
-            return JSValue::NULL;
-        }
-        ZigString::init(str).to_js(global_object)
-    }
-
-    #[bun_jsc::host_fn(method)]
-    pub fn remove(&self, _global: &JSGlobalObject, call_frame: &CallFrame) -> JsResult<JSValue> {
-        let Some(dt) = lolhtml::DocType::from_ptr(self.doctype.get()) else {
+    pub(crate) fn get_name(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        let Some(dt) = self.raw.get_mut() else {
             return Ok(JSValue::UNDEFINED);
         };
-        dt.remove();
-        Ok(call_frame.this())
+        opt_string_to_js_or_null(dt.name(), cx.global())
     }
 
-    #[bun_jsc::host_fn(getter)]
-    pub fn removed(&self, _global: &JSGlobalObject) -> JSValue {
-        match lolhtml::DocType::from_ptr(self.doctype.get()) {
-            Some(dt) => JSValue::from(dt.is_removed()),
-            None => JSValue::UNDEFINED,
-        }
+    pub(crate) fn get_system_id(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        let Some(dt) = self.raw.get_mut() else {
+            return Ok(JSValue::UNDEFINED);
+        };
+        opt_string_to_js_or_null(dt.system_id(), cx.global())
     }
-}
 
-impl_wrapper_like!(DocType, lolhtml::DocType);
+    pub(crate) fn get_public_id(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        let Some(dt) = self.raw.get_mut() else {
+            return Ok(JSValue::UNDEFINED);
+        };
+        opt_string_to_js_or_null(dt.public_id(), cx.global())
+    }
 
-// ──────────────────────────── DocEnd ─────────────────────────────────────
-
-#[bun_jsc::JsClass(no_construct, no_finalize, no_constructor)]
-#[derive(bun_ptr::CellRefCounted)]
-pub struct DocEnd {
-    // Intrusive RefCount; *Self is the JS wrapper m_ctx.
-    ref_count: Cell<u32>,
-    // R-2: `Cell` so host-fns take `&self` (re-entry-safe).
-    pub doc_end: Cell<*mut lolhtml_sys::DocEnd>,
+    pub(crate) fn get_removed(&self) -> Option<bool> {
+        Some(self.raw.get_mut()?.removed())
+    }
 }
 
 impl DocEnd {
-    // `ref_()`/`deref()` provided by `#[derive(CellRefCounted)]`.
-
-    pub fn init(doc_end: *mut lolhtml::DocEnd) -> *mut DocEnd {
-        bun_core::heap::into_raw(Box::new(DocEnd {
-            ref_count: Cell::new(1),
-            doc_end: Cell::new(doc_end),
-        }))
-    }
-
-    lol_content_ops! { DocEnd, doc_end, JSValue::NULL;
-        append / append_,
-    }
-
-    pub fn finalize(self: Box<Self>) {
-        bun_ptr::finalize_js_box_noop(self);
-    }
-}
-
-impl_wrapper_like!(DocEnd, lolhtml::DocEnd);
-
-// ──────────────────────────── Comment ────────────────────────────────────
-
-#[bun_jsc::JsClass(no_construct, no_finalize, no_constructor)]
-#[derive(bun_ptr::CellRefCounted)]
-pub struct Comment {
-    // Intrusive RefCount; *Self is the JS wrapper m_ctx.
-    ref_count: Cell<u32>,
-    // R-2: `Cell` so host-fns take `&self` (re-entry-safe).
-    pub comment: Cell<*mut lolhtml_sys::Comment>,
+    lol_ops!(content: append; plain:);
 }
 
 impl Comment {
-    // `ref_()`/`deref()` provided by `#[derive(CellRefCounted)]`.
+    lol_ops!(content: before, after, replace; plain: remove);
 
-    pub fn init(comment: *mut lolhtml::Comment) -> *mut Comment {
-        bun_core::heap::into_raw(Box::new(Comment {
-            ref_count: Cell::new(1),
-            comment: Cell::new(comment),
-        }))
-    }
-
-    lol_content_ops! { Comment, comment, JSValue::NULL;
-        before / before_,
-        after / after_,
-        replace / replace_,
-    }
-
-    #[bun_jsc::host_fn(method)]
-    pub fn remove(&self, _global: &JSGlobalObject, call_frame: &CallFrame) -> JsResult<JSValue> {
-        let Some(comment) = lolhtml::Comment::from_ptr(self.comment.get()) else {
+    pub(crate) fn get_text(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        let Some(comment) = self.raw.get_mut() else {
             return Ok(JSValue::NULL);
         };
-        comment.remove();
-        Ok(call_frame.this())
+        string_to_js(&comment.text(), cx.global())
     }
 
-    #[bun_jsc::host_fn(getter)]
-    pub fn get_text(&self, global_object: &JSGlobalObject) -> JsResult<JSValue> {
-        let Some(comment) = lolhtml::Comment::from_ptr(self.comment.get()) else {
-            return Ok(JSValue::NULL);
-        };
-        html_string_to_js(comment.get_text(), global_object)
-    }
-
-    // PORT NOTE: no `#[bun_jsc::host_fn(setter)]` — generated_classes.rs already
-    // emits `CommentPrototype__setText` via `host_setter_result` (which wants
-    // `JsResult<()>`); the proc-macro shim would emit a second, conflicting
-    // `JsResult<bool>` wrapper.
-    pub fn set_text(&self, global: &JSGlobalObject, value: JSValue) -> JsResult<()> {
-        let Some(comment) = lolhtml::Comment::from_ptr(self.comment.get()) else {
-            return Ok(());
-        };
-        let text = value.to_slice(global)?;
-        if comment.set_text(text.slice()).is_err() {
-            return Err(global.throw_value(create_lolhtml_error(global)));
+    pub(crate) fn set_text(&self, cx: &mut JsScope<'_>, value: JsLocal<'_>) -> JsResult<()> {
+        let global = cx.global();
+        if let Some((comment, text)) = setter_target(&self.raw, global, value)?
+            && let Err(e) = comment.set_text(&text)
+        {
+            return Err(global.throw_value(create_lolhtml_error(global, &e)));
         }
         Ok(())
     }
 
-    #[bun_jsc::host_fn(getter)]
-    pub fn removed(&self, _global: &JSGlobalObject) -> JSValue {
-        match lolhtml::Comment::from_ptr(self.comment.get()) {
-            Some(comment) => JSValue::from(comment.is_removed()),
-            None => JSValue::UNDEFINED,
-        }
-    }
-
-    pub fn finalize(self: Box<Self>) {
-        bun_ptr::finalize_js_box_noop(self);
-    }
-}
-
-impl_wrapper_like!(Comment, lolhtml::Comment);
-
-// ──────────────────────────── EndTag ─────────────────────────────────────
-
-#[bun_jsc::JsClass(no_construct, no_finalize, no_constructor)]
-#[derive(bun_ptr::CellRefCounted)]
-pub struct EndTag {
-    // Intrusive RefCount; *Self is the JS wrapper m_ctx.
-    ref_count: Cell<u32>,
-    // R-2: `Cell` so host-fns take `&self` (re-entry-safe).
-    pub end_tag: Cell<*mut lolhtml_sys::EndTag>,
-}
-
-pub struct EndTagHandler {
-    // TODO(port): bare JSValue heap field kept alive via JSC gcProtect —
-    // evaluate bun_jsc::Strong (see DocumentHandler note).
-    pub callback: Option<JSValue>,
-    pub global: GlobalRef, // JSC_BORROW
-}
-
-impl EndTagHandler {
-    pub fn on_end_tag(this: *mut Self, value: *mut lolhtml::EndTag) -> bool {
-        handler_callback::<Self, EndTag, lolhtml::EndTag>(
-            this,
-            value,
-            |w| w.end_tag.set(core::ptr::null_mut()),
-            |h| h.callback,
-        )
-    }
-
-    /// C-ABI trampoline that lol-html invokes for end-tag handlers — routes
-    /// through `directive_handler::<EndTag, Self>` which calls
-    /// `<Self as DirectiveCallback<EndTag>>::call`.
-    pub const ON_END_TAG_HANDLER: lolhtml::lol_html_end_tag_handler_t =
-        lolhtml::directive_handler::<lolhtml::EndTag, EndTagHandler>;
-}
-
-impl lolhtml::DirectiveCallback<lolhtml::EndTag> for EndTagHandler {
-    fn call(&mut self, container: &mut lolhtml::EndTag) -> bool {
-        EndTagHandler::on_end_tag(self, container)
+    pub(crate) fn get_removed(&self) -> Option<bool> {
+        Some(self.raw.get_mut()?.removed())
     }
 }
 
 impl EndTag {
-    // `ref_()`/`deref()` provided by `#[derive(CellRefCounted)]`.
+    lol_ops!(content: before, after; plain: remove);
 
-    pub fn init(end_tag: *mut lolhtml::EndTag) -> *mut EndTag {
-        bun_core::heap::into_raw(Box::new(EndTag {
-            ref_count: Cell::new(1),
-            end_tag: Cell::new(end_tag),
-        }))
-    }
-
-    pub fn finalize(self: Box<Self>) {
-        bun_ptr::finalize_js_box_noop(self);
-    }
-
-    lol_content_ops! { EndTag, end_tag, JSValue::NULL;
-        before / before_,
-        after / after_,
-        replace / replace_,
-    }
-
-    #[bun_jsc::host_fn(method)]
-    pub fn remove(&self, _global: &JSGlobalObject, call_frame: &CallFrame) -> JsResult<JSValue> {
-        let Some(end_tag) = lolhtml::EndTag::from_ptr(self.end_tag.get()) else {
+    pub(crate) fn get_name(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        let Some(end_tag) = self.raw.get_mut() else {
             return Ok(JSValue::UNDEFINED);
         };
-        end_tag.remove();
-        Ok(call_frame.this())
+        string_to_js(&end_tag.name(), cx.global())
     }
 
-    #[bun_jsc::host_fn(getter)]
-    pub fn get_name(&self, global_object: &JSGlobalObject) -> JsResult<JSValue> {
-        let Some(end_tag) = lolhtml::EndTag::from_ptr(self.end_tag.get()) else {
-            return Ok(JSValue::UNDEFINED);
-        };
-        html_string_to_js(end_tag.get_name(), global_object)
-    }
-
-    // PORT NOTE: no `#[bun_jsc::host_fn(setter)]` — generated_classes.rs already
-    // emits `EndTagPrototype__setName` via `host_setter_result`.
-    pub fn set_name(&self, global: &JSGlobalObject, value: JSValue) -> JsResult<()> {
-        let Some(end_tag) = lolhtml::EndTag::from_ptr(self.end_tag.get()) else {
-            return Ok(());
-        };
-        let text = value.to_slice(global)?;
-        if end_tag.set_name(text.slice()).is_err() {
-            return Err(global.throw_value(create_lolhtml_error(global)));
+    pub(crate) fn set_name(&self, cx: &mut JsScope<'_>, value: JsLocal<'_>) -> JsResult<()> {
+        if let Some((end_tag, name)) = setter_target(&self.raw, cx.global(), value)? {
+            end_tag.set_name_str(name);
         }
         Ok(())
     }
 }
 
-impl_wrapper_like!(EndTag, lolhtml::EndTag);
-
 // ───────────────────────── AttributeIterator ─────────────────────────────
 
-#[bun_jsc::JsClass(no_construct, no_finalize, no_constructor)]
 #[derive(bun_ptr::CellRefCounted)]
-#[ref_count(destroy = AttributeIterator::destroy_on_zero)]
-pub struct AttributeIterator {
-    // Intrusive RefCount; *Self is the JS wrapper m_ctx.
+pub(crate) struct AttributeIterator {
     ref_count: Cell<u32>,
-    // R-2: `Cell` so host-fns take `&self` (re-entry-safe).
-    pub iterator: Cell<*mut lolhtml_sys::AttributeIterator>,
+    /// Read through on every `next()`, so it follows a suspension.
+    element: Cell<Option<BackRef<Element>>>,
+    index: Cell<usize>,
+}
+
+impl Detach for AttributeIterator {
+    fn detach(&self) {
+        self.element.set(None);
+    }
 }
 
 impl AttributeIterator {
-    // `ref_()`/`deref()` provided by `#[derive(CellRefCounted)]`.
-
-    /// `CellRefCounted::destroy` target — detach the lol-html iterator before
-    /// freeing the Box.
-    ///
-    /// Safe fn: only reachable via the `#[ref_count(destroy = …)]` derive,
-    /// whose generated trait `destroy` upholds the sole-owner contract.
-    fn destroy_on_zero(this: *mut Self) {
-        // SAFETY: refcount hit zero; sole owner of a `heap::alloc`'d `Self`.
-        unsafe {
-            (*this).detach();
-            drop(bun_core::heap::take(this));
-        }
-    }
-
-    pub fn init(iterator: *mut lolhtml::AttributeIterator) -> *mut AttributeIterator {
-        bun_core::heap::into_raw(Box::new(AttributeIterator {
-            ref_count: Cell::new(1),
-            iterator: Cell::new(iterator),
-        }))
-    }
-
-    fn detach(&self) {
-        if let Some(it) = lolhtml::AttributeIterator::from_ptr(self.iterator.get()) {
-            it.destroy();
-            self.iterator.set(core::ptr::null_mut());
-        }
-    }
-
-    pub fn finalize(self: Box<Self>) {
-        // Refcounted: release the JS wrapper's +1. Hand ownership back to the
-        // raw refcount FIRST so a panic in detach() leaks instead of UAF-ing
-        // siblings.
-        let this = bun_core::heap::release(self);
-        this.detach();
-        // SAFETY: `this` is the Box-allocated m_ctx payload; the JS wrapper
-        // held one ref, which this call releases.
-        unsafe { Self::deref(this) };
-    }
-
-    #[bun_jsc::host_fn(method)]
-    pub fn next(&self, global_object: &JSGlobalObject, _frame: &CallFrame) -> JsResult<JSValue> {
-        let done_label = bun_core::ZigString::init(b"done");
-        let value_label = bun_core::ZigString::init(b"value");
-
-        let Some(it) = lolhtml::AttributeIterator::from_ptr(self.iterator.get()) else {
-            return JSValue::create_object2(
-                global_object,
-                &done_label,
-                &value_label,
-                JSValue::TRUE,
-                JSValue::UNDEFINED,
-            );
+    pub(crate) fn next<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+    ) -> bindgen::Result<'a, AttributeIteratorResult<'a>> {
+        let attribute = self
+            .element
+            .get()
+            .and_then(|el| el.raw.get_mut())
+            .and_then(|raw| raw.attributes().get(self.index.get()));
+        let Some(attribute) = attribute else {
+            self.detach();
+            return Ok(AttributeIteratorResult {
+                value: JsLocal::UNDEFINED,
+                done: true,
+            });
         };
-
-        let Some(attribute) = it.next() else {
-            it.destroy();
-            self.iterator.set(core::ptr::null_mut());
-            return JSValue::create_object2(
-                global_object,
-                &done_label,
-                &value_label,
-                JSValue::TRUE,
-                JSValue::UNDEFINED,
-            );
-        };
+        self.index.set(self.index.get() + 1);
 
         let value = attribute.value();
         let name = attribute.name();
 
-        JSValue::create_object2(
-            global_object,
-            &done_label,
-            &value_label,
-            JSValue::FALSE,
-            bun_string_jsc::to_js_array(
-                global_object,
-                &[
-                    html_string_to_bun_string(name),
-                    html_string_to_bun_string(value),
-                ],
-            )?,
-        )
+        Ok(AttributeIteratorResult {
+            value: bindgen::to_js::array(heap, [name, value], bindgen::to_js::utf8)?,
+            done: false,
+        })
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub fn get_this(&self, _global: &JSGlobalObject, call_frame: &CallFrame) -> JsResult<JSValue> {
-        Ok(call_frame.this())
+    pub(crate) fn get_this<'a>(&self, this_value: JsWrapper<'a, Self>) -> JsWrapper<'a, Self> {
+        this_value
     }
 }
 
 // ──────────────────────────── Element ────────────────────────────────────
 
-#[bun_jsc::JsClass(no_construct, no_finalize, no_constructor)]
 #[derive(bun_ptr::CellRefCounted)]
-#[ref_count(destroy = Element::destroy_on_zero)]
-pub struct Element {
-    // Intrusive RefCount; *Self is the JS wrapper m_ctx.
+pub(crate) struct Element {
     ref_count: Cell<u32>,
-    // R-2: `Cell` so host-fns take `&self` (re-entry-safe).
-    pub element: Cell<*mut lolhtml_sys::Element>,
-    /// AttributeIterator instances created by `getAttributes()` that borrow
-    /// from `element`. They must be detached in `invalidate()` when the
-    /// handler returns so that JS cannot dereference the freed lol-html
-    /// attribute buffer.
-    /// R-2: `JsCell` (non-Copy `Vec`) — pushed/drained from `&self` host-fns
-    /// (`get_attributes`, `set_attribute`, `remove_attribute`). The `with_mut`
-    /// closures do not call into JS, so the short `&mut Vec` borrow cannot
-    /// overlap a re-entrant access.
-    pub attribute_iterators: JsCell<Vec<*mut AttributeIterator>>,
+    raw: DetachablePtr<RawElement>,
+    attribute_iterators: JsCell<Vec<Attached<AttributeIterator>>>,
+    /// Lends `raw`.
+    pipe: Cell<Option<BackRef<RewriterPipe>>>,
 }
 
 impl Element {
-    // `ref_()`/`deref()` provided by `#[derive(CellRefCounted)]`.
-
-    /// `CellRefCounted::destroy` target — invalidate borrowed sub-objects
-    /// before freeing the Box.
-    ///
-    /// Safe fn: only reachable via the `#[ref_count(destroy = …)]` derive,
-    /// whose generated trait `destroy` upholds the sole-owner contract.
-    fn destroy_on_zero(this: *mut Self) {
-        // SAFETY: refcount hit zero; sole owner of a `heap::alloc`'d `Self`.
-        unsafe {
-            (*this).invalidate();
-            drop(bun_core::heap::take(this));
-        }
-    }
-
-    pub fn init(element: *mut lolhtml::Element) -> *mut Element {
-        bun_core::heap::into_raw(Box::new(Element {
+    fn lend(element: &mut lol::Element<'_, '_>, pipe: BackRef<RewriterPipe>) -> RefPtr<Self> {
+        RefPtr::new(Element {
             ref_count: Cell::new(1),
-            element: Cell::new(element),
+            raw: DetachablePtr::new(core::ptr::from_mut(element).cast()),
             attribute_iterators: JsCell::new(Vec::new()),
-        }))
+            pipe: Cell::new(Some(pipe)),
+        })
     }
 
-    pub fn finalize(self: Box<Self>) {
-        bun_ptr::finalize_js_box_noop(self);
-    }
-
-    /// Detach every `AttributeIterator` we handed to JS. Called when the
-    /// underlying attribute buffer is about to become invalid — either because
-    /// the handler is returning, or because `setAttribute` / `removeAttribute`
-    /// is about to mutate the `Vec<Attribute>` the iterators borrow from.
     fn detach_attribute_iterators(&self) {
-        // R-2: take the Vec out of the cell, drain on the stack — no `&mut`
-        // projection of `self` is held across `detach()`/`deref()` (which do
-        // not re-enter JS, but defence-in-depth keeps the JsCell borrow zero-len).
-        let iters = self.attribute_iterators.replace(Vec::new());
-        for iter in iters {
-            // SAFETY: iter is a live AttributeIterator we ref'd in get_attributes();
-            // ref_count >= 1 so the allocation is valid here.
-            unsafe { (*iter).detach() };
-            // SAFETY: `iter` is a live AttributeIterator we ref'd in
-            // `get_attributes()`; release that ref.
-            unsafe { AttributeIterator::deref(iter) };
-        }
-    }
-
-    /// Called by `handler_callback` when the handler returns. The underlying
-    /// `*LOLHTML.Element` (and the attribute buffer any `AttributeIterator`
-    /// borrows from) is only valid during handler execution, so we must null
-    /// it out here along with any iterators we handed to JS.
-    pub fn invalidate(&self) {
-        self.element.set(core::ptr::null_mut());
-        self.detach_attribute_iterators();
         self.attribute_iterators.set(Vec::new());
     }
 
-    pub fn on_end_tag_(
+    fn invalidate(&self) {
+        self.raw.detach();
+        self.pipe.set(None);
+        self.detach_attribute_iterators();
+    }
+
+    pub(crate) fn on_end_tag<'a>(
         &self,
-        global_object: &JSGlobalObject,
-        function: JSValue,
-        call_frame: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let Some(el) = lolhtml::Element::from_ptr(self.element.get()) else {
-            return Ok(JSValue::NULL);
+        this_value: JsWrapper<'a, Self>,
+        cx: &mut JsScope<'a>,
+        function: JsLocal<'a>,
+    ) -> bindgen::Result<'a, Option<JsWrapper<'a, Self>>> {
+        let global_object = cx.global();
+        let function = function.to_js();
+        let (Some(el), Some(pipe)) = (self.raw.get_mut(), self.pipe.get()) else {
+            return Ok(None);
         };
         if function.is_undefined_or_null() || !function.is_callable() {
-            return Ok(ZigString::init_utf8(b"Expected a function").to_js(global_object));
+            return Err(global_object
+                .throw_type_error(format_args!("element.onEndTag() expects a function"))
+                .into());
         }
 
-        let end_tag_handler = bun_core::heap::into_raw(Box::new(EndTagHandler {
-            global: GlobalRef::from(global_object),
-            callback: Some(function),
+        // Every matching `on()` handler gets this lol-html element: its user data keeps the slot.
+        let replaced = el.user_data().downcast_ref::<EndTagSlot>().copied();
+
+        let Some(handlers) = el.end_tag_handlers() else {
+            let err = create_lolhtml_error(global_object, &"No end tag.");
+            return Err(global_object.throw_value(err).into());
+        };
+
+        let slot = pipe.hold_end_tag_callback(global_object, replaced, function)?;
+        let (Some(slot), None) = (slot, replaced) else {
+            // No end tag can come, or the earlier call's handler now reads the new callback.
+            return Ok(Some(this_value));
+        };
+
+        handlers.push(Box::new(move |end_tag| {
+            let unit = LentUnit::EndTag(Unit::lend(end_tag));
+            pipe.run_handler(pipe.take_end_tag_callback(slot), unit)
         }));
+        el.set_user_data(slot);
 
-        if el
-            .on_end_tag(
-                EndTagHandler::ON_END_TAG_HANDLER,
-                end_tag_handler.cast::<core::ffi::c_void>(),
-            )
-            .is_err()
-        {
-            // SAFETY: end_tag_handler allocated above and not yet handed to lol-html.
-            unsafe { drop(bun_core::heap::take(end_tag_handler)) };
-            let err = create_lolhtml_error(global_object);
-            return Err(global_object.throw_value(err));
-        }
-
-        function.protect();
-        Ok(call_frame.this())
+        Ok(Some(this_value))
     }
 
-    /// Returns the value for a given attribute name on the element, or null if it is not found.
-    pub fn get_attribute_(
+    pub(crate) fn get_attribute(&self, name: &[u8]) -> Option<String> {
+        let el = self.raw.get_mut()?;
+        // A name that is not UTF-8 reads as `null`. It does not throw.
+        let name = core::str::from_utf8(name).ok()?;
+        el.get_attribute(name)
+    }
+
+    pub(crate) fn has_attribute<'a>(
         &self,
-        global_object: &JSGlobalObject,
-        name: ZigString,
-    ) -> JsResult<JSValue> {
-        let Some(el) = lolhtml::Element::from_ptr(self.element.get()) else {
-            return Ok(JSValue::NULL);
+        heap: &JsHeap<'a>,
+        name: &[u8],
+    ) -> bindgen::Result<'a, bool> {
+        let Some(el) = self.raw.get_mut() else {
+            return Ok(false);
         };
-        let slice = name.to_slice();
-        let attr = el.get_attribute(slice.slice());
-
-        if attr.len == 0 {
-            return Ok(JSValue::NULL);
-        }
-
-        html_string_to_js(attr, global_object)
+        let name = utf8_or_error(heap, name)?;
+        Ok(el.has_attribute(name))
     }
 
-    /// Returns a boolean indicating whether an attribute exists on the element.
-    pub fn has_attribute_(&self, global: &JSGlobalObject, name: ZigString) -> JSValue {
-        let Some(el) = lolhtml::Element::from_ptr(self.element.get()) else {
-            return JSValue::FALSE;
-        };
-        let slice = name.to_slice();
-        match el.has_attribute(slice.slice()) {
-            Ok(b) => JSValue::from(b),
-            Err(_) => create_lolhtml_error(global),
-        }
-    }
-
-    /// Sets an attribute to a provided value, creating the attribute if it does not exist.
-    pub fn set_attribute_(
+    pub(crate) fn set_attribute<'a>(
         &self,
-        call_frame: &CallFrame,
-        global_object: &JSGlobalObject,
-        name_: ZigString,
-        value_: ZigString,
-    ) -> JSValue {
-        let Some(el) = lolhtml::Element::from_ptr(self.element.get()) else {
-            return JSValue::UNDEFINED;
+        this_value: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+        name: &[u8],
+        value: &[u8],
+    ) -> bindgen::Result<'a, Option<JsWrapper<'a, Self>>> {
+        let Some(el) = self.raw.get_mut() else {
+            return Ok(None);
         };
 
-        // Mutating the attribute Vec (push → possible realloc) invalidates the
-        // slice::Iter any live AttributeIterator borrows from.
+        // Their index would repeat or skip an attribute.
         self.detach_attribute_iterators();
 
-        let name_slice = name_.to_slice();
-        let value_slice = value_.to_slice();
-        if el
-            .set_attribute(name_slice.slice(), value_slice.slice())
-            .is_err()
-        {
-            return create_lolhtml_error(global_object);
+        let name = utf8_or_error(heap, name)?;
+        let value = utf8_or_error(heap, value)?;
+        if let Err(e) = el.set_attribute(name, value) {
+            return Err(lolhtml_error(heap, &e));
         }
-        call_frame.this()
+        Ok(Some(this_value))
     }
 
-    /// Removes the attribute.
-    pub fn remove_attribute_(
+    pub(crate) fn remove_attribute<'a>(
         &self,
-        call_frame: &CallFrame,
-        global_object: &JSGlobalObject,
-        name: ZigString,
-    ) -> JSValue {
-        let Some(el) = lolhtml::Element::from_ptr(self.element.get()) else {
-            return JSValue::UNDEFINED;
+        this_value: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+        name: &[u8],
+    ) -> bindgen::Result<'a, Option<JsWrapper<'a, Self>>> {
+        let Some(el) = self.raw.get_mut() else {
+            return Ok(None);
         };
 
-        // Vec::remove shifts trailing elements and shrinks len, leaving any
-        // live slice::Iter's end pointer past the new end.
+        // As in `set_attribute`.
         self.detach_attribute_iterators();
 
-        let name_slice = name.to_slice();
-        if el.remove_attribute(name_slice.slice()).is_err() {
-            return create_lolhtml_error(global_object);
-        }
-        call_frame.this()
+        let name = utf8_or_error(heap, name)?;
+        el.remove_attribute(name);
+        Ok(Some(this_value))
     }
 
-    // ── host_fn.wrapInstanceMethod hand-expansions (attribute ops) ───────
-
-    pub fn on_end_tag(&self, global: &JSGlobalObject, call_frame: &CallFrame) -> JsResult<JSValue> {
-        let args = call_frame.arguments_old::<1>();
-        let mut iter = ArgumentsSlice::init(global.bun_vm_ref(), args.slice());
-        let function = eat_js_value(&mut iter, global)?;
-        self.on_end_tag_(global, function, call_frame)
+    lol_ops! {
+        content: before, after, prepend, append, replace, set_inner_content;
+        plain: remove, remove_and_keep_content
     }
 
-    pub fn get_attribute(
-        &self,
-        global: &JSGlobalObject,
-        call_frame: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args = call_frame.arguments_old::<1>();
-        let mut iter = ArgumentsSlice::init(global.bun_vm_ref(), args.slice());
-        let name = eat_zig_string(&mut iter, global)?;
-        self.get_attribute_(global, name)
-    }
-
-    pub fn has_attribute(
-        &self,
-        global: &JSGlobalObject,
-        call_frame: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args = call_frame.arguments_old::<1>();
-        let mut iter = ArgumentsSlice::init(global.bun_vm_ref(), args.slice());
-        let name = eat_zig_string(&mut iter, global)?;
-        Ok(self.has_attribute_(global, name))
-    }
-
-    pub fn set_attribute(
-        &self,
-        global: &JSGlobalObject,
-        call_frame: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args = call_frame.arguments_old::<2>();
-        let mut iter = ArgumentsSlice::init(global.bun_vm_ref(), args.slice());
-        let name = eat_zig_string(&mut iter, global)?;
-        let value = eat_zig_string(&mut iter, global)?;
-        Ok(self.set_attribute_(call_frame, global, name, value))
-    }
-
-    pub fn remove_attribute(
-        &self,
-        global: &JSGlobalObject,
-        call_frame: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args = call_frame.arguments_old::<1>();
-        let mut iter = ArgumentsSlice::init(global.bun_vm_ref(), args.slice());
-        let name = eat_zig_string(&mut iter, global)?;
-        Ok(self.remove_attribute_(call_frame, global, name))
-    }
-
-    lol_content_ops! { Element, element, JSValue::UNDEFINED;
-        /// Inserts content before the element.
-        before / before_,
-        /// Inserts content right after the element.
-        after / after_,
-        /// Inserts content right after the start tag of the element.
-        prepend / prepend_,
-        /// Inserts content right before the end tag of the element.
-        append / append_,
-        /// Removes the element and inserts content in place of it.
-        replace / replace_,
-        /// Replaces content of the element.
-        set_inner_content / set_inner_content_,
-    }
-
-    /// Removes the element with all its content.
-    #[bun_jsc::host_fn(method)]
-    pub fn remove(&self, _global: &JSGlobalObject, call_frame: &CallFrame) -> JsResult<JSValue> {
-        let Some(el) = lolhtml::Element::from_ptr(self.element.get()) else {
+    pub(crate) fn get_tag_name(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        let Some(el) = self.raw.get_mut() else {
             return Ok(JSValue::UNDEFINED);
         };
-        el.remove();
-        Ok(call_frame.this())
+        string_to_js(&el.tag_name(), cx.global())
     }
 
-    /// Removes the start tag and end tag of the element but keeps its inner content intact.
-    #[bun_jsc::host_fn(method)]
-    pub fn remove_and_keep_content(
-        &self,
-        _global: &JSGlobalObject,
-        call_frame: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let Some(el) = lolhtml::Element::from_ptr(self.element.get()) else {
-            return Ok(JSValue::UNDEFINED);
-        };
-        el.remove_and_keep_content();
-        Ok(call_frame.this())
-    }
-
-    #[bun_jsc::host_fn(getter)]
-    pub fn get_tag_name(&self, global_object: &JSGlobalObject) -> JsResult<JSValue> {
-        let Some(el) = lolhtml::Element::from_ptr(self.element.get()) else {
-            return Ok(JSValue::UNDEFINED);
-        };
-        html_string_value(el.tag_name(), global_object)
-    }
-
-    // PORT NOTE: no `#[bun_jsc::host_fn(setter)]` — generated_classes.rs already
-    // emits `ElementPrototype__setTagName` via `host_setter_result`.
-    pub fn set_tag_name(&self, global: &JSGlobalObject, value: JSValue) -> JsResult<()> {
-        let Some(el) = lolhtml::Element::from_ptr(self.element.get()) else {
-            return Ok(());
-        };
-        let text = value.to_slice(global)?;
-        if el.set_tag_name(text.slice()).is_err() {
-            return Err(global.throw_value(create_lolhtml_error(global)));
+    pub(crate) fn set_tag_name(&self, cx: &mut JsScope<'_>, value: JsLocal<'_>) -> JsResult<()> {
+        let global = cx.global();
+        if let Some((el, name)) = setter_target(&self.raw, global, value)?
+            && let Err(e) = el.set_tag_name(&name)
+        {
+            return Err(global.throw_value(create_lolhtml_error(global, &e)));
         }
         Ok(())
     }
 
-    #[bun_jsc::host_fn(getter)]
-    pub fn get_removed(&self, _global: &JSGlobalObject) -> JSValue {
-        match lolhtml::Element::from_ptr(self.element.get()) {
-            Some(el) => JSValue::from(el.is_removed()),
-            None => JSValue::UNDEFINED,
+    pub(crate) fn get_removed(&self) -> Option<bool> {
+        Some(self.raw.get_mut()?.removed())
+    }
+
+    pub(crate) fn get_self_closing(&self) -> Option<bool> {
+        Some(self.raw.get_mut()?.is_self_closing())
+    }
+
+    pub(crate) fn get_can_have_content(&self) -> Option<bool> {
+        Some(self.raw.get_mut()?.can_have_content())
+    }
+
+    pub(crate) fn get_namespace_uri(&self) -> Option<&str> {
+        Some(self.raw.get_mut()?.namespace_uri())
+    }
+
+    pub(crate) fn get_attributes(&self, cx: &mut JsScope<'_>) -> Option<JSValue> {
+        let global_object = cx.global();
+        if self.raw.is_detached() {
+            return None;
         }
-    }
 
-    #[bun_jsc::host_fn(getter)]
-    pub fn get_self_closing(&self, _global: &JSGlobalObject) -> JSValue {
-        match lolhtml::Element::from_ptr(self.element.get()) {
-            Some(el) => JSValue::from(el.is_self_closing()),
-            None => JSValue::UNDEFINED,
-        }
-    }
-
-    #[bun_jsc::host_fn(getter)]
-    pub fn get_can_have_content(&self, _global: &JSGlobalObject) -> JSValue {
-        match lolhtml::Element::from_ptr(self.element.get()) {
-            Some(el) => JSValue::from(el.can_have_content()),
-            None => JSValue::UNDEFINED,
-        }
-    }
-
-    #[bun_jsc::host_fn(getter)]
-    pub fn get_namespace_uri(&self, global_object: &JSGlobalObject) -> JsResult<JSValue> {
-        let Some(el) = lolhtml::Element::from_ptr(self.element.get()) else {
-            return Ok(JSValue::UNDEFINED);
-        };
-        // SAFETY: namespaceURI returns a NUL-terminated C string owned by lol-html.
-        let ns = unsafe { bun_core::ffi::cstr(el.namespace_uri()) };
-        bun_string_jsc::create_utf8_for_js(global_object, ns.to_bytes())
-    }
-
-    #[bun_jsc::host_fn(getter)]
-    pub fn get_attributes(&self, global_object: &JSGlobalObject) -> JSValue {
-        let Some(el) = lolhtml::Element::from_ptr(self.element.get()) else {
-            return JSValue::UNDEFINED;
-        };
-
-        let Some(iter) = el.attributes() else {
-            return create_lolhtml_error(global_object);
-        };
-        let attr_iter = bun_core::heap::into_raw(Box::new(AttributeIterator {
+        let attr_iter = RefPtr::new(AttributeIterator {
             ref_count: Cell::new(1),
-            iterator: Cell::new(iter),
-        }));
-        // Track this iterator so we can detach it when the handler returns.
-        // lol-html's attribute iterator borrows from the element's attribute
-        // buffer which is freed after the callback; leaking the iterator to JS
-        // without detaching it would be a use-after-free.
-        // SAFETY: attr_iter is a fresh heap::alloc allocation (refcount==1).
-        unsafe { (*attr_iter).ref_() };
-        // R-2: `with_mut` — closure does not call into JS (push only).
-        self.attribute_iterators.with_mut(|v| v.push(attr_iter));
-        // SAFETY: attr_iter is live (refcount==2 now); ownership is shared with
-        // the GC wrapper via the intrusive refcount (`finalize` → `deref`).
-        unsafe { AttributeIterator::to_js_ptr(attr_iter, global_object) }
+            element: Cell::new(Some(BackRef::new(self))),
+            index: Cell::new(0),
+        });
+        self.attribute_iterators
+            .with_mut(|v| v.push(attr_iter.clone().into()));
+        Some(js_AttributeIterator::to_js(attr_iter, global_object))
     }
 }
 
-impl_wrapper_like!(Element, lolhtml::Element, invalidate);
+// ───────────────── input-stream JS-pump .then() reactions ────────────────
 
-// ported from: src/runtime/api/html_rewriter.zig
+pub(crate) fn on_resolve_input_stream(_: &mut JsScope<'_>, _: JsLocal<'_>, context: &RewriterPipe) {
+    context.end_from_pump(None);
+}
+
+pub(crate) fn on_reject_input_stream(
+    _: &mut JsScope<'_>,
+    reason: JsLocal<'_>,
+    context: &RewriterPipe,
+) {
+    context.end_from_pump(Some(reason.to_js()));
+}

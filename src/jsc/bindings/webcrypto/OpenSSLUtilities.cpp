@@ -29,6 +29,8 @@
 #if ENABLE(WEB_CRYPTO)
 
 #include "OpenSSLCryptoUniquePtr.h"
+#include <openssl/bytestring.h>
+#include <openssl/evp.h>
 
 namespace WebCore {
 
@@ -54,6 +56,16 @@ const EVP_MD* digestAlgorithm(CryptoAlgorithmIdentifier hashFunction)
     default:
         return nullptr;
     }
+}
+
+std::optional<Vector<uint8_t>> marshalEVPKey(EVP_PKEY* key, bool isPublic)
+{
+    OpenSSLCryptoScoped<CBB, CBB_zero, CBB_cleanup> cbb;
+    if (!key || !CBB_init(cbb.get(), 0))
+        return std::nullopt;
+    if (isPublic ? !EVP_marshal_public_key(cbb.get(), key) : !EVP_marshal_private_key(cbb.get(), key))
+        return std::nullopt;
+    return Vector<uint8_t>(std::span { CBB_data(cbb.get()), CBB_len(cbb.get()) });
 }
 
 std::optional<Vector<uint8_t>> calculateDigest(const EVP_MD* algorithm, const Vector<uint8_t>& message)

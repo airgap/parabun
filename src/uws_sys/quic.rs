@@ -1,7 +1,7 @@
 //! Rust bindings for the lsquic-backed QUIC transport in
 //! `packages/bun-usockets/src/quic.{c,h}`. One opaque per C handle; the
 //! HTTP/3 server uses these via the C++ uWS layer (`uws.H3`), the HTTP/3
-//! fetch client (`src/http/H3Client.zig`) uses them directly.
+//! fetch client (`src/http/H3Client.rs`) uses them directly.
 //!
 //! Lifetimes: a `Context` outlives every `Socket` on it; a `Socket`
 //! outlives every `Stream` on it. `Socket`/`Stream` pointers are valid
@@ -10,6 +10,8 @@
 
 #[path = "quic/Context.rs"]
 pub mod context;
+#[path = "quic/Driver.rs"]
+pub mod driver;
 #[path = "quic/Header.rs"]
 pub mod header;
 #[path = "quic/PendingConnect.rs"]
@@ -20,21 +22,10 @@ pub mod socket;
 pub mod stream;
 
 pub use self::context::Context;
-pub use self::pending_connect::PendingConnect;
+pub use self::driver::{Driver, PassPoint, Udp};
+pub use self::pending_connect::OwnedPendingConnect;
 pub use self::socket::Socket;
 pub use self::stream::Stream;
 
 pub use self::header::Header;
 pub use self::header::Qpack;
-
-unsafe extern "C" {
-    // safe: no args; idempotent C-side initialization with no preconditions.
-    pub(crate) safe fn us_quic_global_init();
-}
-
-#[inline]
-pub fn global_init() {
-    us_quic_global_init()
-}
-
-// ported from: src/uws_sys/quic.zig

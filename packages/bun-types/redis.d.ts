@@ -7,7 +7,10 @@ declare module "bun" {
     connectionTimeout?: number;
 
     /**
-     * Idle timeout in milliseconds
+     * Idle timeout in milliseconds. Bun counts it from the last data the
+     * server sent. Sending does not reset it. When it fires, Bun closes the
+     * connection and runs `onclose`. Bun does not reconnect on its own, even
+     * with `autoReconnect: true`. Call `connect()` to reconnect.
      * @default 0 (no timeout)
      */
     idleTimeout?: number;
@@ -19,8 +22,9 @@ declare module "bun" {
     autoReconnect?: boolean;
 
     /**
-     * Maximum number of reconnection attempts
-     * @default 10
+     * Maximum number of reconnection attempts before the client gives up and
+     * runs `onclose`.
+     * @default 20
      */
     maxRetries?: number;
 
@@ -31,10 +35,27 @@ declare module "bun" {
     enableOfflineQueue?: boolean;
 
     /**
-     * TLS options
-     * Can be a boolean or an object with TLS options
+     * TLS options. `serverName` sets the SNI and the name the certificate is
+     * verified against, which default to the URL host.
      */
-    tls?: boolean | Bun.TLSOptions;
+    tls?:
+      | boolean
+      | (Bun.TLSOptions & {
+          /**
+           * Replaces the built-in check of the host name, as in `node:tls`. Bun
+           * calls it once for each connection, after the certificate chain
+           * verified and before it sends the user name or the password. Bun
+           * does not call it with `rejectUnauthorized: false`. The certificate
+           * has no `issuerCertificate`, and `this` is `undefined`.
+           *
+           * @param hostname `serverName`, or else the URL host. `"localhost"`
+           * for a unix socket.
+           * @returns `undefined` to accept the certificate. A returned or thrown
+           * `Error`, or any other truthy value such as a promise, fails the
+           * connection.
+           */
+          checkServerIdentity?: NonNullable<import("node:tls").ConnectionOptions["checkServerIdentity"]> | undefined;
+        });
 
     /**
      * Whether to enable auto-pipelining
@@ -45,18 +66,41 @@ declare module "bun" {
 
   export namespace RedisClient {
     type KeyLike = string | ArrayBufferView | Blob;
+
+    /** The last argument of a command whose reply can have stored data. */
+    interface ReplyOptions<AsBuffer extends boolean | undefined = boolean | undefined> {
+      /**
+       * Get the bulk and verbatim strings of the reply, at any depth, as Buffers instead of UTF-8 text. Redis sends
+       * stored values and stream IDs as bulk strings. Status replies such as `"OK"`, integers, doubles, `null` and the
+       * cursor of a scan method do not change. The keys of an object are strings. If one is not UTF-8 text, the
+       * command rejects with `ERR_ENCODING_INVALID_ENCODED_DATA`, and `error.reply` has `[key, value]` pairs. In a
+       * transaction, that error is the result in the reply to `EXEC`.
+       *
+       * @example
+       * ```ts
+       * await redis.hset("images", "logo", new Uint8Array([0xff, 0xd8]));
+       * await redis.hget("images", "logo", { buffer: true }); // <Buffer ff d8>
+       * ```
+       */
+      buffer: AsBuffer;
+    }
+
+    /** A bulk string of a reply, as {@link ReplyOptions} asks for it. */
+    type Data<AsBuffer extends boolean | undefined> = AsBuffer extends true ? Buffer<ArrayBuffer> : string;
+
     type StringPubSubListener = (message: string, channel: string) => void;
 
     // Buffer subscriptions are not yet implemented
     // type BufferPubSubListener = (message: Uint8Array<ArrayBuffer>, channel: string) => void;
   }
 
+  // A method repeats its last signature after those with options: `ReturnType`, `Parameters` and `call` read the last one.
   export class RedisClient {
     /**
      * Creates a new Redis client
      *
-     * @param url URL to connect to, defaults to `process.env.VALKEY_URL`,
-     * `process.env.REDIS_URL`, or `"valkey://localhost:6379"`
+     * @param url URL to connect to, defaults to `process.env.REDIS_URL`,
+     * `process.env.VALKEY_URL`, or `"valkey://localhost:6379"`
      * @param options Additional options
      *
      * @example
@@ -66,7 +110,7 @@ declare module "bun" {
      * console.log(await redis.get("hello"));
      * ```
      */
-    constructor(url?: string, options?: RedisOptions);
+    constructor(url?: string | URL, options?: RedisOptions);
 
     /**
      * Whether the client is connected to the Redis server
@@ -86,14 +130,17 @@ declare module "bun" {
     /**
      * Callback fired when the client disconnects from the Redis server
      *
-     * @param error The error that caused the disconnection
+     * @param error The error that caused the disconnection. A pending
+     * `connect()` and the queued commands reject with the same object.
      */
     onclose: ((this: RedisClient, error: Error) => void) | null;
 
     /**
-     * Connect to the Redis server
+     * Connect to the Redis server, and to the database of this client's last
+     * successful `SELECT` or else of the URL
      *
-     * @returns A promise that resolves when connected
+     * @returns A promise that resolves when connected and on the database, or
+     * rejects with the reason the connection failed
      */
     connect(): Promise<void>;
 
@@ -105,10 +152,34 @@ declare module "bun" {
     /**
      * Send a raw command to the Redis server
      * @param command The command to send
-     * @param args The arguments to the command
+     * @param args The arguments to the command. Bun sends each element as one argument and does not change the array.
+     * - A string is sent as UTF-8.
+     * - A number is sent as the string that `String(value)` returns.
+     * - A typed array, a `DataView`, an `ArrayBuffer` or a `SharedArrayBuffer` is sent as its bytes.
+     * - A `Blob` whose bytes are in memory is sent as its bytes. `Bun.file()` and an `S3File` throw: pass
+     *   `await file.bytes()`.
+     * @param options `buffer: true` on a command in a transaction holds for its result in the reply to `EXEC`, and on
+     * `EXEC` for the other results. It makes cursors Buffers too. Subscription commands ignore it.
      * @returns A promise that resolves with the command result
+     *
+     * The reply is converted as follows. See the type conversion section in
+     * docs/runtime/redis.mdx.
+     * - A simple, bulk or verbatim string becomes a string. See {@link RedisClient.ReplyOptions} for bytes.
+     * - An integer becomes a number.
+     * - A double becomes a number.
+     * - A big number becomes a bigint. When its payload is not an integer literal it becomes a string.
+     * - A boolean becomes a boolean.
+     * - A null, a null bulk string and a null array become null.
+     * - An array becomes an array.
+     * - A set becomes an array.
+     * - A map becomes a plain object with a null prototype.
+     * - An error reply (`-` or `!`) rejects the promise with code ERR_REDIS_SERVER_ERROR.
      */
-    send(command: string, args: string[]): Promise<any>;
+    send(
+      command: string,
+      args: readonly (string | number | NodeJS.TypedArray | DataView<ArrayBufferLike> | ArrayBufferLike | Blob)[],
+      options?: RedisClient.ReplyOptions,
+    ): Promise<any>;
 
     /**
      * Get the value of a key
@@ -116,9 +187,18 @@ declare module "bun" {
      * @returns Promise that resolves with the key's value as a string, or null if the key doesn't exist
      */
     get(key: RedisClient.KeyLike): Promise<string | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    get<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B> | null>;
+    get(key: RedisClient.KeyLike): Promise<string | null>;
 
     /**
      * Get the value of a key as a Uint8Array
+     *
+     * @deprecated Use {@link get} with `{ buffer: true }` instead. Before Bun 1.5, `get()` ignores that option.
+     *
      * @param key The key to get
      * @returns Promise that resolves with the key's value as a Uint8Array, or null if the key doesn't exist
      */
@@ -127,50 +207,55 @@ declare module "bun" {
     /**
      * Set key to hold the string value
      * @param key The key to set
-     * @param value The value to set
+     * @param value The value to set. A number is sent as the string that `String(value)` returns.
      * @returns Promise that resolves with "OK" on success
      */
-    set(key: RedisClient.KeyLike, value: RedisClient.KeyLike): Promise<"OK">;
+    set(key: RedisClient.KeyLike, value: RedisClient.KeyLike | number): Promise<"OK">;
 
     /**
      * Set key to hold the string value with expiration
      * @param key The key to set
-     * @param value The value to set
+     * @param value The value to set. A number is sent as the string that `String(value)` returns.
      * @param ex Set the specified expire time, in seconds
      * @returns Promise that resolves with "OK" on success
      */
-    set(key: RedisClient.KeyLike, value: RedisClient.KeyLike, ex: "EX", seconds: number): Promise<"OK">;
+    set(key: RedisClient.KeyLike, value: RedisClient.KeyLike | number, ex: "EX", seconds: number): Promise<"OK">;
 
     /**
      * Set key to hold the string value with expiration
      * @param key The key to set
-     * @param value The value to set
+     * @param value The value to set. A number is sent as the string that `String(value)` returns.
      * @param px Set the specified expire time, in milliseconds
      * @returns Promise that resolves with "OK" on success
      */
-    set(key: RedisClient.KeyLike, value: RedisClient.KeyLike, px: "PX", milliseconds: number): Promise<"OK">;
+    set(key: RedisClient.KeyLike, value: RedisClient.KeyLike | number, px: "PX", milliseconds: number): Promise<"OK">;
 
     /**
      * Set key to hold the string value with expiration at a specific Unix
      * timestamp
      * @param key The key to set
-     * @param value The value to set
+     * @param value The value to set. A number is sent as the string that `String(value)` returns.
      * @param exat Set the specified Unix time at which the key will expire, in
      * seconds
      * @returns Promise that resolves with "OK" on success
      */
-    set(key: RedisClient.KeyLike, value: RedisClient.KeyLike, exat: "EXAT", timestampSeconds: number): Promise<"OK">;
+    set(
+      key: RedisClient.KeyLike,
+      value: RedisClient.KeyLike | number,
+      exat: "EXAT",
+      timestampSeconds: number,
+    ): Promise<"OK">;
 
     /**
      * Set key to hold the string value with expiration at a specific Unix timestamp
      * @param key The key to set
-     * @param value The value to set
+     * @param value The value to set. A number is sent as the string that `String(value)` returns.
      * @param pxat Set the specified Unix time at which the key will expire, in milliseconds
      * @returns Promise that resolves with "OK" on success
      */
     set(
       key: RedisClient.KeyLike,
-      value: RedisClient.KeyLike,
+      value: RedisClient.KeyLike | number,
       pxat: "PXAT",
       timestampMilliseconds: number,
     ): Promise<"OK">;
@@ -178,54 +263,96 @@ declare module "bun" {
     /**
      * Set key to hold the string value only if key does not exist
      * @param key The key to set
-     * @param value The value to set
+     * @param value The value to set. A number is sent as the string that `String(value)` returns.
      * @param nx Only set the key if it does not already exist
      * @returns Promise that resolves with "OK" on success, or null if the key
      * already exists
      */
-    set(key: RedisClient.KeyLike, value: RedisClient.KeyLike, nx: "NX"): Promise<"OK" | null>;
+    set(key: RedisClient.KeyLike, value: RedisClient.KeyLike | number, nx: "NX"): Promise<"OK" | null>;
 
     /**
      * Set key to hold the string value only if key already exists
      * @param key The key to set
-     * @param value The value to set
+     * @param value The value to set. A number is sent as the string that `String(value)` returns.
      * @param xx Only set the key if it already exists
      * @returns Promise that resolves with "OK" on success, or null if the key
      * does not exist
      */
-    set(key: RedisClient.KeyLike, value: RedisClient.KeyLike, xx: "XX"): Promise<"OK" | null>;
+    set(key: RedisClient.KeyLike, value: RedisClient.KeyLike | number, xx: "XX"): Promise<"OK" | null>;
 
     /**
      * Set key to hold the string value and return the old value
      * @param key The key to set
-     * @param value The value to set
+     * @param value The value to set. A number is sent as the string that `String(value)` returns.
      * @param get Return the old string stored at key, or null if key did not
      * exist
      * @returns Promise that resolves with the old value, or null if key did not
      * exist
      */
-    set(key: RedisClient.KeyLike, value: RedisClient.KeyLike, get: "GET"): Promise<string | null>;
+    set(key: RedisClient.KeyLike, value: RedisClient.KeyLike | number, get: "GET"): Promise<string | null>;
 
     /**
      * Set key to hold the string value and retain the time to live
      * @param key The key to set
-     * @param value The value to set
+     * @param value The value to set. A number is sent as the string that `String(value)` returns.
      * @param keepttl Retain the time to live associated with the key
      * @returns Promise that resolves with "OK" on success
      */
-    set(key: RedisClient.KeyLike, value: RedisClient.KeyLike, keepttl: "KEEPTTL"): Promise<"OK">;
+    set(key: RedisClient.KeyLike, value: RedisClient.KeyLike | number, keepttl: "KEEPTTL"): Promise<"OK">;
+
+    /**
+     * Set key to hold the string value with several options
+     * @param key The key to set
+     * @param value The value to set. A number is sent as the string that `String(value)` returns.
+     * @param option The first option (EX, PX, EXAT, PXAT, NX, XX, KEEPTTL, GET)
+     * @param options The options that follow, and their values
+     * @returns Promise that resolves with "OK" on success, null if NX/XX condition not met, or the old value if GET is specified
+     *
+     * @example
+     * ```ts
+     * await redis.set("lock", "token", "NX", "PX", 30_000);
+     * ```
+     */
+    set(
+      key: RedisClient.KeyLike,
+      value: RedisClient.KeyLike | number,
+      option: string,
+      ...options: (string | number)[]
+    ): Promise<"OK" | string | null>;
 
     /**
      * Set key to hold the string value with various options
      * @param key The key to set
-     * @param value The value to set
+     * @param value The value to set. A number is sent as the string that `String(value)` returns.
      * @param options Array of options (EX, PX, EXAT, PXAT, NX, XX, KEEPTTL, GET)
      * @returns Promise that resolves with "OK" on success, null if NX/XX condition not met, or the old value if GET is specified
      */
-    set(key: RedisClient.KeyLike, value: RedisClient.KeyLike, ...options: string[]): Promise<"OK" | string | null>;
+    set(
+      key: RedisClient.KeyLike,
+      value: RedisClient.KeyLike | number,
+      ...options: string[]
+    ): Promise<"OK" | string | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    set<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      value: RedisClient.KeyLike | number,
+      get: "GET",
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B> | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    set<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      value: RedisClient.KeyLike | number,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<"OK" | RedisClient.Data<B> | null>;
+    set(
+      key: RedisClient.KeyLike,
+      value: RedisClient.KeyLike | number,
+      ...options: string[]
+    ): Promise<"OK" | string | null>;
 
     /**
-     * Delete a key(s)
+     * Delete one or more keys
      * @param keys The keys to delete
      * @returns Promise that resolves with the number of keys removed
      */
@@ -253,6 +380,21 @@ declare module "bun" {
      * @returns Promise that resolves with the new value as a string after incrementing
      */
     incrbyfloat(key: RedisClient.KeyLike, increment: number | string): Promise<string>;
+
+    /**
+     * Increment the number at a key, with optional bounds and expiration. Requires Redis 8.8 or Valkey 9.2.
+     * @param key The key to increment
+     * @param options Options of INCREX (BYINT, BYFLOAT, SATURATE, LBOUND, UBOUND, EX, PX, EXAT, PXAT, PERSIST, ENX;
+     * on Valkey also NX and XX)
+     * @returns Promise that resolves with the new value and the increment that was applied
+     *
+     * @example
+     * ```ts
+     * await redis.increx("hits", "EX", 60, "ENX"); // [1, 1]
+     * await redis.increx("hits", "BYINT", 5); // [6, 5]
+     * ```
+     */
+    increx(key: RedisClient.KeyLike, ...options: (string | number)[]): Promise<[value: number, increment: number]>;
 
     /**
      * Decrement the integer value of a key by one
@@ -328,8 +470,8 @@ declare module "bun" {
     hset(
       key: RedisClient.KeyLike,
       field: RedisClient.KeyLike,
-      value: RedisClient.KeyLike,
-      ...rest: RedisClient.KeyLike[]
+      value: RedisClient.KeyLike | number,
+      ...rest: (RedisClient.KeyLike | number)[]
     ): Promise<number>;
 
     /**
@@ -339,7 +481,7 @@ declare module "bun" {
      * @param value The value to set
      * @returns Promise that resolves with true if field was set, false if field already exists
      */
-    hsetnx(key: RedisClient.KeyLike, field: RedisClient.KeyLike, value: RedisClient.KeyLike): Promise<boolean>;
+    hsetnx(key: RedisClient.KeyLike, field: RedisClient.KeyLike, value: RedisClient.KeyLike | number): Promise<boolean>;
 
     /**
      * Get and delete one or more hash fields (Redis 8.0.0+)
@@ -351,6 +493,19 @@ declare module "bun" {
      * @returns Promise that resolves with array of field values (null for non-existent fields)
      * @example redis.hgetdel("mykey", "FIELDS", 2, "field1", "field2")
      */
+    hgetdel(
+      key: RedisClient.KeyLike,
+      fieldsKeyword: "FIELDS",
+      numfields: number,
+      ...fields: RedisClient.KeyLike[]
+    ): Promise<Array<string | null>>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    hgetdel<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      fieldsKeyword: "FIELDS",
+      numfields: number,
+      ...args: [...args: RedisClient.KeyLike[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<Array<RedisClient.Data<B> | null>>;
     hgetdel(
       key: RedisClient.KeyLike,
       fieldsKeyword: "FIELDS",
@@ -378,6 +533,18 @@ declare module "bun" {
     hgetex(key: RedisClient.KeyLike, pxat: "PXAT", unixTimeMilliseconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fields: RedisClient.KeyLike[]): Promise<Array<string | null>>;
     //prettier-ignore
     hgetex(key: RedisClient.KeyLike, persist: "PERSIST", fieldsKeyword: "FIELDS", numfields: number, ...fields: RedisClient.KeyLike[]): Promise<Array<string | null>>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    hgetex<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<Array<RedisClient.Data<B> | null>>;
+    hgetex(
+      key: RedisClient.KeyLike,
+      persist: "PERSIST",
+      fieldsKeyword: "FIELDS",
+      numfields: number,
+      ...fields: RedisClient.KeyLike[]
+    ): Promise<Array<string | null>>;
 
     /**
      * Set hash fields with expiration options (Redis 8.0.0+)
@@ -387,41 +554,41 @@ declare module "bun" {
      * @example redis.hsetex("mykey", "FNX", "EX", 10, "FIELDS", 1, "field1", "value1")
      */
     //prettier-ignore
-    hsetex(key: RedisClient.KeyLike, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: RedisClient.KeyLike[]): Promise<number>;
+    hsetex(key: RedisClient.KeyLike, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: (RedisClient.KeyLike | number)[]): Promise<number>;
     //prettier-ignore
-    hsetex(key: RedisClient.KeyLike, fnx: "FNX", fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: RedisClient.KeyLike[]): Promise<number>;
+    hsetex(key: RedisClient.KeyLike, fnx: "FNX", fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: (RedisClient.KeyLike | number)[]): Promise<number>;
     //prettier-ignore
-    hsetex(key: RedisClient.KeyLike, fxx: "FXX", fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: RedisClient.KeyLike[]): Promise<number>;
+    hsetex(key: RedisClient.KeyLike, fxx: "FXX", fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: (RedisClient.KeyLike | number)[]): Promise<number>;
     //prettier-ignore
-    hsetex(key: RedisClient.KeyLike, ex: "EX", seconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: RedisClient.KeyLike[]): Promise<number>;
+    hsetex(key: RedisClient.KeyLike, ex: "EX", seconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: (RedisClient.KeyLike | number)[]): Promise<number>;
     //prettier-ignore
-    hsetex(key: RedisClient.KeyLike, px: "PX", milliseconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: RedisClient.KeyLike[]): Promise<number>;
+    hsetex(key: RedisClient.KeyLike, px: "PX", milliseconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: (RedisClient.KeyLike | number)[]): Promise<number>;
     //prettier-ignore
-    hsetex(key: RedisClient.KeyLike, exat: "EXAT", unixTimeSeconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: RedisClient.KeyLike[]): Promise<number>;
+    hsetex(key: RedisClient.KeyLike, exat: "EXAT", unixTimeSeconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: (RedisClient.KeyLike | number)[]): Promise<number>;
     //prettier-ignore
-    hsetex(key: RedisClient.KeyLike, pxat: "PXAT", unixTimeMilliseconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: RedisClient.KeyLike[]): Promise<number>;
+    hsetex(key: RedisClient.KeyLike, pxat: "PXAT", unixTimeMilliseconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: (RedisClient.KeyLike | number)[]): Promise<number>;
     //prettier-ignore
-    hsetex(key: RedisClient.KeyLike, keepttl: "KEEPTTL", fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: RedisClient.KeyLike[]): Promise<number>;
+    hsetex(key: RedisClient.KeyLike, keepttl: "KEEPTTL", fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: (RedisClient.KeyLike | number)[]): Promise<number>;
     //prettier-ignore
-    hsetex(key: RedisClient.KeyLike, fnx: "FNX", ex: "EX", seconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: RedisClient.KeyLike[]): Promise<number>;
+    hsetex(key: RedisClient.KeyLike, fnx: "FNX", ex: "EX", seconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: (RedisClient.KeyLike | number)[]): Promise<number>;
     //prettier-ignore
-    hsetex(key: RedisClient.KeyLike, fnx: "FNX", px: "PX", milliseconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: RedisClient.KeyLike[]): Promise<number>;
+    hsetex(key: RedisClient.KeyLike, fnx: "FNX", px: "PX", milliseconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: (RedisClient.KeyLike | number)[]): Promise<number>;
     //prettier-ignore
-    hsetex(key: RedisClient.KeyLike, fnx: "FNX", exat: "EXAT", unixTimeSeconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: RedisClient.KeyLike[]): Promise<number>;
+    hsetex(key: RedisClient.KeyLike, fnx: "FNX", exat: "EXAT", unixTimeSeconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: (RedisClient.KeyLike | number)[]): Promise<number>;
     //prettier-ignore
-    hsetex(key: RedisClient.KeyLike, fnx: "FNX", pxat: "PXAT", unixTimeMilliseconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: RedisClient.KeyLike[]): Promise<number>;
+    hsetex(key: RedisClient.KeyLike, fnx: "FNX", pxat: "PXAT", unixTimeMilliseconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: (RedisClient.KeyLike | number)[]): Promise<number>;
     //prettier-ignore
-    hsetex(key: RedisClient.KeyLike, fnx: "FNX", keepttl: "KEEPTTL", fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: RedisClient.KeyLike[]): Promise<number>;
+    hsetex(key: RedisClient.KeyLike, fnx: "FNX", keepttl: "KEEPTTL", fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: (RedisClient.KeyLike | number)[]): Promise<number>;
     //prettier-ignore
-    hsetex(key: RedisClient.KeyLike, fxx: "FXX", ex: "EX", seconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: RedisClient.KeyLike[]): Promise<number>;
+    hsetex(key: RedisClient.KeyLike, fxx: "FXX", ex: "EX", seconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: (RedisClient.KeyLike | number)[]): Promise<number>;
     //prettier-ignore
-    hsetex(key: RedisClient.KeyLike, fxx: "FXX", px: "PX", milliseconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: RedisClient.KeyLike[]): Promise<number>;
+    hsetex(key: RedisClient.KeyLike, fxx: "FXX", px: "PX", milliseconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: (RedisClient.KeyLike | number)[]): Promise<number>;
     //prettier-ignore
-    hsetex(key: RedisClient.KeyLike, fxx: "FXX", exat: "EXAT", unixTimeSeconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: RedisClient.KeyLike[]): Promise<number>;
+    hsetex(key: RedisClient.KeyLike, fxx: "FXX", exat: "EXAT", unixTimeSeconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: (RedisClient.KeyLike | number)[]): Promise<number>;
     //prettier-ignore
-    hsetex(key: RedisClient.KeyLike, fxx: "FXX", pxat: "PXAT", unixTimeMilliseconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: RedisClient.KeyLike[]): Promise<number>;
+    hsetex(key: RedisClient.KeyLike, fxx: "FXX", pxat: "PXAT", unixTimeMilliseconds: number, fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: (RedisClient.KeyLike | number)[]): Promise<number>;
     //prettier-ignore
-    hsetex(key: RedisClient.KeyLike, fxx: "FXX", keepttl: "KEEPTTL", fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: RedisClient.KeyLike[]): Promise<number>;
+    hsetex(key: RedisClient.KeyLike, fxx: "FXX", keepttl: "KEEPTTL", fieldsKeyword: "FIELDS", numfields: number, ...fieldValues: (RedisClient.KeyLike | number)[]): Promise<number>;
 
     /**
      * Set expiration for hash fields (Redis 7.4+)
@@ -602,8 +769,8 @@ declare module "bun" {
     hmset(
       key: RedisClient.KeyLike,
       field: RedisClient.KeyLike,
-      value: RedisClient.KeyLike,
-      ...rest: RedisClient.KeyLike[]
+      value: RedisClient.KeyLike | number,
+      ...rest: (RedisClient.KeyLike | number)[]
     ): Promise<"OK">;
 
     /**
@@ -615,7 +782,7 @@ declare module "bun" {
      * @param fieldValues An array of alternating field names and values
      * @returns Promise that resolves with "OK"
      */
-    hmset(key: RedisClient.KeyLike, fieldValues: RedisClient.KeyLike[]): Promise<"OK">;
+    hmset(key: RedisClient.KeyLike, fieldValues: (RedisClient.KeyLike | number)[]): Promise<"OK">;
 
     /**
      * Get the value of a hash field
@@ -624,6 +791,13 @@ declare module "bun" {
      * @returns Promise that resolves with the field value or null if the field doesn't exist
      */
     hget(key: RedisClient.KeyLike, field: RedisClient.KeyLike): Promise<string | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    hget<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      field: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B> | null>;
+    hget(key: RedisClient.KeyLike, field: RedisClient.KeyLike): Promise<string | null>;
 
     /**
      * Get the values of all the given hash fields
@@ -631,7 +805,7 @@ declare module "bun" {
      * @param fields The fields to get
      * @returns Promise that resolves with an array of values
      */
-    hmget(key: RedisClient.KeyLike, ...fields: string[]): Promise<Array<string | null>>;
+    hmget(key: RedisClient.KeyLike, ...fields: RedisClient.KeyLike[]): Promise<Array<string | null>>;
 
     /**
      * Get the values of all the given hash fields
@@ -639,7 +813,19 @@ declare module "bun" {
      * @param fields The fields to get
      * @returns Promise that resolves with an array of values
      */
-    hmget(key: RedisClient.KeyLike, fields: string[]): Promise<Array<string | null>>;
+    hmget(key: RedisClient.KeyLike, fields: RedisClient.KeyLike[]): Promise<Array<string | null>>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    hmget<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      fields: RedisClient.KeyLike[],
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<Array<RedisClient.Data<B> | null>>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    hmget<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      ...args: [...args: RedisClient.KeyLike[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<Array<RedisClient.Data<B> | null>>;
+    hmget(key: RedisClient.KeyLike, fields: RedisClient.KeyLike[]): Promise<Array<string | null>>;
 
     /**
      * Delete one or more hash fields
@@ -659,14 +845,14 @@ declare module "bun" {
     hexists(key: RedisClient.KeyLike, field: RedisClient.KeyLike): Promise<boolean>;
 
     /**
-     * Get one or multiple random fields from a hash
+     * Get a random field from a hash
      * @param key The hash key
      * @returns Promise that resolves with a random field name, or null if the hash doesn't exist
      */
     hrandfield(key: RedisClient.KeyLike): Promise<string | null>;
 
     /**
-     * Get one or multiple random fields from a hash
+     * Get count random fields from a hash
      * @param key The hash key
      * @param count The number of fields to return (positive for unique fields, negative for potentially duplicate fields)
      * @returns Promise that resolves with an array of random field names
@@ -674,12 +860,31 @@ declare module "bun" {
     hrandfield(key: RedisClient.KeyLike, count: number): Promise<string[]>;
 
     /**
-     * Get one or multiple random fields with values from a hash
+     * Get count random fields with their values from a hash
      * @param key The hash key
      * @param count The number of fields to return
      * @param withValues Literal "WITHVALUES" to include values
-     * @returns Promise that resolves with an array of alternating field names and values
+     * @returns Promise that resolves with an array of [field, value] pairs
      */
+    hrandfield(key: RedisClient.KeyLike, count: number, withValues: "WITHVALUES"): Promise<[string, string][]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    hrandfield<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B> | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    hrandfield<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      count: number,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B>[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    hrandfield<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      count: number,
+      withValues: "WITHVALUES",
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<[RedisClient.Data<B>, RedisClient.Data<B>][]>;
     hrandfield(key: RedisClient.KeyLike, count: number, withValues: "WITHVALUES"): Promise<[string, string][]>;
 
     /**
@@ -738,6 +943,20 @@ declare module "bun" {
       count: "COUNT",
       limit: number,
     ): Promise<[string, string[]]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    hscan<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      cursor: string | number,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<[string, RedisClient.Data<B>[]]>;
+    hscan(
+      key: RedisClient.KeyLike,
+      cursor: number | string,
+      match: "MATCH",
+      pattern: string,
+      count: "COUNT",
+      limit: number,
+    ): Promise<[string, string[]]>;
 
     /**
      * Check if a value is a member of a set
@@ -746,7 +965,7 @@ declare module "bun" {
      * @returns Promise that resolves with true if the member exists, false
      * otherwise
      */
-    sismember(key: RedisClient.KeyLike, member: string): Promise<boolean>;
+    sismember(key: RedisClient.KeyLike, member: RedisClient.KeyLike | number): Promise<boolean>;
 
     /**
      * Add one or more members to a set
@@ -754,7 +973,7 @@ declare module "bun" {
      * @param members The members to add
      * @returns Promise that resolves with the number of members added
      */
-    sadd(key: RedisClient.KeyLike, ...members: string[]): Promise<number>;
+    sadd(key: RedisClient.KeyLike, ...members: (RedisClient.KeyLike | number)[]): Promise<number>;
 
     /**
      * Remove one or more members from a set
@@ -762,7 +981,7 @@ declare module "bun" {
      * @param members The members to remove
      * @returns Promise that resolves with the number of members removed
      */
-    srem(key: RedisClient.KeyLike, ...members: string[]): Promise<number>;
+    srem(key: RedisClient.KeyLike, ...members: (RedisClient.KeyLike | number)[]): Promise<number>;
 
     /**
      * Move a member from one set to another
@@ -771,13 +990,23 @@ declare module "bun" {
      * @param member The member to move
      * @returns Promise that resolves with true if the element was moved, false if it wasn't a member of source
      */
-    smove(source: RedisClient.KeyLike, destination: RedisClient.KeyLike, member: string): Promise<boolean>;
+    smove(
+      source: RedisClient.KeyLike,
+      destination: RedisClient.KeyLike,
+      member: RedisClient.KeyLike | number,
+    ): Promise<boolean>;
 
     /**
      * Get all the members in a set
      * @param key The set key
      * @returns Promise that resolves with an array of all members
      */
+    smembers(key: RedisClient.KeyLike): Promise<string[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    smembers<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B>[]>;
     smembers(key: RedisClient.KeyLike): Promise<string[]>;
 
     /**
@@ -795,6 +1024,18 @@ declare module "bun" {
      * doesn't exist
      */
     srandmember(key: RedisClient.KeyLike, count: number): Promise<string[] | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    srandmember<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B> | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    srandmember<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      count: number,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B>[] | null>;
+    srandmember(key: RedisClient.KeyLike, count: number): Promise<string[] | null>;
 
     /**
      * Remove and return a random member from a set
@@ -811,6 +1052,18 @@ declare module "bun" {
      * set is empty
      */
     spop(key: RedisClient.KeyLike, count: number): Promise<string[] | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    spop<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B> | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    spop<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      count: number,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B>[] | null>;
+    spop(key: RedisClient.KeyLike, count: number): Promise<string[] | null>;
 
     /**
      * Post a message to a shard channel
@@ -818,7 +1071,7 @@ declare module "bun" {
      * @param message The message to publish
      * @returns Promise that resolves with the number of clients that received the message
      */
-    spublish(channel: RedisClient.KeyLike, message: string): Promise<number>;
+    spublish(channel: RedisClient.KeyLike, message: RedisClient.KeyLike | ArrayBufferLike | number): Promise<number>;
 
     /**
      * Store the difference of multiple sets in a key
@@ -842,8 +1095,8 @@ declare module "bun" {
      */
     smismember(
       key: RedisClient.KeyLike,
-      member: RedisClient.KeyLike,
-      ...members: RedisClient.KeyLike[]
+      member: RedisClient.KeyLike | number,
+      ...members: (RedisClient.KeyLike | number)[]
     ): Promise<number[]>;
 
     /**
@@ -854,6 +1107,13 @@ declare module "bun" {
      * @returns Promise that resolves with a tuple [cursor, members[]]
      */
     sscan(key: RedisClient.KeyLike, cursor: number | string, ...args: (string | number)[]): Promise<[string, string[]]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    sscan<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      cursor: string | number,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<[string, RedisClient.Data<B>[]]>;
+    sscan(key: RedisClient.KeyLike, cursor: number | string, ...args: (string | number)[]): Promise<[string, string[]]>;
 
     /**
      * Increment the integer value of a hash field by the given number
@@ -862,7 +1122,7 @@ declare module "bun" {
      * @param increment The amount to increment by
      * @returns Promise that resolves with the new value
      */
-    hincrby(key: RedisClient.KeyLike, field: string, increment: string | number): Promise<number>;
+    hincrby(key: RedisClient.KeyLike, field: RedisClient.KeyLike, increment: string | number): Promise<number>;
 
     /**
      * Increment the float value of a hash field by the given amount
@@ -871,7 +1131,7 @@ declare module "bun" {
      * @param increment The amount to increment by
      * @returns Promise that resolves with the new value as a string
      */
-    hincrbyfloat(key: RedisClient.KeyLike, field: string, increment: string | number): Promise<string>;
+    hincrbyfloat(key: RedisClient.KeyLike, field: RedisClient.KeyLike, increment: string | number): Promise<string>;
 
     /**
      * Get all the fields and values in a hash
@@ -879,12 +1139,24 @@ declare module "bun" {
      * @returns Promise that resolves with an object containing all fields and values, or empty object if key does not exist
      */
     hgetall(key: RedisClient.KeyLike): Promise<Record<string, string>>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    hgetall<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<Record<string, RedisClient.Data<B>>>;
+    hgetall(key: RedisClient.KeyLike): Promise<Record<string, string>>;
 
     /**
      * Get all field names in a hash
      * @param key The hash key
      * @returns Promise that resolves with an array of field names
      */
+    hkeys(key: RedisClient.KeyLike): Promise<string[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    hkeys<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B>[]>;
     hkeys(key: RedisClient.KeyLike): Promise<string[]>;
 
     /**
@@ -900,7 +1172,7 @@ declare module "bun" {
      * @param field The field name
      * @returns Promise that resolves with the length of the string value, or 0 if the field doesn't exist
      */
-    hstrlen(key: RedisClient.KeyLike, field: string): Promise<number>;
+    hstrlen(key: RedisClient.KeyLike, field: RedisClient.KeyLike): Promise<number>;
 
     /**
      * Get all values in a hash
@@ -908,13 +1180,25 @@ declare module "bun" {
      * @returns Promise that resolves with an array of values
      */
     hvals(key: RedisClient.KeyLike): Promise<string[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    hvals<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B>[]>;
+    hvals(key: RedisClient.KeyLike): Promise<string[]>;
 
     /**
      * Find all keys matching the given pattern
      * @param pattern The pattern to match
      * @returns Promise that resolves with an array of matching keys
      */
-    keys(pattern: string): Promise<string[]>;
+    keys(pattern: RedisClient.KeyLike): Promise<string[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    keys<B extends boolean | undefined>(
+      pattern: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B>[]>;
+    keys(pattern: RedisClient.KeyLike): Promise<string[]>;
 
     /**
      * Blocking pop from head of one or more lists
@@ -938,6 +1222,11 @@ declare module "bun" {
      * const result2 = await redis.blpop("list1", "list2", 0);
      * ```
      */
+    blpop(...args: (RedisClient.KeyLike | number)[]): Promise<[string, string] | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    blpop<B extends boolean | undefined>(
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<[RedisClient.Data<B>, RedisClient.Data<B>] | null>;
     blpop(...args: (RedisClient.KeyLike | number)[]): Promise<[string, string] | null>;
 
     /**
@@ -963,12 +1252,17 @@ declare module "bun" {
      * ```
      */
     brpop(...args: (RedisClient.KeyLike | number)[]): Promise<[string, string] | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    brpop<B extends boolean | undefined>(
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<[RedisClient.Data<B>, RedisClient.Data<B>] | null>;
+    brpop(...args: (RedisClient.KeyLike | number)[]): Promise<[string, string] | null>;
 
     /**
      * Blocking move from one list to another
      *
      * Atomically moves an element from source to destination list, blocking until an element is available
-     * or the timeout expires. Allows specifying which end to pop from (LEFT/RIGHT) and which end to push to (LEFT/RIGHT).
+     * or the timeout expires.
      *
      * @param source Source list key
      * @param destination Destination list key
@@ -989,6 +1283,22 @@ declare module "bun" {
      * await redis.blmove("list1", "list2", "LEFT", "LEFT", 0.5);
      * ```
      */
+    blmove(
+      source: RedisClient.KeyLike,
+      destination: RedisClient.KeyLike,
+      from: "LEFT" | "RIGHT",
+      to: "LEFT" | "RIGHT",
+      timeout: number,
+    ): Promise<string | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    blmove<B extends boolean | undefined>(
+      source: RedisClient.KeyLike,
+      destination: RedisClient.KeyLike,
+      from: "LEFT" | "RIGHT",
+      to: "LEFT" | "RIGHT",
+      timeout: number,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B> | null>;
     blmove(
       source: RedisClient.KeyLike,
       destination: RedisClient.KeyLike,
@@ -1023,6 +1333,13 @@ declare module "bun" {
      * ```
      */
     blmpop(timeout: number, numkeys: number, ...args: (string | number)[]): Promise<[string, string[]] | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    blmpop<B extends boolean | undefined>(
+      timeout: number,
+      numkeys: number,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<[RedisClient.Data<B>, RedisClient.Data<B>[]] | null>;
+    blmpop(timeout: number, numkeys: number, ...args: (string | number)[]): Promise<[string, string[]] | null>;
 
     /**
      * Blocking right pop from source and left push to destination
@@ -1050,6 +1367,14 @@ declare module "bun" {
      * ```
      */
     brpoplpush(source: RedisClient.KeyLike, destination: RedisClient.KeyLike, timeout: number): Promise<string | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    brpoplpush<B extends boolean | undefined>(
+      source: RedisClient.KeyLike,
+      destination: RedisClient.KeyLike,
+      timeout: number,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B> | null>;
+    brpoplpush(source: RedisClient.KeyLike, destination: RedisClient.KeyLike, timeout: number): Promise<string | null>;
 
     /**
      * Get element at index from a list
@@ -1065,6 +1390,13 @@ declare module "bun" {
      * console.log(await redis.lindex("mylist", 5)); // null
      * ```
      */
+    lindex(key: RedisClient.KeyLike, index: number): Promise<string | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    lindex<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      index: number,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B> | null>;
     lindex(key: RedisClient.KeyLike, index: number): Promise<string | null>;
 
     /**
@@ -1102,6 +1434,20 @@ declare module "bun" {
       from: "LEFT" | "RIGHT",
       to: "LEFT" | "RIGHT",
     ): Promise<string | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    lmove<B extends boolean | undefined>(
+      source: RedisClient.KeyLike,
+      destination: RedisClient.KeyLike,
+      from: "LEFT" | "RIGHT",
+      to: "LEFT" | "RIGHT",
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B> | null>;
+    lmove(
+      source: RedisClient.KeyLike,
+      destination: RedisClient.KeyLike,
+      from: "LEFT" | "RIGHT",
+      to: "LEFT" | "RIGHT",
+    ): Promise<string | null>;
 
     /**
      * Remove and get the first element in a list
@@ -1115,6 +1461,18 @@ declare module "bun" {
      * @param key The list key
      * @returns Promise that resolves with a list of elements, or null if the list doesn't exist
      */
+    lpop(key: RedisClient.KeyLike, count: number): Promise<string[] | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    lpop<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B> | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    lpop<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      count: number,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B>[] | null>;
     lpop(key: RedisClient.KeyLike, count: number): Promise<string[] | null>;
 
     /**
@@ -1148,7 +1506,7 @@ declare module "bun" {
      */
     lpos(
       key: RedisClient.KeyLike,
-      element: RedisClient.KeyLike,
+      element: RedisClient.KeyLike | number,
       ...options: (string | number)[]
     ): Promise<number | number[] | null>;
 
@@ -1176,6 +1534,12 @@ declare module "bun" {
      * ```
      */
     lmpop(numkeys: number, ...args: (string | number)[]): Promise<[string, string[]] | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    lmpop<B extends boolean | undefined>(
+      numkeys: number,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<[RedisClient.Data<B>, RedisClient.Data<B>[]] | null>;
+    lmpop(numkeys: number, ...args: (string | number)[]): Promise<[string, string[]] | null>;
 
     /**
      * Get a range of elements from a list
@@ -1192,6 +1556,14 @@ declare module "bun" {
      * console.log(await redis.lrange("mylist", -2, -1)); // ["two", "three"]
      * ```
      */
+    lrange(key: RedisClient.KeyLike, start: number, stop: number): Promise<string[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    lrange<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      start: number,
+      stop: number,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B>[]>;
     lrange(key: RedisClient.KeyLike, start: number, stop: number): Promise<string[]>;
 
     /**
@@ -1210,7 +1582,7 @@ declare module "bun" {
      * console.log(await redis.lrange("mylist", 0, -1)); // ["zero", "two", "last"]
      * ```
      */
-    lset(key: RedisClient.KeyLike, index: number, element: RedisClient.KeyLike): Promise<string>;
+    lset(key: RedisClient.KeyLike, index: number, element: RedisClient.KeyLike | number): Promise<string>;
 
     /**
      * Remove the expiration from a key
@@ -1245,9 +1617,7 @@ declare module "bun" {
     pttl(key: RedisClient.KeyLike): Promise<number>;
 
     /**
-     * Return a random key from the keyspace
-     *
-     * Returns a random key from the currently selected database.
+     * Return a random key from the currently selected database
      *
      * @returns Promise that resolves with a random key name, or null if the
      * database is empty
@@ -1262,6 +1632,9 @@ declare module "bun" {
      * ```
      */
     randomkey(): Promise<string | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    randomkey<B extends boolean | undefined>(options: RedisClient.ReplyOptions<B>): Promise<RedisClient.Data<B> | null>;
+    randomkey(): Promise<string | null>;
 
     /**
      * Remove and get the last element in a list
@@ -1271,17 +1644,29 @@ declare module "bun" {
     rpop(key: RedisClient.KeyLike): Promise<string | null>;
 
     /**
-     * Remove and get the last element in a list
+     * Remove and get the last count elements in a list
      * @param key The list key
-     * @returns Promise that resolves with the last element, or null if the list is empty
+     * @param count The number of elements to pop
+     * @returns Promise that resolves with the removed elements
      */
+    rpop(key: RedisClient.KeyLike, count: number): Promise<string[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    rpop<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B> | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    rpop<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      count: number,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B>[] | null>;
     rpop(key: RedisClient.KeyLike, count: number): Promise<string[]>;
 
     /**
      * Atomically pop the last element from a source list and push it to the head of a destination list
      *
-     * This is equivalent to LMOVE with "RIGHT" "LEFT". It's an atomic operation that removes
-     * the last element (tail) from the source list and pushes it to the head of the destination list.
+     * Equivalent to LMOVE with "RIGHT" "LEFT".
      *
      * @param source The source list key
      * @param destination The destination list key
@@ -1299,17 +1684,20 @@ declare module "bun" {
      * ```
      */
     rpoplpush(source: RedisClient.KeyLike, destination: RedisClient.KeyLike): Promise<string | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    rpoplpush<B extends boolean | undefined>(
+      source: RedisClient.KeyLike,
+      destination: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B> | null>;
+    rpoplpush(source: RedisClient.KeyLike, destination: RedisClient.KeyLike): Promise<string | null>;
 
     /**
      * Incrementally iterate the keyspace
      *
-     * The SCAN command is used to incrementally iterate over a collection of
-     * elements. SCAN iterates the set of keys in the currently selected Redis
-     * database.
-     *
-     * SCAN is a cursor based iterator. This means that at every call of the
-     * command, the server returns an updated cursor that the user needs to use
-     * as the cursor argument in the next call.
+     * SCAN iterates the set of keys in the currently selected Redis database.
+     * It is a cursor-based iterator: each call returns an updated cursor to
+     * pass as the cursor argument in the next call.
      *
      * An iteration starts when the cursor is set to "0", and terminates when
      * the cursor returned by the server is "0".
@@ -1391,6 +1779,12 @@ declare module "bun" {
      * @returns Promise that resolves with a tuple [cursor, keys[]]
      */
     scan(cursor: string | number, ...options: (string | number)[]): Promise<[string, string[]]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    scan<B extends boolean | undefined>(
+      cursor: string | number,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<[string, RedisClient.Data<B>[]]>;
+    scan(cursor: string | number, ...options: (string | number)[]): Promise<[string, string[]]>;
 
     /**
      * Get the number of members in a set
@@ -1407,6 +1801,12 @@ declare module "bun" {
      * @returns Promise that resolves with an array of members in the difference
      */
     sdiff(key: RedisClient.KeyLike, ...keys: RedisClient.KeyLike[]): Promise<string[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    sdiff<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      ...args: [...args: RedisClient.KeyLike[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<RedisClient.Data<B>[]>;
+    sdiff(key: RedisClient.KeyLike, ...keys: RedisClient.KeyLike[]): Promise<string[]>;
 
     /**
      * Get the intersection of multiple sets
@@ -1414,6 +1814,12 @@ declare module "bun" {
      * @param keys Additional set keys to intersect
      * @returns Promise that resolves with an array of members in the intersection
      */
+    sinter(key: RedisClient.KeyLike, ...keys: RedisClient.KeyLike[]): Promise<string[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    sinter<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      ...args: [...args: RedisClient.KeyLike[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<RedisClient.Data<B>[]>;
     sinter(key: RedisClient.KeyLike, ...keys: RedisClient.KeyLike[]): Promise<string[]>;
 
     /**
@@ -1457,6 +1863,12 @@ declare module "bun" {
      * @returns Promise that resolves with an array of members in the union
      */
     sunion(key: RedisClient.KeyLike, ...keys: RedisClient.KeyLike[]): Promise<string[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    sunion<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      ...args: [...args: RedisClient.KeyLike[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<RedisClient.Data<B>[]>;
+    sunion(key: RedisClient.KeyLike, ...keys: RedisClient.KeyLike[]): Promise<string[]>;
 
     /**
      * Store the union of multiple sets in a key
@@ -1473,10 +1885,6 @@ declare module "bun" {
 
     /**
      * Determine the type of value stored at key
-     *
-     * The TYPE command returns the string representation of the type of the
-     * value stored at key. The different types that can be returned are:
-     * string, list, set, zset, hash and stream.
      *
      * @param key The key to check
      * @returns Promise that resolves with the type of value stored at key, or
@@ -1542,6 +1950,18 @@ declare module "bun" {
      * @returns Promise that resolves with an array of [member, score] tuples
      */
     zpopmax(key: RedisClient.KeyLike, count: number): Promise<Array<[string, number]>>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zpopmax<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<[RedisClient.Data<B>, number] | []>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zpopmax<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      count: number,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<[RedisClient.Data<B>, number][]>;
+    zpopmax(key: RedisClient.KeyLike, count: number): Promise<Array<[string, number]>>;
 
     /**
      * Remove and return members with the lowest scores in a sorted set
@@ -1557,6 +1977,18 @@ declare module "bun" {
      * @param count Optional number of members to pop (default: 1)
      * @returns Promise that resolves with an array of [member, score] tuples
      */
+    zpopmin(key: RedisClient.KeyLike, count: number): Promise<[string, number][]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zpopmin<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<[RedisClient.Data<B>, number] | []>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zpopmin<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      count: number,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<[RedisClient.Data<B>, number][]>;
     zpopmin(key: RedisClient.KeyLike, count: number): Promise<[string, number][]>;
 
     /**
@@ -1574,6 +2006,11 @@ declare module "bun" {
      * ```
      */
     bzpopmin(...args: (RedisClient.KeyLike | number)[]): Promise<[string, string, number] | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    bzpopmin<B extends boolean | undefined>(
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<[RedisClient.Data<B>, RedisClient.Data<B>, number] | null>;
+    bzpopmin(...args: (RedisClient.KeyLike | number)[]): Promise<[string, string, number] | null>;
 
     /**
      * Remove and return the member with the highest score from one or more sorted sets, or block until one is available
@@ -1590,9 +2027,14 @@ declare module "bun" {
      * ```
      */
     bzpopmax(...args: (RedisClient.KeyLike | number)[]): Promise<[string, string, number] | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    bzpopmax<B extends boolean | undefined>(
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<[RedisClient.Data<B>, RedisClient.Data<B>, number] | null>;
+    bzpopmax(...args: (RedisClient.KeyLike | number)[]): Promise<[string, string, number] | null>;
 
     /**
-     * Get one or multiple random members from a sorted set
+     * Get a random member from a sorted set
      * @param key The sorted set key
      * @returns Promise that resolves with a random member, or null if the set
      * is empty
@@ -1600,19 +2042,38 @@ declare module "bun" {
     zrandmember(key: RedisClient.KeyLike): Promise<string | null>;
 
     /**
-     * Get one or multiple random members from a sorted set
+     * Get count random members from a sorted set
      * @param key The sorted set key
-     * @returns Promise that resolves with a random member, or null if the set
-     * is empty
+     * @returns Promise that resolves with an array of random members, or null
+     * if the set is empty
      */
     zrandmember(key: RedisClient.KeyLike, count: number): Promise<string[] | null>;
 
     /**
-     * Get one or multiple random members from a sorted set, with scores
+     * Get count random members from a sorted set, with their scores
      * @param key The sorted set key
-     * @returns Promise that resolves with a random member, or null if the set
-     * is empty
+     * @returns Promise that resolves with the members and their scores, or
+     * null if the set is empty
      */
+    zrandmember(key: RedisClient.KeyLike, count: number, withscores: "WITHSCORES"): Promise<[string, number][] | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zrandmember<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B> | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zrandmember<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      count: number,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B>[] | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zrandmember<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      count: number,
+      withscores: "WITHSCORES",
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<[RedisClient.Data<B>, number][] | null>;
     zrandmember(key: RedisClient.KeyLike, count: number, withscores: "WITHSCORES"): Promise<[string, number][] | null>;
 
     /**
@@ -1622,12 +2083,12 @@ declare module "bun" {
      * @param start The starting index
      * @param stop The stopping index
      * @param withscores Return members with their scores
-     * @returns Promise that resolves with an array of [member, score, member, score, ...]
+     * @returns Promise that resolves with an array of [member, score] pairs
      *
      * @example
      * ```ts
      * const results = await redis.zrange("myzset", 0, -1, "WITHSCORES");
-     * // Returns ["member1", "1.5", "member2", "2.5", ...]
+     * // Returns [["member1", 1.5], ["member2", 2.5], ...]
      * ```
      */
     zrange(
@@ -1680,6 +2141,24 @@ declare module "bun" {
     zrange(key: RedisClient.KeyLike, start: string, stop: string, bylex: "BYLEX"): Promise<string[]>;
 
     /**
+     * Return a range of members in a sorted set with their scores, ordered from high to low
+     *
+     * @param key The sorted set key
+     * @param start The starting index
+     * @param stop The stopping index
+     * @param rev The "REV" keyword
+     * @param withscores The "WITHSCORES" keyword
+     * @returns Promise that resolves with an array of [member, score] pairs
+     */
+    zrange(
+      key: RedisClient.KeyLike,
+      start: string | number,
+      stop: string | number,
+      rev: "REV",
+      withscores: "WITHSCORES",
+    ): Promise<[string, number][]>;
+
+    /**
      * Return a range of members in a sorted set with various options
      *
      * @param key The sorted set key
@@ -1701,7 +2180,7 @@ declare module "bun" {
       key: RedisClient.KeyLike,
       start: string | number,
       stop: string | number,
-      ...options: string[]
+      ...options: (string | number)[]
     ): Promise<string[]>;
 
     /**
@@ -1724,6 +2203,33 @@ declare module "bun" {
      * const top3 = await redis.zrange("myzset", 0, 2);
      * ```
      */
+    zrange(key: RedisClient.KeyLike, start: string | number, stop: string | number): Promise<string[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zrange<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      start: RedisClient.KeyLike | number,
+      stop: RedisClient.KeyLike | number,
+      withscores: "WITHSCORES",
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<[RedisClient.Data<B>, number][]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zrange<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      start: RedisClient.KeyLike | number,
+      stop: RedisClient.KeyLike | number,
+      ...args: [
+        ...args: (RedisClient.KeyLike | number)[],
+        withscores: "WITHSCORES",
+        options: RedisClient.ReplyOptions<B>,
+      ]
+    ): Promise<[RedisClient.Data<B>, number][]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zrange<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      start: RedisClient.KeyLike | number,
+      stop: RedisClient.KeyLike | number,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<RedisClient.Data<B>[]>;
     zrange(key: RedisClient.KeyLike, start: string | number, stop: string | number): Promise<string[]>;
 
     /**
@@ -1754,12 +2260,12 @@ declare module "bun" {
      * @param start The starting index
      * @param stop The stopping index
      * @param withscores Return members with their scores
-     * @returns Promise that resolves with an array of [member, score, member, score, ...] in reverse order
+     * @returns Promise that resolves with an array of [member, score] pairs in reverse order
      *
      * @example
      * ```ts
      * const results = await redis.zrevrange("myzset", 0, -1, "WITHSCORES");
-     * // Returns ["member3", "3.5", "member2", "2.5", "member1", "1.5", ...]
+     * // Returns [["member3", 3.5], ["member2", 2.5], ["member1", 1.5], ...]
      * ```
      */
     zrevrange(
@@ -1779,6 +2285,21 @@ declare module "bun" {
      * @returns Promise that resolves with an array of members (or with scores if WITHSCORES)
      */
     zrevrange(key: RedisClient.KeyLike, start: number, stop: number, ...options: string[]): Promise<string[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zrevrange<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      start: number,
+      stop: number,
+      ...args: [...args: string[], withscores: "WITHSCORES", options: RedisClient.ReplyOptions<B>]
+    ): Promise<[RedisClient.Data<B>, number][]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zrevrange<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      start: number,
+      stop: number,
+      ...args: [...args: string[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<RedisClient.Data<B>[]>;
+    zrevrange(key: RedisClient.KeyLike, start: number, stop: number, ...options: string[]): Promise<string[]>;
 
     /**
      * Append a value to a key
@@ -1787,7 +2308,7 @@ declare module "bun" {
      * @returns Promise that resolves with the length of the string after the
      * append operation
      */
-    append(key: RedisClient.KeyLike, value: RedisClient.KeyLike): Promise<number>;
+    append(key: RedisClient.KeyLike, value: RedisClient.KeyLike | number): Promise<number>;
 
     /**
      * Set the value of a key and return its old value
@@ -1796,7 +2317,14 @@ declare module "bun" {
      * @returns Promise that resolves with the old value, or null if the key
      * didn't exist
      */
-    getset(key: RedisClient.KeyLike, value: RedisClient.KeyLike): Promise<string | null>;
+    getset(key: RedisClient.KeyLike, value: RedisClient.KeyLike | number): Promise<string | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    getset<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      value: RedisClient.KeyLike | number,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B> | null>;
+    getset(key: RedisClient.KeyLike, value: RedisClient.KeyLike | number): Promise<string | null>;
 
     /**
      * Insert an element before or after another element in a list
@@ -1817,8 +2345,8 @@ declare module "bun" {
     linsert(
       key: RedisClient.KeyLike,
       position: "BEFORE" | "AFTER",
-      pivot: RedisClient.KeyLike,
-      element: RedisClient.KeyLike,
+      pivot: RedisClient.KeyLike | number,
+      element: RedisClient.KeyLike | number,
     ): Promise<number>;
 
     /**
@@ -1828,7 +2356,11 @@ declare module "bun" {
      * @returns Promise that resolves with the length of the list after the push
      * operation
      */
-    lpush(key: RedisClient.KeyLike, value: RedisClient.KeyLike, ...rest: RedisClient.KeyLike[]): Promise<number>;
+    lpush(
+      key: RedisClient.KeyLike,
+      value: RedisClient.KeyLike | number,
+      ...rest: (RedisClient.KeyLike | number)[]
+    ): Promise<number>;
 
     /**
      * Prepend a value to a list, only if the list exists
@@ -1837,7 +2369,7 @@ declare module "bun" {
      * @returns Promise that resolves with the length of the list after the push
      * operation, or 0 if the list doesn't exist
      */
-    lpushx(key: RedisClient.KeyLike, value: RedisClient.KeyLike): Promise<number>;
+    lpushx(key: RedisClient.KeyLike, value: RedisClient.KeyLike | number): Promise<number>;
 
     /**
      * Remove elements from a list
@@ -1856,7 +2388,7 @@ declare module "bun" {
      * // List is now: ["world", "hello"]
      * ```
      */
-    lrem(key: RedisClient.KeyLike, count: number, element: RedisClient.KeyLike): Promise<number>;
+    lrem(key: RedisClient.KeyLike, count: number, element: RedisClient.KeyLike | number): Promise<number>;
 
     /**
      * Trim a list to the specified range
@@ -1875,13 +2407,13 @@ declare module "bun" {
     ltrim(key: RedisClient.KeyLike, start: number, stop: number): Promise<string>;
 
     /**
-     * Add one or more members to a HyperLogLog
+     * Add an element to a HyperLogLog
      * @param key The HyperLogLog key
      * @param element The element to add
      * @returns Promise that resolves with 1 if the HyperLogLog was altered, 0
      * otherwise
      */
-    pfadd(key: RedisClient.KeyLike, element: string): Promise<number>;
+    pfadd(key: RedisClient.KeyLike, element: RedisClient.KeyLike | number): Promise<number>;
 
     /**
      * Append one or multiple values to a list
@@ -1890,7 +2422,11 @@ declare module "bun" {
      * @returns Promise that resolves with the length of the list after the push
      * operation
      */
-    rpush(key: RedisClient.KeyLike, value: RedisClient.KeyLike, ...rest: RedisClient.KeyLike[]): Promise<number>;
+    rpush(
+      key: RedisClient.KeyLike,
+      value: RedisClient.KeyLike | number,
+      ...rest: (RedisClient.KeyLike | number)[]
+    ): Promise<number>;
 
     /**
      * Append a value to a list, only if the list exists
@@ -1899,7 +2435,7 @@ declare module "bun" {
      * @returns Promise that resolves with the length of the list after the push
      * operation, or 0 if the list doesn't exist
      */
-    rpushx(key: RedisClient.KeyLike, value: RedisClient.KeyLike): Promise<number>;
+    rpushx(key: RedisClient.KeyLike, value: RedisClient.KeyLike | number): Promise<number>;
 
     /**
      * Set the value of a key, only if the key does not exist
@@ -1908,7 +2444,7 @@ declare module "bun" {
      * @returns Promise that resolves with 1 if the key was set, 0 if the key
      * was not set
      */
-    setnx(key: RedisClient.KeyLike, value: RedisClient.KeyLike): Promise<number>;
+    setnx(key: RedisClient.KeyLike, value: RedisClient.KeyLike | number): Promise<number>;
 
     /**
      * Set key to hold the string value with expiration time in seconds
@@ -1923,7 +2459,7 @@ declare module "bun" {
      * // Key will expire after 10 seconds
      * ```
      */
-    setex(key: RedisClient.KeyLike, seconds: number, value: RedisClient.KeyLike): Promise<"OK">;
+    setex(key: RedisClient.KeyLike, seconds: number, value: RedisClient.KeyLike | number): Promise<"OK">;
 
     /**
      * Set key to hold the string value with expiration time in milliseconds
@@ -1938,7 +2474,7 @@ declare module "bun" {
      * // Key will expire after 10000 milliseconds (10 seconds)
      * ```
      */
-    psetex(key: RedisClient.KeyLike, milliseconds: number, value: RedisClient.KeyLike): Promise<"OK">;
+    psetex(key: RedisClient.KeyLike, milliseconds: number, value: RedisClient.KeyLike | number): Promise<"OK">;
 
     /**
      * Get the score associated with the given member in a sorted set
@@ -1947,7 +2483,7 @@ declare module "bun" {
      * @returns Promise that resolves with the score of the member as a number,
      * or null if the member or key doesn't exist
      */
-    zscore(key: RedisClient.KeyLike, member: string): Promise<number | null>;
+    zscore(key: RedisClient.KeyLike, member: RedisClient.KeyLike | number): Promise<number | null>;
 
     /**
      * Increment the score of a member in a sorted set
@@ -1956,7 +2492,7 @@ declare module "bun" {
      * @param member The member to increment
      * @returns Promise that resolves with the new score
      */
-    zincrby(key: RedisClient.KeyLike, increment: number, member: RedisClient.KeyLike): Promise<number>;
+    zincrby(key: RedisClient.KeyLike, increment: number, member: RedisClient.KeyLike | number): Promise<number>;
 
     /**
      * Returns the scores associated with the specified members in the sorted set
@@ -1967,15 +2503,15 @@ declare module "bun" {
      */
     zmscore(
       key: RedisClient.KeyLike,
-      member: RedisClient.KeyLike,
-      ...members: RedisClient.KeyLike[]
+      member: RedisClient.KeyLike | number,
+      ...members: (RedisClient.KeyLike | number)[]
     ): Promise<(number | null)[]>;
 
     /**
      * Add one or more members to a sorted set, or update scores if they already exist
      *
      * ZADD adds all the specified members with the specified scores to the sorted set stored at key.
-     * It is possible to specify multiple score / member pairs. If a specified member is already a
+     * You can pass multiple score/member pairs. If a specified member is already a
      * member of the sorted set, the score is updated and the element reinserted at the right position
      * to ensure the correct ordering.
      *
@@ -1983,7 +2519,7 @@ declare module "bun" {
      * If the key exists but does not hold a sorted set, an error is returned.
      *
      * The score values should be the string representation of a double precision floating point number.
-     * +inf and -inf values are valid values as well.
+     * +inf and -inf are also valid.
      *
      * Options:
      * - NX: Only add new elements. Don't update already existing elements.
@@ -1993,7 +2529,7 @@ declare module "bun" {
      * - CH: Modify the return value from the number of new elements added, to the total number of elements changed (CH is an abbreviation of changed).
      * - INCR: When this option is specified ZADD acts like ZINCRBY. Only one score-member pair can be specified in this mode.
      *
-     * Note: The GT, LT and NX options are mutually exclusive.
+     * The GT, LT and NX options are mutually exclusive.
      *
      * @param key The sorted set key
      * @param args Score-member pairs and optional flags (NX, XX, GT, LT, CH, INCR)
@@ -2017,26 +2553,22 @@ declare module "bun" {
      * await redis.zadd("myzset", "INCR", "1.5", "one");
      * ```
      */
-    zadd(key: RedisClient.KeyLike, ...args: (string | number)[]): Promise<number>;
+    zadd(key: RedisClient.KeyLike, ...args: (RedisClient.KeyLike | number)[]): Promise<number>;
 
     /**
      * Incrementally iterate sorted set elements and their scores
      *
-     * The ZSCAN command is used in order to incrementally iterate over sorted set elements and their scores.
-     * ZSCAN is a cursor based iterator. This means that at every call of the command, the server returns an
-     * updated cursor that the user needs to use as the cursor argument in the next call.
+     * ZSCAN is a cursor-based iterator: each call returns an updated cursor to
+     * pass as the cursor argument in the next call.
      *
      * An iteration starts when the cursor is set to 0, and terminates when the cursor returned by the server is 0.
      *
-     * ZSCAN and the other SCAN family commands are able to provide to the user a set of guarantees associated
-     * to full iterations:
-     * - A full iteration always retrieves all the elements that were present in the collection from the start
-     *   to the end of a full iteration. This means that if a given element is inside the collection when an
-     *   iteration is started, and is still there when an iteration terminates, then at some point ZSCAN returned it.
-     * - A full iteration never returns any element that was NOT present in the collection from the start to the
-     *   end of a full iteration. So if an element was removed before the start of an iteration, and is never
-     *   added back to the collection for all the time an iteration lasts, ZSCAN ensures that this element will
-     *   never be returned.
+     * ZSCAN and the other SCAN family commands guarantee the following for a
+     * full iteration:
+     * - An element present in the collection from the start to the end of the
+     *   iteration is returned at some point.
+     * - An element absent from the collection from the start to the end of the
+     *   iteration is never returned.
      *
      * Options:
      * - MATCH pattern: Only return elements matching the pattern (glob-style)
@@ -2071,7 +2603,22 @@ declare module "bun" {
      * const [cursor, elements] = await redis.zscan("myzset", "0", "COUNT", "100");
      * ```
      */
-    zscan(key: RedisClient.KeyLike, cursor: string | number, ...options: string[]): Promise<[string, string[]]>;
+    zscan(
+      key: RedisClient.KeyLike,
+      cursor: string | number,
+      ...options: (string | number)[]
+    ): Promise<[string, string[]]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zscan<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      cursor: string | number,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<[string, RedisClient.Data<B>[]]>;
+    zscan(
+      key: RedisClient.KeyLike,
+      cursor: string | number,
+      ...options: (string | number)[]
+    ): Promise<[string, string[]]>;
 
     /**
      * Remove one or more members from a sorted set
@@ -2080,7 +2627,11 @@ declare module "bun" {
      * @param members Additional members to remove
      * @returns Promise that resolves with the number of members removed (not including non-existing members)
      */
-    zrem(key: RedisClient.KeyLike, member: RedisClient.KeyLike, ...members: RedisClient.KeyLike[]): Promise<number>;
+    zrem(
+      key: RedisClient.KeyLike,
+      member: RedisClient.KeyLike | number,
+      ...members: (RedisClient.KeyLike | number)[]
+    ): Promise<number>;
 
     /**
      * Remove all members in a sorted set within the given lexicographical range
@@ -2172,6 +2723,14 @@ declare module "bun" {
      * @returns Promise that resolves with array of members
      */
     zrangebylex(key: RedisClient.KeyLike, min: string, max: string, ...options: (string | number)[]): Promise<string[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zrangebylex<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      min: RedisClient.KeyLike,
+      max: RedisClient.KeyLike,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<RedisClient.Data<B>[]>;
+    zrangebylex(key: RedisClient.KeyLike, min: string, max: string, ...options: (string | number)[]): Promise<string[]>;
 
     /**
      * Return members in a sorted set with scores within a given range
@@ -2205,13 +2764,13 @@ declare module "bun" {
      * @param min Minimum score
      * @param max Maximum score
      * @param withscores The "WITHSCORES" keyword to return scores along with members
-     * @returns Promise that resolves with array of [member, score, member, score, ...]
+     * @returns Promise that resolves with array of [member, score] pairs
      *
      * @example
      * ```ts
      * await redis.send("ZADD", ["myzset", "1", "one", "2", "two", "3", "three"]);
      * const result = await redis.zrangebyscore("myzset", 1, 2, "WITHSCORES");
-     * // Returns: ["one", "1", "two", "2"]
+     * // Returns: [["one", 1], ["two", 2]]
      * ```
      */
     zrangebyscore(
@@ -2249,13 +2808,35 @@ declare module "bun" {
     ): Promise<string[]>;
 
     /**
+     * Return members in a sorted set with scores within a given range, with pagination and scores
+     *
+     * @param key The sorted set key
+     * @param min Minimum score
+     * @param max Maximum score
+     * @param limit The "LIMIT" keyword
+     * @param offset The number of elements to skip
+     * @param count The maximum number of elements to return
+     * @param withscores The "WITHSCORES" keyword
+     * @returns Promise that resolves with array of [member, score] pairs
+     */
+    zrangebyscore(
+      key: RedisClient.KeyLike,
+      min: string | number,
+      max: string | number,
+      limit: "LIMIT",
+      offset: number,
+      count: number,
+      withscores: "WITHSCORES",
+    ): Promise<[string, number][]>;
+
+    /**
      * Return members in a sorted set with scores within a given range, with the score values
      *
      * @param key The sorted set key
      * @param min Minimum score
      * @param max Maximum score
      * @param options Additional options (WITHSCORES, LIMIT offset count)
-     * @returns Promise that resolves with array of members (and scores if WITHSCORES is used)
+     * @returns Promise that resolves with array of [member, score] pairs
      */
     zrangebyscore(
       key: RedisClient.KeyLike,
@@ -2272,7 +2853,7 @@ declare module "bun" {
      * @param min Minimum score
      * @param max Maximum score
      * @param options Additional options (WITHSCORES, LIMIT offset count)
-     * @returns Promise that resolves with array of members (and scores if WITHSCORES is used)
+     * @returns Promise that resolves with array of [member, score] pairs
      */
     zrangebyscore(
       key: RedisClient.KeyLike,
@@ -2294,6 +2875,38 @@ declare module "bun" {
      * @param options Additional options (WITHSCORES, LIMIT offset count)
      * @returns Promise that resolves with array of members (and scores if WITHSCORES is used)
      */
+    zrangebyscore(
+      key: RedisClient.KeyLike,
+      min: string | number,
+      max: string | number,
+      ...options: (string | number)[]
+    ): Promise<string[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zrangebyscore<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      min: string | number,
+      max: string | number,
+      withscores: "WITHSCORES",
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<[RedisClient.Data<B>, number][]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zrangebyscore<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      min: string | number,
+      max: string | number,
+      ...args: [
+        ...args: (RedisClient.KeyLike | number)[],
+        withscores: "WITHSCORES",
+        options: RedisClient.ReplyOptions<B>,
+      ]
+    ): Promise<[RedisClient.Data<B>, number][]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zrangebyscore<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      min: string | number,
+      max: string | number,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<RedisClient.Data<B>[]>;
     zrangebyscore(
       key: RedisClient.KeyLike,
       min: string | number,
@@ -2333,13 +2946,13 @@ declare module "bun" {
      * @param max Maximum score
      * @param min Minimum score
      * @param withscores The "WITHSCORES" keyword to return scores along with members
-     * @returns Promise that resolves with array of [member, score, member, score, ...]
+     * @returns Promise that resolves with array of [member, score] pairs
      *
      * @example
      * ```ts
      * await redis.send("ZADD", ["myzset", "1", "one", "2", "two", "3", "three"]);
      * const result = await redis.zrevrangebyscore("myzset", 2, 1, "WITHSCORES");
-     * // Returns: ["two", "2", "one", "1"]
+     * // Returns: [["two", 2], ["one", 1]]
      * ```
      */
     zrevrangebyscore(
@@ -2370,6 +2983,28 @@ declare module "bun" {
     ): Promise<string[]>;
 
     /**
+     * Return members in a sorted set with scores within a given range, ordered from high to low, with pagination and scores
+     *
+     * @param key The sorted set key
+     * @param max Maximum score
+     * @param min Minimum score
+     * @param limit The "LIMIT" keyword
+     * @param offset The number of elements to skip
+     * @param count The maximum number of elements to return
+     * @param withscores The "WITHSCORES" keyword
+     * @returns Promise that resolves with array of [member, score] pairs
+     */
+    zrevrangebyscore(
+      key: RedisClient.KeyLike,
+      max: string | number,
+      min: string | number,
+      limit: "LIMIT",
+      offset: number,
+      count: number,
+      withscores: "WITHSCORES",
+    ): Promise<[string, number][]>;
+
+    /**
      * Return members in a sorted set with scores within a given range, ordered from high to low, with options
      *
      * @param key The sorted set key
@@ -2378,6 +3013,38 @@ declare module "bun" {
      * @param options Additional options (WITHSCORES, LIMIT offset count)
      * @returns Promise that resolves with array of members (and scores if WITHSCORES is used)
      */
+    zrevrangebyscore(
+      key: RedisClient.KeyLike,
+      max: string | number,
+      min: string | number,
+      ...options: (string | number)[]
+    ): Promise<string[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zrevrangebyscore<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      max: string | number,
+      min: string | number,
+      withscores: "WITHSCORES",
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<[RedisClient.Data<B>, number][]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zrevrangebyscore<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      max: string | number,
+      min: string | number,
+      ...args: [
+        ...args: (RedisClient.KeyLike | number)[],
+        withscores: "WITHSCORES",
+        options: RedisClient.ReplyOptions<B>,
+      ]
+    ): Promise<[RedisClient.Data<B>, number][]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zrevrangebyscore<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      max: string | number,
+      min: string | number,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<RedisClient.Data<B>[]>;
     zrevrangebyscore(
       key: RedisClient.KeyLike,
       max: string | number,
@@ -2413,7 +3080,25 @@ declare module "bun" {
      * console.log(limited); // ["d", "c"] (first 2 members)
      * ```
      */
-    zrevrangebylex(key: RedisClient.KeyLike, max: string, min: string, ...options: string[]): Promise<string[]>;
+    zrevrangebylex(
+      key: RedisClient.KeyLike,
+      max: string,
+      min: string,
+      ...options: (string | number)[]
+    ): Promise<string[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zrevrangebylex<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      max: RedisClient.KeyLike,
+      min: RedisClient.KeyLike,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<RedisClient.Data<B>[]>;
+    zrevrangebylex(
+      key: RedisClient.KeyLike,
+      max: string,
+      min: string,
+      ...options: (string | number)[]
+    ): Promise<string[]>;
 
     /**
      * Store a range of members from a sorted set into a destination key
@@ -2442,7 +3127,7 @@ declare module "bun" {
      * console.log(count2); // 2
      *
      * // Store in reverse order with limit
-     * const count3 = await redis.zrangestore("dest3", "source", "0", "-1", "REV", "LIMIT", "0", "2");
+     * const count3 = await redis.zrangestore("dest3", "source", "3", "1", "BYSCORE", "REV", "LIMIT", "0", "2");
      * console.log(count3); // 2
      * ```
      */
@@ -2451,7 +3136,7 @@ declare module "bun" {
       source: RedisClient.KeyLike,
       start: string | number,
       stop: string | number,
-      ...options: string[]
+      ...options: (string | number)[]
     ): Promise<number>;
 
     /**
@@ -2460,7 +3145,7 @@ declare module "bun" {
      * @param member The member to find
      * @returns Promise that resolves with the rank (index) of the member, or null if the member doesn't exist
      */
-    zrank(key: RedisClient.KeyLike, member: string): Promise<number | null>;
+    zrank(key: RedisClient.KeyLike, member: RedisClient.KeyLike | number): Promise<number | null>;
 
     /**
      * Determine the index of a member in a sorted set with score
@@ -2469,7 +3154,11 @@ declare module "bun" {
      * @param withscore "WITHSCORE" to include the score
      * @returns Promise that resolves with [rank, score] or null if the member doesn't exist
      */
-    zrank(key: RedisClient.KeyLike, member: string, withscore: "WITHSCORE"): Promise<[number, number] | null>;
+    zrank(
+      key: RedisClient.KeyLike,
+      member: RedisClient.KeyLike | number,
+      withscore: "WITHSCORE",
+    ): Promise<[number, number] | null>;
 
     /**
      * Determine the index of a member in a sorted set, with scores ordered from high to low
@@ -2477,7 +3166,7 @@ declare module "bun" {
      * @param member The member to find
      * @returns Promise that resolves with the rank (index) of the member, or null if the member doesn't exist
      */
-    zrevrank(key: RedisClient.KeyLike, member: string): Promise<number | null>;
+    zrevrank(key: RedisClient.KeyLike, member: RedisClient.KeyLike | number): Promise<number | null>;
 
     /**
      * Determine the index of a member in a sorted set with score, with scores ordered from high to low
@@ -2486,7 +3175,11 @@ declare module "bun" {
      * @param withscore "WITHSCORE" to include the score
      * @returns Promise that resolves with [rank, score] or null if the member doesn't exist
      */
-    zrevrank(key: RedisClient.KeyLike, member: string, withscore: "WITHSCORE"): Promise<[number, number] | null>;
+    zrevrank(
+      key: RedisClient.KeyLike,
+      member: RedisClient.KeyLike | number,
+      withscore: "WITHSCORE",
+    ): Promise<[number, number] | null>;
 
     /**
      * Get the values of all specified keys
@@ -2495,17 +3188,20 @@ declare module "bun" {
      * keys that don't exist
      */
     mget(...keys: RedisClient.KeyLike[]): Promise<(string | null)[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    mget<B extends boolean | undefined>(
+      ...args: [...args: RedisClient.KeyLike[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<(RedisClient.Data<B> | null)[]>;
+    mget(...keys: RedisClient.KeyLike[]): Promise<(string | null)[]>;
 
     /**
      * Set multiple keys to multiple values atomically
      *
-     * Sets the given keys to their respective values. MSET replaces existing
-     * values with new values, just as regular SET. Use MSETNX if you don't want
-     * to overwrite existing values.
+     * MSET replaces existing values, just as regular SET does. Use MSETNX if
+     * you don't want to overwrite existing values.
      *
-     * MSET is atomic, so all given keys are set at once. It is not possible for
-     * clients to see that some of the keys were updated while others are
-     * unchanged.
+     * MSET is atomic: all given keys are set at once, so clients never see
+     * some of the keys updated while others are unchanged.
      *
      * @param keyValuePairs Alternating keys and values (key1, value1, key2, value2, ...)
      * @returns Promise that resolves with "OK" on success
@@ -2515,21 +3211,18 @@ declare module "bun" {
      * await redis.mset("key1", "value1", "key2", "value2");
      * ```
      */
-    mset(...keyValuePairs: RedisClient.KeyLike[]): Promise<"OK">;
+    mset(...keyValuePairs: (RedisClient.KeyLike | number)[]): Promise<"OK">;
 
     /**
      * Set multiple keys to multiple values, only if none of the keys exist
      *
-     * Sets the given keys to their respective values. MSETNX will not perform
-     * any operation at all even if just a single key already exists.
+     * MSETNX performs no operation at all if even a single key already exists.
      *
-     * Because of this semantic, MSETNX can be used in order to set different
-     * keys representing different fields of a unique logic object in a way that
-     * ensures that either all the fields or none at all are set.
+     * This lets you set several keys representing fields of a single logical
+     * object and guarantee that either all of them or none are set.
      *
-     * MSETNX is atomic, so all given keys are set at once. It is not possible
-     * for clients to see that some of the keys were updated while others are
-     * unchanged.
+     * MSETNX is atomic: all given keys are set at once, so clients never see
+     * some of the keys updated while others are unchanged.
      *
      * @param keyValuePairs Alternating keys and values (key1, value1, key2, value2, ...)
      * @returns Promise that resolves with 1 if all keys were set, 0 if no key was set
@@ -2543,7 +3236,7 @@ declare module "bun" {
      * await redis.msetnx("key1", "newvalue", "key3", "value3");
      * ```
      */
-    msetnx(...keyValuePairs: RedisClient.KeyLike[]): Promise<number>;
+    msetnx(...keyValuePairs: (RedisClient.KeyLike | number)[]): Promise<number>;
 
     /**
      * Count the number of set bits (population counting) in a string
@@ -2577,6 +3270,14 @@ declare module "bun" {
      * @returns Promise that resolves with the substring, or an empty string if the key doesn't exist
      */
     getrange(key: RedisClient.KeyLike, start: number, end: number): Promise<string>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    getrange<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      start: number,
+      end: number,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B>>;
+    getrange(key: RedisClient.KeyLike, start: number, end: number): Promise<string>;
 
     /**
      * Get a substring of the string stored at a key
@@ -2588,6 +3289,14 @@ declare module "bun" {
      * @deprecated Use {@link getrange} instead. SUBSTR is a deprecated Redis command.
      */
     substr(key: RedisClient.KeyLike, start: number, end: number): Promise<string>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    substr<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      start: number,
+      end: number,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B>>;
+    substr(key: RedisClient.KeyLike, start: number, end: number): Promise<string>;
 
     /**
      * Overwrite part of a string at key starting at the specified offset
@@ -2596,15 +3305,20 @@ declare module "bun" {
      * @param value The string value to write at the offset
      * @returns Promise that resolves with the length of the string after modification
      */
-    setrange(key: RedisClient.KeyLike, offset: number, value: RedisClient.KeyLike): Promise<number>;
+    setrange(key: RedisClient.KeyLike, offset: number, value: RedisClient.KeyLike | number): Promise<number>;
 
     /**
      * Return a serialized version of the value stored at the specified key
      * @param key The key to dump
      * @returns Promise that resolves with the serialized value, or null if the
      * key doesn't exist
+     *
+     * @example
+     * ```ts
+     * await redis.send("RESTORE", ["copy", 0, (await redis.dump("key"))!]);
+     * ```
      */
-    dump(key: RedisClient.KeyLike): Promise<string | null>;
+    dump(key: RedisClient.KeyLike): Promise<Buffer<ArrayBuffer> | null>;
 
     /**
      * Get the expiration time of a key as a UNIX timestamp in seconds
@@ -2622,6 +3336,12 @@ declare module "bun" {
      * @returns Promise that resolves with the value of the key, or null if the
      * key doesn't exist
      */
+    getdel(key: RedisClient.KeyLike): Promise<string | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    getdel<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B> | null>;
     getdel(key: RedisClient.KeyLike): Promise<string | null>;
 
     /**
@@ -2681,6 +3401,12 @@ declare module "bun" {
      * @returns Promise that resolves with the value of the key, or null if the key doesn't exist
      */
     getex(key: RedisClient.KeyLike, persist: "PERSIST"): Promise<string | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    getex<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<RedisClient.Data<B> | null>;
+    getex(key: RedisClient.KeyLike, persist: "PERSIST"): Promise<string | null>;
 
     /**
      *  Ping the server
@@ -2695,6 +3421,12 @@ declare module "bun" {
      *  @returns Promise that resolves with the message if the server is reachable, or throws an error if the server is not reachable
      */
     ping(message: RedisClient.KeyLike): Promise<string>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    ping<B extends boolean | undefined>(
+      message: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B>>;
+    ping(message: RedisClient.KeyLike): Promise<string>;
 
     /**
      * Publish a message to a Redis channel.
@@ -2702,27 +3434,34 @@ declare module "bun" {
      * @param channel The channel to publish to.
      * @param message The message to publish.
      *
-     * @returns The number of clients that received the message. Note that in a
-     * cluster this returns the total number of clients in the same node.
+     * @returns The number of clients that received the message. In a cluster,
+     * this is the total number of clients in the same node.
      */
-    publish(channel: string, message: string): Promise<number>;
+    publish(channel: string, message: RedisClient.KeyLike | ArrayBufferLike | number): Promise<number>;
+
+    /**
+     * Inspect the state of the Pub/Sub system
+     * @param subcommand CHANNELS, NUMPAT, NUMSUB, SHARDCHANNELS, SHARDNUMSUB
+     * @param args Subcommand arguments
+     * @returns Promise that resolves with the subcommand's result
+     */
+    pubsub(
+      subcommand: string,
+      ...args: RedisClient.KeyLike[] | [...args: RedisClient.KeyLike[], options: RedisClient.ReplyOptions]
+    ): Promise<any>;
 
     /**
      * Subscribe to a Redis channel.
      *
-     * Subscribing disables automatic pipelining, so all commands will be
-     * received immediately.
-     *
      * Subscribing moves the channel to a dedicated subscription state which
      * prevents most other commands from being executed until unsubscribed. Only
-     * {@link ping `.ping()`}, {@link subscribe `.subscribe()`}, and
-     * {@link unsubscribe `.unsubscribe()`} are legal to invoke in a subscribed
-     * upon channel.
+     * {@link ping `.ping()`}, {@link pubsub `.pubsub()`}, {@link subscribe `.subscribe()`},
+     * and {@link unsubscribe `.unsubscribe()`} can be called while subscribed.
      *
      * @param channel The channel to subscribe to.
      * @param listener The listener to call when a message is received on the
-     * channel. The listener will receive the message as the first argument and
-     * the channel as the second argument.
+     * channel. The listener receives the message as the first argument and
+     * the channel as the second.
      *
      * @example
      * ```ts
@@ -2736,43 +3475,32 @@ declare module "bun" {
     /**
      * Subscribe to multiple Redis channels.
      *
-     * Subscribing disables automatic pipelining, so all commands will be
-     * received immediately.
-     *
      * Subscribing moves the channels to a dedicated subscription state in which
      * only a limited set of commands can be executed.
      *
      * @param channels An array of channels to subscribe to.
      * @param listener The listener to call when a message is received on any of
-     * the subscribed channels. The listener will receive the message as the
-     * first argument and the channel as the second argument.
+     * the subscribed channels. The listener receives the message as the
+     * first argument and the channel as the second.
      */
     subscribe(channels: string[], listener: RedisClient.StringPubSubListener): Promise<number>;
 
     /**
-     * Unsubscribe from a singular Redis channel.
+     * Unsubscribe from a single Redis channel.
+     *
+     * Once all channels have been unsubscribed from, the client leaves the
+     * subscription state. For further details on the subscription state, see
+     * {@link subscribe `.subscribe()`}.
      *
      * @param channel The channel to unsubscribe from.
-     *
-     * If there are no more channels subscribed to, the client automatically
-     * re-enables pipelining if it was previously enabled.
-     *
-     * Unsubscribing moves the channel back to a normal state out of the
-     * subscription state if all channels have been unsubscribed from. For
-     * further details on the subscription state, see
-     * {@link subscribe `.subscribe()`}.
      */
     unsubscribe(channel: string): Promise<void>;
 
     /**
      * Remove a listener from a given Redis channel.
      *
-     * If there are no more channels subscribed to, the client automatically
-     * re-enables pipelining if it was previously enabled.
-     *
-     * Unsubscribing moves the channel back to a normal state out of the
-     * subscription state if all channels have been unsubscribed from. For
-     * further details on the subscription state, see
+     * Once all channels have been unsubscribed from, the client leaves the
+     * subscription state. For further details on the subscription state, see
      * {@link subscribe `.subscribe()`}.
      *
      * @param channel The channel to unsubscribe from.
@@ -2785,12 +3513,8 @@ declare module "bun" {
     /**
      * Unsubscribe from all registered Redis channels.
      *
-     * The client will automatically re-enable pipelining if it was previously
-     * enabled.
-     *
-     * Unsubscribing moves the channel back to a normal state out of the
-     * subscription state if all channels have been unsubscribed from. For
-     * further details on the subscription state, see
+     * Once all channels have been unsubscribed from, the client leaves the
+     * subscription state. For further details on the subscription state, see
      * {@link subscribe `.subscribe()`}.
      */
     unsubscribe(): Promise<void>;
@@ -2798,23 +3522,19 @@ declare module "bun" {
     /**
      * Unsubscribe from multiple Redis channels.
      *
-     * @param channels An array of channels to unsubscribe from.
-     *
-     * If there are no more channels subscribed to, the client automatically
-     * re-enables pipelining if it was previously enabled.
-     *
-     * Unsubscribing moves the channel back to a normal state out of the
-     * subscription state if all channels have been unsubscribed from. For
-     * further details on the subscription state, see
+     * Once all channels have been unsubscribed from, the client leaves the
+     * subscription state. For further details on the subscription state, see
      * {@link subscribe `.subscribe()`}.
+     *
+     * @param channels An array of channels to unsubscribe from.
      */
     unsubscribe(channels: string[]): Promise<void>;
 
     /**
-     * @brief Create a new RedisClient instance with the same configuration as
-     *        the current instance.
+     * Create a new RedisClient instance with the same configuration as the
+     * current instance.
      *
-     * This will open up a new connection to the Redis server.
+     * Opens a new connection to the Redis server, on the database of the URL.
      */
     duplicate(): Promise<RedisClient>;
 
@@ -2861,11 +3581,9 @@ declare module "bun" {
     /**
      * Asynchronously delete one or more keys
      *
-     * This command is very similar to DEL: it removes the specified keys.
-     * Just like DEL a key is ignored if it does not exist. However, the
-     * command performs the actual memory reclaiming in a different thread, so
-     * it is not blocking, while DEL is. This is particularly useful when
-     * deleting large values or large numbers of keys.
+     * Like DEL, UNLINK removes the specified keys and ignores keys that don't
+     * exist. Unlike DEL, it reclaims the memory in a different thread, so it
+     * does not block. Use it when deleting large values or many keys.
      *
      * @param keys The keys to delete
      * @returns Promise that resolves with the number of keys that were unlinked
@@ -2883,8 +3601,7 @@ declare module "bun" {
     /**
      * Alters the last access time of one or more keys
      *
-     * A key is ignored if it does not exist. The command returns the number
-     * of keys that were touched.
+     * A key is ignored if it does not exist.
      *
      * This command is useful in conjunction with maxmemory-policy
      * allkeys-lru / volatile-lru to change the last access time of keys for
@@ -2906,8 +3623,8 @@ declare module "bun" {
     /**
      * Rename a key to a new key
      *
-     * Renames key to newkey. If newkey already exists, it is overwritten. If
-     * key does not exist, an error is returned.
+     * If newkey already exists, it is overwritten. If key does not exist, an
+     * error is returned.
      *
      * @param key The key to rename
      * @param newkey The new key name
@@ -2926,8 +3643,7 @@ declare module "bun" {
     /**
      * Rename a key to a new key only if the new key does not exist
      *
-     * Renames key to newkey only if newkey does not yet exist. If key does not
-     * exist, an error is returned.
+     * If key does not exist, an error is returned.
      *
      * @param key The key to rename
      * @param newkey The new key name
@@ -2955,7 +3671,7 @@ declare module "bun" {
      * await redis.send("ZADD", ["zset1", "1", "one", "2", "two", "3", "three"]);
      * await redis.send("ZADD", ["zset2", "1", "one", "2", "two"]);
      * const diff = await redis.zdiff(2, "zset1", "zset2", "WITHSCORES");
-     * console.log(diff); // ["three", "3"]
+     * console.log(diff); // [["three", 3]]
      * ```
      */
     zdiff(
@@ -2982,6 +3698,17 @@ declare module "bun" {
      * console.log(diff); // ["three"]
      * ```
      */
+    zdiff(numkeys: number, ...keys: RedisClient.KeyLike[]): Promise<string[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zdiff<B extends boolean | undefined>(
+      numkeys: number,
+      ...args: [...args: RedisClient.KeyLike[], withscores: "WITHSCORES", options: RedisClient.ReplyOptions<B>]
+    ): Promise<[RedisClient.Data<B>, number][]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zdiff<B extends boolean | undefined>(
+      numkeys: number,
+      ...args: [...args: RedisClient.KeyLike[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<RedisClient.Data<B>[]>;
     zdiff(numkeys: number, ...keys: RedisClient.KeyLike[]): Promise<string[]>;
 
     /**
@@ -3035,15 +3762,15 @@ declare module "bun" {
      *
      * // With scores (sum by default)
      * const result2 = await redis.zinter(2, "zset1", "zset2", "WITHSCORES");
-     * // Returns: ["b", "3", "c", "5"] (b: 2+1=3, c: 3+2=5)
+     * // Returns: [["b", 3], ["c", 5]] (b: 2+1=3, c: 3+2=5)
      *
      * // With weights
      * const result3 = await redis.zinter(2, "zset1", "zset2", "WEIGHTS", "2", "3", "WITHSCORES");
-     * // Returns: ["b", "7", "c", "12"] (b: 2*2+1*3=7, c: 3*2+2*3=12)
+     * // Returns: [["b", 7], ["c", 12]] (b: 2*2+1*3=7, c: 3*2+2*3=12)
      *
      * // With MIN aggregation
      * const result4 = await redis.zinter(2, "zset1", "zset2", "AGGREGATE", "MIN", "WITHSCORES");
-     * // Returns: ["b", "1", "c", "2"] (minimum scores)
+     * // Returns: [["b", 1], ["c", 2]] (minimum scores)
      * ```
      */
     zinter(
@@ -3080,17 +3807,32 @@ declare module "bun" {
      *
      * // With scores (sum by default)
      * const result2 = await redis.zinter(2, "zset1", "zset2", "WITHSCORES");
-     * // Returns: ["b", "3", "c", "5"] (b: 2+1=3, c: 3+2=5)
+     * // Returns: [["b", 3], ["c", 5]] (b: 2+1=3, c: 3+2=5)
      *
      * // With weights
      * const result3 = await redis.zinter(2, "zset1", "zset2", "WEIGHTS", "2", "3", "WITHSCORES");
-     * // Returns: ["b", "7", "c", "12"] (b: 2*2+1*3=7, c: 3*2+2*3=12)
+     * // Returns: [["b", 7], ["c", 12]] (b: 2*2+1*3=7, c: 3*2+2*3=12)
      *
      * // With MIN aggregation
      * const result4 = await redis.zinter(2, "zset1", "zset2", "AGGREGATE", "MIN", "WITHSCORES");
-     * // Returns: ["b", "1", "c", "2"] (minimum scores)
+     * // Returns: [["b", 1], ["c", 2]] (minimum scores)
      * ```
      */
+    zinter(numkeys: number, ...args: (string | number)[]): Promise<string[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zinter<B extends boolean | undefined>(
+      numkeys: number,
+      ...args: [
+        ...args: (RedisClient.KeyLike | number)[],
+        withscores: "WITHSCORES",
+        options: RedisClient.ReplyOptions<B>,
+      ]
+    ): Promise<[RedisClient.Data<B>, number][]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zinter<B extends boolean | undefined>(
+      numkeys: number,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<RedisClient.Data<B>[]>;
     zinter(numkeys: number, ...args: (string | number)[]): Promise<string[]>;
 
     /**
@@ -3173,8 +3915,7 @@ declare module "bun" {
     /**
      * Compute the union of multiple sorted sets
      *
-     * Returns the union of the sorted sets given by the specified keys.
-     * For every element that appears in at least one of the input sorted sets, the output will contain that element.
+     * For every element that appears in at least one of the input sorted sets, the output contains that element.
      *
      * Options:
      * - WEIGHTS: Multiply the score of each member in the corresponding sorted set by the given weight before aggregation
@@ -3193,11 +3934,11 @@ declare module "bun" {
      *
      * // Basic union
      * const members1 = await redis.zunion(2, "zset1", "zset2");
-     * // Returns: ["a", "b", "c", "d"]
+     * // Returns: ["a", "b", "d", "c"]
      *
      * // With weights
      * const members2 = await redis.zunion(2, "zset1", "zset2", "WEIGHTS", "2", "3");
-     * // Returns: ["a", "b", "c", "d"] with calculated scores
+     * // Returns: ["a", "b", "d", "c"] with calculated scores
      *
      * // With MIN aggregation
      * const members3 = await redis.zunion(2, "zset1", "zset2", "AGGREGATE", "MIN");
@@ -3205,7 +3946,7 @@ declare module "bun" {
      *
      * // With scores
      * const withScores = await redis.zunion(2, "zset1", "zset2", "WITHSCORES");
-     * // Returns: ["a", "1", "b", "2", "c", "3", "d", "6"] (alternating member and score)
+     * // Returns: [["a", 1], ["b", 6], ["d", 6], ["c", 8]]
      * ```
      */
     zunion(
@@ -3216,8 +3957,7 @@ declare module "bun" {
     /**
      * Compute the union of multiple sorted sets
      *
-     * Returns the union of the sorted sets given by the specified keys.
-     * For every element that appears in at least one of the input sorted sets, the output will contain that element.
+     * For every element that appears in at least one of the input sorted sets, the output contains that element.
      *
      * Options:
      * - WEIGHTS: Multiply the score of each member in the corresponding sorted set by the given weight before aggregation
@@ -3236,11 +3976,11 @@ declare module "bun" {
      *
      * // Basic union
      * const members1 = await redis.zunion(2, "zset1", "zset2");
-     * // Returns: ["a", "b", "c", "d"]
+     * // Returns: ["a", "b", "d", "c"]
      *
      * // With weights
      * const members2 = await redis.zunion(2, "zset1", "zset2", "WEIGHTS", "2", "3");
-     * // Returns: ["a", "b", "c", "d"] with calculated scores
+     * // Returns: ["a", "b", "d", "c"] with calculated scores
      *
      * // With MIN aggregation
      * const members3 = await redis.zunion(2, "zset1", "zset2", "AGGREGATE", "MIN");
@@ -3248,9 +3988,24 @@ declare module "bun" {
      *
      * // With scores
      * const withScores = await redis.zunion(2, "zset1", "zset2", "WITHSCORES");
-     * // Returns: ["a", "1", "b", "2", "c", "3", "d", "6"] (alternating member and score)
+     * // Returns: [["a", 1], ["b", 6], ["d", 6], ["c", 8]]
      * ```
      */
+    zunion(numkeys: number, ...args: (string | number)[]): Promise<string[]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zunion<B extends boolean | undefined>(
+      numkeys: number,
+      ...args: [
+        ...args: (RedisClient.KeyLike | number)[],
+        withscores: "WITHSCORES",
+        options: RedisClient.ReplyOptions<B>,
+      ]
+    ): Promise<[RedisClient.Data<B>, number][]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zunion<B extends boolean | undefined>(
+      numkeys: number,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<RedisClient.Data<B>[]>;
     zunion(numkeys: number, ...args: (string | number)[]): Promise<string[]>;
 
     /**
@@ -3313,6 +4068,12 @@ declare module "bun" {
      * ```
      */
     zmpop(numkeys: number, ...args: (string | number)[]): Promise<[string, [string, number][]] | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    zmpop<B extends boolean | undefined>(
+      numkeys: number,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<[RedisClient.Data<B>, [RedisClient.Data<B>, number][]] | null>;
+    zmpop(numkeys: number, ...args: (string | number)[]): Promise<[string, [string, number][]] | null>;
 
     /**
      * Blocking version of ZMPOP. Blocks until a member is available or timeout expires.
@@ -3337,16 +4098,796 @@ declare module "bun" {
       numkeys: number,
       ...args: (string | number)[]
     ): Promise<[string, [string, number][]] | null>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    bzmpop<B extends boolean | undefined>(
+      timeout: number,
+      numkeys: number,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<[RedisClient.Data<B>, [RedisClient.Data<B>, number][]] | null>;
+    bzmpop(
+      timeout: number,
+      numkeys: number,
+      ...args: (string | number)[]
+    ): Promise<[string, [string, number][]] | null>;
+
+    /**
+     * Perform a bitwise NOT on a key and store the result in the destination key
+     * @param operation The bitwise operation (NOT takes exactly one source key)
+     * @param destkey The destination key to store the result
+     * @param key The source key
+     * @returns Promise that resolves with the size of the string stored in the destination key
+     *
+     * @example
+     * ```ts
+     * await redis.set("key1", "foobar");
+     * await redis.bitop("NOT", "dest", "key1");
+     * ```
+     */
+    bitop(operation: "NOT" | "not", destkey: RedisClient.KeyLike, key: RedisClient.KeyLike): Promise<number>;
+    /**
+     * Perform a bitwise operation between multiple keys and store the result in the destination key
+     * @param operation The bitwise operation to perform: AND, OR, XOR, or (Redis 8.2+) DIFF, DIFF1, ANDOR, ONE
+     * @param destkey The destination key to store the result
+     * @param key The first source key
+     * @param moreKeys Additional source keys
+     * @returns Promise that resolves with the size of the string stored in the destination key
+     *
+     * @example
+     * ```ts
+     * await redis.set("key1", "foobar");
+     * await redis.set("key2", "abcdef");
+     * await redis.bitop("AND", "dest", "key1", "key2");
+     * ```
+     */
+    bitop(
+      operation:
+        | "AND"
+        | "OR"
+        | "XOR"
+        | "DIFF"
+        | "DIFF1"
+        | "ANDOR"
+        | "ONE"
+        | "and"
+        | "or"
+        | "xor"
+        | "diff"
+        | "diff1"
+        | "andor"
+        | "one",
+      destkey: RedisClient.KeyLike,
+      key: RedisClient.KeyLike,
+      ...moreKeys: RedisClient.KeyLike[]
+    ): Promise<number>;
+
+    /**
+     * Find the position of the first bit set to 1 or 0 in a string
+     * @param key The key to search
+     * @param bit The bit value to search for (0 or 1)
+     * @param options Optional start, end, and index unit (BYTE or BIT)
+     * @returns Promise that resolves with the position of the first bit, or -1 if not found
+     *
+     * @example
+     * ```ts
+     * await redis.set("mykey", Buffer.from([0xff, 0xf0, 0x00]));
+     * await redis.bitpos("mykey", 0); // 12
+     * await redis.bitpos("mykey", 1, 2); // -1
+     * ```
+     */
+    bitpos(key: RedisClient.KeyLike, bit: 0 | 1, ...options: (string | number)[]): Promise<number>;
+
+    /**
+     * Perform arbitrary bitfield integer operations on strings
+     * @param key The key to operate on
+     * @param operations GET, SET, INCRBY, and OVERFLOW subcommands
+     * @returns Promise that resolves with an array of results, one per subcommand
+     *
+     * @example
+     * ```ts
+     * await redis.bitfield("mykey", "SET", "u8", 0, 255, "GET", "u8", 0);
+     * // [0, 255]
+     * ```
+     */
+    bitfield(key: RedisClient.KeyLike, ...operations: (string | number)[]): Promise<(number | null)[]>;
+
+    /**
+     * Return the approximated cardinality of the set(s) observed by the HyperLogLog at key(s)
+     * @param key The first HyperLogLog key
+     * @param moreKeys Additional HyperLogLog keys (union cardinality)
+     * @returns Promise that resolves with the approximated number of unique elements
+     *
+     * @example
+     * ```ts
+     * await redis.pfadd("hll", "a");
+     * await redis.pfadd("hll", "b");
+     * await redis.pfcount("hll"); // 2
+     * ```
+     */
+    pfcount(key: RedisClient.KeyLike, ...moreKeys: RedisClient.KeyLike[]): Promise<number>;
+
+    /**
+     * Merge multiple HyperLogLog values into a single one
+     * @param destkey The destination key
+     * @param sourcekeys The source HyperLogLog keys
+     * @returns Promise that resolves with "OK"
+     *
+     * @example
+     * ```ts
+     * await redis.pfadd("hll1", "a");
+     * await redis.pfadd("hll2", "b");
+     * await redis.pfmerge("merged", "hll1", "hll2");
+     * await redis.pfcount("merged"); // 2
+     * ```
+     */
+    pfmerge(destkey: RedisClient.KeyLike, ...sourcekeys: RedisClient.KeyLike[]): Promise<"OK">;
+
+    /**
+     * Add one or more geospatial items to the specified key
+     * @param key The key of the geo set
+     * @param args Longitude, latitude, member triples (optionally preceded by NX/XX/CH)
+     * @returns Promise that resolves with the number of elements added
+     *
+     * @example
+     * ```ts
+     * await redis.geoadd("Sicily", 13.361389, 38.115556, "Palermo");
+     * await redis.geoadd("Sicily", 15.087269, 37.502669, "Catania");
+     * ```
+     */
+    geoadd(key: RedisClient.KeyLike, ...args: (RedisClient.KeyLike | number)[]): Promise<number>;
+
+    /**
+     * Return the distance in meters between two members in the geospatial index
+     * @param key The key of the geo set
+     * @param member1 The first member
+     * @param member2 The second member
+     * @returns Promise that resolves with the distance as a string, or null if one or both members are missing
+     *
+     * @example
+     * ```ts
+     * await redis.geodist("Sicily", "Palermo", "Catania"); // "166274.1516"
+     * ```
+     */
+    geodist(
+      key: RedisClient.KeyLike,
+      member1: RedisClient.KeyLike | number,
+      member2: RedisClient.KeyLike | number,
+    ): Promise<string | null>;
+    /**
+     * Return the distance between two members in the geospatial index
+     * @param key The key of the geo set
+     * @param member1 The first member
+     * @param member2 The second member
+     * @param unit The unit of the returned distance (m, km, mi, ft)
+     * @returns Promise that resolves with the distance as a string, or null if one or both members are missing
+     *
+     * @example
+     * ```ts
+     * await redis.geodist("Sicily", "Palermo", "Catania", "km"); // "166.2742"
+     * ```
+     */
+    geodist(
+      key: RedisClient.KeyLike,
+      member1: RedisClient.KeyLike | number,
+      member2: RedisClient.KeyLike | number,
+      unit: "m" | "km" | "mi" | "ft" | "M" | "KM" | "MI" | "FT",
+    ): Promise<string | null>;
+
+    /**
+     * Return valid Geohash strings representing the position of members
+     * @param key The key of the geo set
+     * @param members The members to get hashes for
+     * @returns Promise that resolves with an array of geohash strings
+     *
+     * @example
+     * ```ts
+     * await redis.geohash("Sicily", "Palermo", "Catania");
+     * // ["sqc8b49rny0", "sqdtr74hyu0"]
+     * ```
+     */
+    geohash(key: RedisClient.KeyLike, ...members: (RedisClient.KeyLike | number)[]): Promise<(string | null)[]>;
+
+    /**
+     * Return the longitude/latitude of members of a geospatial index
+     * @param key The key of the geo set
+     * @param members The members to get positions for
+     * @returns Promise that resolves with an array of [longitude, latitude] pairs
+     *
+     * @example
+     * ```ts
+     * await redis.geopos("Sicily", "Palermo");
+     * // [[13.36138933897018433, 38.11555639549629859]]
+     * ```
+     */
+    geopos(
+      key: RedisClient.KeyLike,
+      ...members: (RedisClient.KeyLike | number)[]
+    ): Promise<([number, number] | null)[]>;
+
+    /**
+     * Query a geospatial index for members inside an area of a box or circle
+     * @param key The key of the geo set
+     * @param args FROMMEMBER/FROMLONLAT, BYRADIUS/BYBOX, and optional modifiers
+     * @returns Promise that resolves with matching members (and optional coordinates/distances/hashes)
+     *
+     * @example
+     * ```ts
+     * await redis.geosearch("Sicily", "FROMLONLAT", 15, 37, "BYRADIUS", 200, "km", "ASC");
+     * // ["Catania", "Palermo"]
+     * ```
+     */
+    geosearch(
+      key: RedisClient.KeyLike,
+      ...args:
+        | (RedisClient.KeyLike | number)[]
+        | [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions]
+    ): Promise<unknown[]>;
+
+    /**
+     * Query a geospatial index and store the result in a destination key
+     * @param destination The destination key
+     * @param source The source geo set key
+     * @param args FROMMEMBER/FROMLONLAT, BYRADIUS/BYBOX, and optional modifiers
+     * @returns Promise that resolves with the number of elements in the resulting set
+     */
+    geosearchstore(
+      destination: RedisClient.KeyLike,
+      source: RedisClient.KeyLike,
+      ...args: (RedisClient.KeyLike | number)[]
+    ): Promise<number>;
+
+    /**
+     * Execute a Lua script server side
+     * @param script The Lua script source
+     * @param numkeys The number of keys in the keys array
+     * @param keysAndArgs The keys followed by additional arguments
+     * @returns Promise that resolves with the script's return value
+     *
+     * @example
+     * ```ts
+     * await redis.eval("return ARGV[1]", 0, "hello"); // "hello"
+     * await redis.eval("return redis.call('GET', KEYS[1])", 1, "mykey");
+     * ```
+     *
+     * The reply is converted the same way as for `send`.
+     */
+    eval(
+      script: string,
+      numkeys: number,
+      ...keysAndArgs:
+        | (RedisClient.KeyLike | number)[]
+        | [...keysAndArgs: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions]
+    ): Promise<any>;
+
+    /**
+     * Execute a Lua script server side using the script's SHA1 digest
+     * @param sha1 The SHA1 digest of the script (from SCRIPT LOAD)
+     * @param numkeys The number of keys in the keys array
+     * @param keysAndArgs The keys followed by additional arguments
+     * @returns Promise that resolves with the script's return value
+     *
+     * @example
+     * ```ts
+     * const sha = await redis.script("LOAD", "return ARGV[1]");
+     * await redis.evalsha(sha, 0, "hello"); // "hello"
+     * ```
+     *
+     * The reply is converted the same way as for `send`.
+     */
+    evalsha(
+      sha1: string,
+      numkeys: number,
+      ...keysAndArgs:
+        | (RedisClient.KeyLike | number)[]
+        | [...keysAndArgs: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions]
+    ): Promise<any>;
+
+    /**
+     * Manage the Lua script cache
+     * @param args Subcommand and its arguments (LOAD, EXISTS, FLUSH, KILL)
+     * @returns Promise that resolves with the subcommand's result
+     *
+     * @example
+     * ```ts
+     * const sha = await redis.script("LOAD", "return ARGV[1]");
+     * await redis.script("EXISTS", sha); // [1]
+     * await redis.script("FLUSH");
+     * ```
+     */
+    script(...args: string[] | [...args: string[], options: RedisClient.ReplyOptions]): Promise<any>;
+
+    /**
+     * Invoke a function from a loaded library
+     * @param name The fully-qualified function name
+     * @param numkeys The number of keys
+     * @param keysAndArgs The keys followed by additional arguments
+     * @returns Promise that resolves with the function's return value
+     *
+     * The reply is converted the same way as for `send`.
+     */
+    fcall(
+      name: string,
+      numkeys: number,
+      ...keysAndArgs:
+        | (RedisClient.KeyLike | number)[]
+        | [...keysAndArgs: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions]
+    ): Promise<any>;
+
+    /**
+     * Manage Redis functions (libraries of Lua functions)
+     * @param args Subcommand and its arguments (LOAD, DELETE, LIST, DUMP, FLUSH, etc.)
+     * @returns Promise that resolves with the subcommand's result
+     *
+     * @example
+     * ```ts
+     * await redis.function("LOAD", "#!lua name=mylib\nredis.register_function('myfunc', function() return 1 end)");
+     * await redis.fcall("myfunc", 0); // 1
+     * await redis.function("DELETE", "mylib");
+     * ```
+     */
+    function(
+      ...args: RedisClient.KeyLike[] | [...args: RedisClient.KeyLike[], options: RedisClient.ReplyOptions]
+    ): Promise<any>;
+
+    /**
+     * Return the number of keys in the currently-selected database
+     * @returns Promise that resolves with the number of keys
+     */
+    dbsize(): Promise<number>;
+
+    /**
+     * Remove all keys from the current database, using the server's configured flush mode
+     * @returns Promise that resolves with "OK"
+     */
+    flushdb(): Promise<"OK">;
+    /**
+     * Remove all keys from the current database
+     * @param mode Whether to flush asynchronously (ASYNC) or synchronously (SYNC)
+     * @returns Promise that resolves with "OK"
+     */
+    flushdb(mode: "ASYNC" | "SYNC" | "async" | "sync"): Promise<"OK">;
+
+    /**
+     * Remove all keys from all databases, using the server's configured flush mode
+     * @returns Promise that resolves with "OK"
+     */
+    flushall(): Promise<"OK">;
+    /**
+     * Remove all keys from all databases
+     * @param mode Whether to flush asynchronously (ASYNC) or synchronously (SYNC)
+     * @returns Promise that resolves with "OK"
+     */
+    flushall(mode: "ASYNC" | "SYNC" | "async" | "sync"): Promise<"OK">;
+
+    /**
+     * Get information and statistics about the server
+     * @param sections Optional section name(s) to filter the output
+     * @returns Promise that resolves with the info string
+     *
+     * @example
+     * ```ts
+     * const info = await redis.info("server");
+     * ```
+     */
+    info(...sections: string[]): Promise<string>;
+
+    /**
+     * Return the server time
+     * @returns Promise that resolves with [unixTimeSeconds, microseconds] as strings
+     */
+    time(): Promise<[string, string]>;
+
+    /**
+     * Echo the given string
+     * @param message The message to echo
+     * @returns Promise that resolves with the same message
+     */
+    echo(message: string): Promise<string>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    echo<B extends boolean | undefined>(
+      message: RedisClient.KeyLike,
+      options: RedisClient.ReplyOptions<B>,
+    ): Promise<RedisClient.Data<B>>;
+    echo(message: string): Promise<string>;
+
+    /**
+     * Get the Unix timestamp of the last successful save to disk
+     * @returns Promise that resolves with the timestamp
+     */
+    lastsave(): Promise<number>;
+
+    /**
+     * Manage client connections
+     * @param args Subcommand and its arguments (ID, GETNAME, SETNAME, LIST, KILL, etc.)
+     * @returns Promise that resolves with the subcommand's result
+     *
+     * @example
+     * ```ts
+     * await redis.client("SETNAME", "myconnection");
+     * const name = await redis.client("GETNAME"); // "myconnection"
+     * ```
+     */
+    client(
+      ...args: (string | number)[] | [...args: (string | number)[], options: RedisClient.ReplyOptions]
+    ): Promise<any>;
+
+    /**
+     * Get or set server configuration parameters
+     * @param args Subcommand and its arguments (GET, SET, REWRITE, RESETSTAT)
+     * @returns Promise that resolves with the subcommand's result
+     *
+     * @example
+     * ```ts
+     * await redis.config("GET", "maxmemory");
+     * ```
+     */
+    config(
+      ...args: (string | number)[] | [...args: (string | number)[], options: RedisClient.ReplyOptions]
+    ): Promise<any>;
+
+    /**
+     * Run a debugging command. Most subcommands are intended for internal use.
+     * @param args Subcommand and its arguments
+     * @returns Promise that resolves with the subcommand's result
+     */
+    debug(...args: (string | number)[]): Promise<any>;
+
+    /**
+     * Get details about all Redis commands or specific commands
+     * @param args Optional subcommand and arguments (COUNT, DOCS, INFO, LIST, GETKEYS, etc.)
+     * @returns Promise that resolves with command information
+     *
+     * @example
+     * ```ts
+     * const count = await redis.command("COUNT");
+     * ```
+     */
+    command(
+      ...args: (string | number)[] | [...args: (string | number)[], options: RedisClient.ReplyOptions]
+    ): Promise<any>;
+
+    /**
+     * Inspect the internals of Redis objects
+     * @param subcommand The subcommand (ENCODING, FREQ, IDLETIME, REFCOUNT, HELP)
+     * @param args The key to inspect (and any subcommand-specific arguments)
+     * @returns Promise that resolves with the subcommand's result
+     *
+     * @example
+     * ```ts
+     * await redis.set("mykey", "hello");
+     * await redis.object("ENCODING", "mykey"); // "embstr"
+     * ```
+     */
+    object(subcommand: string, ...args: RedisClient.KeyLike[]): Promise<any>;
+
+    /**
+     * Sort the elements in a list, set or sorted set
+     * @param key The key to sort
+     * @param args Optional BY, LIMIT, GET, ASC/DESC, ALPHA, STORE modifiers
+     * @returns Promise that resolves with the sorted elements (`null` for a GET pattern whose key is missing), or the count if STORE is used
+     *
+     * @example
+     * ```ts
+     * await redis.rpush("mylist", "3", "1", "2");
+     * await redis.sort("mylist"); // ["1", "2", "3"]
+     * await redis.sort("mylist", "DESC"); // ["3", "2", "1"]
+     * await redis.sort("mylist", "GET", "missing:*"); // [null, null, null]
+     * ```
+     */
+    sort(key: RedisClient.KeyLike, ...args: (string | number)[]): Promise<(string | null)[] | number>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    sort<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<(RedisClient.Data<B> | null)[] | number>;
+    sort(key: RedisClient.KeyLike, ...args: (string | number)[]): Promise<(string | null)[] | number>;
+
+    /**
+     * Block until all write commands are acknowledged by at least the specified number of replicas
+     * @param numreplicas The number of replicas to wait for
+     * @param timeout The timeout in milliseconds (0 = wait forever)
+     * @returns Promise that resolves with the number of replicas that acknowledged the writes
+     */
+    wait(numreplicas: number, timeout: number): Promise<number>;
+
+    /**
+     * Find the longest common subsequence between two string values
+     * @param key1 The first key
+     * @param key2 The second key
+     * @param options Optional LEN, IDX, MINMATCHLEN, WITHMATCHLEN modifiers
+     * @returns Promise that resolves with the LCS (string), its length (number), or match details
+     *
+     * @example
+     * ```ts
+     * await redis.set("key1", "ohmytext");
+     * await redis.set("key2", "mynewtext");
+     * await redis.lcs("key1", "key2"); // "mytext"
+     * await redis.lcs("key1", "key2", "LEN"); // 6
+     * ```
+     */
+    lcs(
+      key1: RedisClient.KeyLike,
+      key2: RedisClient.KeyLike,
+      ...options: (string | number)[] | [...options: (string | number)[], options: RedisClient.ReplyOptions]
+    ): Promise<any>;
+
+    /**
+     * Append a new entry to a stream
+     * @param key The stream key
+     * @param args Optional NOMKSTREAM/MAXLEN/MINID, the entry ID (use "*" for auto-generate), and field-value pairs
+     * @returns Promise that resolves with the ID of the added entry
+     *
+     * @example
+     * ```ts
+     * const id = await redis.xadd("mystream", "*", "field1", "value1", "field2", "value2");
+     * ```
+     */
+    xadd(key: RedisClient.KeyLike, ...args: (RedisClient.KeyLike | number)[]): Promise<string | null>;
+
+    /**
+     * Get the number of entries in a stream
+     * @param key The stream key
+     * @returns Promise that resolves with the number of entries
+     */
+    xlen(key: RedisClient.KeyLike): Promise<number>;
+
+    /**
+     * Get a range of entries from a stream
+     * @param key The stream key
+     * @param start The start ID (use "-" for the minimum ID)
+     * @param end The end ID (use "+" for the maximum ID)
+     * @param options Optional COUNT modifier
+     * @returns Promise that resolves with an array of [id, [field, value, ...]] entries
+     *
+     * @example
+     * ```ts
+     * await redis.xrange("mystream", "-", "+");
+     * await redis.xrange("mystream", "-", "+", "COUNT", 10);
+     * ```
+     */
+    xrange(
+      key: RedisClient.KeyLike,
+      start: string,
+      end: string,
+      ...options: (string | number)[]
+    ): Promise<[string, string[]][]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    xrange<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      start: RedisClient.KeyLike,
+      end: RedisClient.KeyLike,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<[RedisClient.Data<B>, RedisClient.Data<B>[]][]>;
+    xrange(
+      key: RedisClient.KeyLike,
+      start: string,
+      end: string,
+      ...options: (string | number)[]
+    ): Promise<[string, string[]][]>;
+
+    /**
+     * Get a range of entries from a stream in reverse order
+     * @param key The stream key
+     * @param end The end ID (use "+" for the maximum ID)
+     * @param start The start ID (use "-" for the minimum ID)
+     * @param options Optional COUNT modifier
+     * @returns Promise that resolves with an array of [id, [field, value, ...]] entries
+     */
+    xrevrange(
+      key: RedisClient.KeyLike,
+      end: string,
+      start: string,
+      ...options: (string | number)[]
+    ): Promise<[string, string[]][]>;
+    /** With {@link RedisClient.ReplyOptions}. */
+    xrevrange<B extends boolean | undefined>(
+      key: RedisClient.KeyLike,
+      end: RedisClient.KeyLike,
+      start: RedisClient.KeyLike,
+      ...args: [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions<B>]
+    ): Promise<[RedisClient.Data<B>, RedisClient.Data<B>[]][]>;
+    xrevrange(
+      key: RedisClient.KeyLike,
+      end: string,
+      start: string,
+      ...options: (string | number)[]
+    ): Promise<[string, string[]][]>;
+
+    /**
+     * Read entries from one or more streams
+     * @param args COUNT/BLOCK options, STREAMS keyword, stream keys, and starting IDs
+     * @returns Promise that resolves with stream entries, or null if BLOCK timed out
+     *
+     * @example
+     * ```ts
+     * await redis.xread("COUNT", 2, "STREAMS", "mystream", "0");
+     * ```
+     */
+    xread(
+      ...args:
+        | (RedisClient.KeyLike | number)[]
+        | [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions]
+    ): Promise<any>;
+
+    /**
+     * Read entries from one or more streams using a consumer group
+     * @param args GROUP groupname consumername, optional COUNT/BLOCK/NOACK, STREAMS keyword, keys, and IDs
+     * @returns Promise that resolves with stream entries, or null if BLOCK timed out
+     *
+     * @example
+     * ```ts
+     * await redis.xreadgroup("GROUP", "mygroup", "consumer1", "COUNT", 10, "STREAMS", "mystream", ">");
+     * ```
+     */
+    xreadgroup(
+      ...args:
+        | (RedisClient.KeyLike | number)[]
+        | [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions]
+    ): Promise<any>;
+
+    /**
+     * Delete one or more entries from a stream
+     * @param key The stream key
+     * @param id The first entry ID to delete
+     * @param moreIds Additional entry IDs to delete
+     * @returns Promise that resolves with the number of entries actually deleted
+     */
+    xdel(key: RedisClient.KeyLike, id: RedisClient.KeyLike, ...moreIds: RedisClient.KeyLike[]): Promise<number>;
+
+    /**
+     * Trim a stream to a given size or minimum ID
+     * @param key The stream key
+     * @param strategy MAXLEN (trim by length) or MINID (trim by minimum ID)
+     * @param threshold The threshold value, or "~"/"=" followed by the threshold in `options`
+     * @param options Optional ~/= operator (as the threshold), actual threshold, and LIMIT count
+     * @returns Promise that resolves with the number of entries deleted
+     *
+     * @example
+     * ```ts
+     * await redis.xtrim("mystream", "MAXLEN", 1000);
+     * await redis.xtrim("mystream", "MAXLEN", "~", 1000);
+     * ```
+     */
+    xtrim(
+      key: RedisClient.KeyLike,
+      strategy: "MAXLEN" | "MINID" | "maxlen" | "minid",
+      threshold: RedisClient.KeyLike | number,
+      ...options: (RedisClient.KeyLike | number)[]
+    ): Promise<number>;
+
+    /**
+     * Acknowledge one or more messages as processed for a consumer group
+     * @param key The stream key
+     * @param group The consumer group name
+     * @param id The first message ID to acknowledge
+     * @param moreIds Additional message IDs to acknowledge
+     * @returns Promise that resolves with the number of messages successfully acknowledged
+     */
+    xack(
+      key: RedisClient.KeyLike,
+      group: string,
+      id: RedisClient.KeyLike,
+      ...moreIds: RedisClient.KeyLike[]
+    ): Promise<number>;
+
+    /**
+     * Change the ownership of pending messages in a consumer group
+     * @param key The stream key
+     * @param group The consumer group name
+     * @param consumer The consumer that will claim the messages
+     * @param minIdleTime Claim only messages idle for at least this many milliseconds
+     * @param id The first message ID to claim
+     * @param rest Additional message IDs and optional IDLE/TIME/RETRYCOUNT/FORCE/JUSTID modifiers
+     * @returns Promise that resolves with the claimed entries
+     */
+    xclaim(
+      key: RedisClient.KeyLike,
+      group: string,
+      consumer: string,
+      minIdleTime: number,
+      id: RedisClient.KeyLike,
+      ...rest:
+        | (RedisClient.KeyLike | number)[]
+        | [...rest: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions]
+    ): Promise<any>;
+
+    /**
+     * Transfer ownership of pending messages idle longer than the threshold to a consumer
+     * @param key The stream key
+     * @param group The consumer group name
+     * @param consumer The consumer that will claim the messages
+     * @param minIdleTime Claim only messages idle for at least this many milliseconds
+     * @param start The starting ID for the scan
+     * @param options Optional COUNT and JUSTID modifiers
+     * @returns Promise that resolves with [nextCursor, entries, deletedIds]
+     */
+    xautoclaim(
+      key: RedisClient.KeyLike,
+      group: string,
+      consumer: string,
+      minIdleTime: number,
+      start: RedisClient.KeyLike,
+      ...options:
+        | (RedisClient.KeyLike | number)[]
+        | [...options: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions]
+    ): Promise<any>;
+
+    /**
+     * Inspect the list of pending messages for a consumer group
+     * @param key The stream key
+     * @param group The consumer group name
+     * @param args Optional IDLE, start, end, count, consumer filters
+     * @returns Promise that resolves with pending entries information
+     *
+     * @example
+     * ```ts
+     * // Summary form
+     * await redis.xpending("mystream", "mygroup");
+     * // Extended form
+     * await redis.xpending("mystream", "mygroup", "-", "+", 10);
+     * ```
+     */
+    xpending(
+      key: RedisClient.KeyLike,
+      group: string,
+      ...args:
+        | (RedisClient.KeyLike | number)[]
+        | [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions]
+    ): Promise<any>;
+
+    /**
+     * Get information about a stream or its consumer groups
+     * @param subcommand STREAM, GROUPS, CONSUMERS, or HELP
+     * @param args The stream key and any additional arguments
+     * @returns Promise that resolves with the requested information
+     *
+     * @example
+     * ```ts
+     * await redis.xinfo("STREAM", "mystream");
+     * await redis.xinfo("GROUPS", "mystream");
+     * ```
+     */
+    xinfo(
+      subcommand: string,
+      ...args:
+        | (RedisClient.KeyLike | number)[]
+        | [...args: (RedisClient.KeyLike | number)[], options: RedisClient.ReplyOptions]
+    ): Promise<any>;
+
+    /**
+     * Manage consumer groups for a stream
+     * @param subcommand CREATE, CREATECONSUMER, DELCONSUMER, DESTROY, SETID
+     * @param args The stream key and subcommand-specific arguments
+     * @returns Promise that resolves with the subcommand's result
+     *
+     * @example
+     * ```ts
+     * await redis.xgroup("CREATE", "mystream", "mygroup", "$", "MKSTREAM");
+     * await redis.xgroup("DESTROY", "mystream", "mygroup");
+     * ```
+     */
+    xgroup(subcommand: string, ...args: (RedisClient.KeyLike | number)[]): Promise<any>;
+
+    /**
+     * Set the last entry ID of a stream
+     * @param key The stream key
+     * @param lastId The new last entry ID
+     * @param options Optional ENTRIESADDED and MAXDELETEDID modifiers
+     * @returns Promise that resolves with "OK"
+     */
+    xsetid(
+      key: RedisClient.KeyLike,
+      lastId: RedisClient.KeyLike,
+      ...options: (RedisClient.KeyLike | number)[]
+    ): Promise<"OK">;
   }
 
   /**
    * Default Redis client
    *
-   * Connection information populated from one of, in order of preference:
+   * Connection information comes from the first of these that is set:
    * - `process.env.VALKEY_URL`
    * - `process.env.REDIS_URL`
    * - `"valkey://localhost:6379"`
-   *
    */
   export const redis: RedisClient;
 }

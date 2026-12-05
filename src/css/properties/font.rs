@@ -1,21 +1,4 @@
 //! CSS font properties.
-//!
-//! Ported from `src/css/properties/font.zig`.
-//
-// The data types (FontWeight / AbsoluteFontWeight / FontSize /
-// AbsoluteFontSize / RelativeFontSize /
-// FontStretch / FontStretchKeyword / FontFamily / GenericFontFamily /
-// FontStyle / FontVariantCaps / LineHeight / Font / VerticalAlign /
-// VerticalAlignKeyword / FontProperty / FontHandler) are real and referenced
-// by `properties_generated.rs`, `declaration.rs`, and
-// `rules/{font_face,font_palette_values}.rs`.
-//
-// Most `parse` / `to_css` *bodies* remain ``-gated below
-// because they bottom out on still-unported leaf surface (DeriveParse /
-// DeriveToCss proc-macros, EnumProperty derive over strum, Vec::parse,
-// parse_utility::parse_string, generics::is_compatible blanket). Each gate
-// carries a `blocked_on:` note so the next round can lift bodies as their
-// deps land.
 
 #![warn(unused_must_use)]
 
@@ -28,6 +11,7 @@ use bun_alloc::ArenaVecExt as _;
 
 use crate::values as css_values;
 use css_values::angle::Angle;
+use css_values::ident::is_reserved_custom_ident;
 use css_values::length::{LengthPercentage, LengthValue};
 use css_values::number::{CSSNumber, CSSNumberFns};
 use css_values::percentage::{DimensionPercentage, Percentage};
@@ -39,7 +23,6 @@ use css::CssResult;
 
 /// A value for the [font-weight](https://www.w3.org/TR/css-fonts-4/#font-weight-prop) property.
 #[derive(Clone, PartialEq)]
-// TODO(port): css.DeriveParse / css.DeriveToCss were comptime-reflection derives; provide proc-macro #[derive(Parse, ToCss)]
 pub enum FontWeight {
     /// An absolute font weight.
     Absolute(AbsoluteFontWeight),
@@ -50,15 +33,14 @@ pub enum FontWeight {
 }
 
 impl FontWeight {
-    // PORT NOTE: Zig `css.DeriveParse(@This()).parse` for a union(enum) with one
-    // payload variant + 2 keyword variants tries the payload first, then matches
-    // the remaining keywords against `expect_ident`.
-    pub(crate) fn parse(input: &mut css::Parser) -> CssResult<Self> {
+    // Tries the payload variant first, then matches the remaining keywords
+    // against `expect_ident`.
+    pub(crate) fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         if let Ok(v) = input.try_parse(AbsoluteFontWeight::parse) {
             return Ok(FontWeight::Absolute(v));
         }
         let location = input.current_source_location();
-        let ident = input.expect_ident_cloned()?;
+        let ident = input.expect_ident()?;
         crate::match_ignore_ascii_case! { ident, {
             b"bolder" => Ok(FontWeight::Bolder),
             b"lighter" => Ok(FontWeight::Lighter),
@@ -75,7 +57,7 @@ impl FontWeight {
     }
 
     #[inline]
-    pub(crate) fn default() -> FontWeight {
+    fn default() -> FontWeight {
         FontWeight::Absolute(AbsoluteFontWeight::default())
     }
 
@@ -86,8 +68,7 @@ impl FontWeight {
         }
     }
 
-    // eql → derived PartialEq
-    // deepClone → derived Clone; TODO(port): arena-aware deep_clone if needed
+    // eql → derived PartialEq; deepClone → derived Clone (no arena-owned data)
 }
 
 /// An [absolute font weight](https://www.w3.org/TR/css-fonts-4/#font-weight-absolute-values),
@@ -105,14 +86,13 @@ pub enum AbsoluteFontWeight {
 }
 
 impl AbsoluteFontWeight {
-    // PORT NOTE: Zig `css.DeriveParse(@This()).parse` — payload (`CSSNumber`) first,
-    // then keyword variants.
-    pub(crate) fn parse(input: &mut css::Parser) -> CssResult<Self> {
+    // Payload (`CSSNumber`) first, then keyword variants.
+    fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         if let Ok(n) = input.try_parse(CSSNumberFns::parse) {
             return Ok(AbsoluteFontWeight::Weight(n));
         }
         let location = input.current_source_location();
-        let ident = input.expect_ident_cloned()?;
+        let ident = input.expect_ident()?;
         crate::match_ignore_ascii_case! { ident, {
             b"normal" => Ok(AbsoluteFontWeight::Normal),
             b"bold" => Ok(AbsoluteFontWeight::Bold),
@@ -120,7 +100,7 @@ impl AbsoluteFontWeight {
         }}
     }
 
-    pub(crate) fn to_css(&self, dest: &mut Printer) -> PrintResult<()> {
+    fn to_css(&self, dest: &mut Printer) -> PrintResult<()> {
         match self {
             AbsoluteFontWeight::Weight(weight) => CSSNumberFns::to_css(*weight, dest),
             AbsoluteFontWeight::Normal => {
@@ -130,7 +110,7 @@ impl AbsoluteFontWeight {
         }
     }
 
-    pub(crate) fn is_compatible(&self, browsers: &crate::targets::Browsers) -> bool {
+    fn is_compatible(&self, browsers: &crate::targets::Browsers) -> bool {
         match self {
             // Older browsers only supported 100, 200, 300, ...900 rather than arbitrary values.
             AbsoluteFontWeight::Weight(val) => {
@@ -145,7 +125,7 @@ impl AbsoluteFontWeight {
     }
 
     #[inline]
-    pub(crate) fn default() -> AbsoluteFontWeight {
+    fn default() -> AbsoluteFontWeight {
         AbsoluteFontWeight::Normal
     }
 
@@ -209,7 +189,7 @@ pub enum AbsoluteFontSize {
 }
 
 impl AbsoluteFontSize {
-    pub(crate) fn is_compatible(self, browsers: &crate::targets::Browsers) -> bool {
+    fn is_compatible(self, browsers: &crate::targets::Browsers) -> bool {
         match self {
             AbsoluteFontSize::XxxLarge => Feature::FontSizeXXXLarge.is_compatible(browsers),
             _ => true,
@@ -237,9 +217,8 @@ pub enum FontStretch {
 }
 
 impl FontStretch {
-    // PORT NOTE: Zig `css.DeriveParse(@This()).parse` — two payload variants
-    // tried in declaration order.
-    pub(crate) fn parse(input: &mut css::Parser) -> CssResult<Self> {
+    // Two payload variants tried in declaration order.
+    pub(crate) fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         if let Ok(kw) = input.try_parse(FontStretchKeyword::parse) {
             return Ok(FontStretch::Keyword(kw));
         }
@@ -258,7 +237,7 @@ impl FontStretch {
         }
     }
 
-    pub(crate) fn into_percentage(self) -> Percentage {
+    fn into_percentage(self) -> Percentage {
         match self {
             FontStretch::Percentage(val) => val,
             FontStretch::Keyword(kw) => kw.into_percentage(),
@@ -276,7 +255,7 @@ impl FontStretch {
     // deepClone → derived Clone
 
     #[inline]
-    pub(crate) fn default() -> FontStretch {
+    fn default() -> FontStretch {
         FontStretch::Keyword(FontStretchKeyword::default())
     }
 }
@@ -309,11 +288,11 @@ pub enum FontStretchKeyword {
 
 impl FontStretchKeyword {
     #[inline]
-    pub(crate) fn default() -> FontStretchKeyword {
+    fn default() -> FontStretchKeyword {
         FontStretchKeyword::Normal
     }
 
-    pub(crate) fn into_percentage(self) -> Percentage {
+    fn into_percentage(self) -> Percentage {
         let val: f32 = match self {
             FontStretchKeyword::UltraCondensed => 0.5,
             FontStretchKeyword::ExtraCondensed => 0.625,
@@ -330,22 +309,17 @@ impl FontStretchKeyword {
 }
 
 /// A value for the [font-family](https://www.w3.org/TR/css-fonts-4/#font-family-prop) property.
-pub enum FontFamily {
+#[derive(Clone, PartialEq, Eq)]
+pub enum FontFamily<'bump> {
     /// A generic family name.
     Generic(GenericFontFamily),
     /// A custom family name.
-    // TODO(port): arena-backed slice — should be &'bump [u8] once 'bump lifetime is threaded through
-    // PORT NOTE: with *const [u8] derived PartialEq/Eq/Hash would compare by pointer; Zig's custom
-    // HashContext hashes/compares by content (Wyhash over bytes) — provide manual impls below.
-    FamilyName(*const [u8]),
+    FamilyName(&'bump [u8]),
 }
 
-pub(crate) type FontFamilyHashMap<V> = bun_collections::ArrayHashMap<FontFamily, V>;
-
-impl FontFamily {
-    pub(crate) fn parse(input: &mut css::Parser) -> CssResult<Self> {
-        if let Ok(value) = input.try_parse(|p| p.expect_string().map(std::ptr::from_ref::<[u8]>)) {
-            // arena-owned: parser slice lives for 'bump
+impl<'bump> FontFamily<'bump> {
+    pub(crate) fn parse(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Self> {
+        if let Ok(value) = input.try_parse(|p| p.expect_string()) {
             return Ok(FontFamily::FamilyName(value));
         }
 
@@ -353,30 +327,28 @@ impl FontFamily {
             return Ok(FontFamily::Generic(value));
         }
 
-        // SAFETY: arena outlives the returned `FontFamily` (parser source/arena lives for 'bump).
-        let bump: &'static bun_alloc::Arena =
-            unsafe { &*std::ptr::from_ref::<bun_alloc::Arena>(input.arena()) };
-        let value: *const [u8] = std::ptr::from_ref::<[u8]>(input.expect_ident()?);
+        let value = input.expect_ident()?;
         // AST crate: ArrayListUnmanaged fed input.arena() (arena) → bumpalo Vec
         let mut string: Option<bun_alloc::ArenaVec<'_, u8>> = None;
-        while let Ok(ident) = input.try_parse(|p| p.expect_ident().map(std::ptr::from_ref::<[u8]>))
-        {
+        while let Ok(ident) = input.try_parse(|p| p.expect_ident()) {
             if string.is_none() {
-                let mut s = bun_alloc::ArenaVec::<u8>::new_in(bump);
-                // SAFETY: arena-owned slice valid for 'bump.
-                s.extend_from_slice(unsafe { crate::arena_str(value) });
+                let mut s = bun_alloc::ArenaVec::<u8>::new_in(input.arena());
+                s.extend_from_slice(value);
                 string = Some(s);
             }
 
             if let Some(s) = string.as_mut() {
                 s.push(b' ');
-                // SAFETY: arena-owned slice valid for 'bump.
-                s.extend_from_slice(unsafe { crate::arena_str(ident) });
+                s.extend_from_slice(ident);
             }
         }
 
-        let final_value: *const [u8] = match string {
-            Some(s) => std::ptr::from_ref::<[u8]>(s.into_bump_slice()),
+        let final_value = match string {
+            Some(s) => s.into_bump_slice(),
+            // On its own, a css-wide keyword is the whole declaration's value, not a name.
+            None if is_reserved_custom_ident(value) => {
+                return Err(input.new_custom_error(ParserError::invalid_value));
+            }
             None => value,
         };
 
@@ -386,25 +358,25 @@ impl FontFamily {
     pub(crate) fn to_css(&self, dest: &mut Printer) -> PrintResult<()> {
         match self {
             FontFamily::Generic(val) => val.to_css(dest),
-            FontFamily::FamilyName(val_ptr) => {
-                // SAFETY: arena-owned slice valid for 'bump (parser/printer arena outlives FontFamily)
-                let val: &[u8] = unsafe { crate::arena_str(*val_ptr) };
+            FontFamily::FamilyName(val) => {
                 // Generic family names such as sans-serif must be quoted if parsed as a string.
                 // CSS wide keywords, as well as "default", must also be quoted.
                 // https://www.w3.org/TR/css-fonts-4/#family-name-syntax
 
-                if !val.is_empty()
-                    && !css::parse_utility::parse_string::<GenericFontFamily>(
-                        dest.arena,
-                        val,
-                        GenericFontFamily::parse,
-                    )
-                    .is_ok()
+                // Browsers read a leading generic name as the keyword, whatever follows it.
+                let word = bun_core::strings::split(val, b" ").next().unwrap_or(val);
+                if !is_reserved_custom_ident(val)
+                    && <GenericFontFamily as css::EnumProperty>::from_ascii_case_insensitive(word)
+                        .is_none()
                 {
                     // AST crate: std.Io.Writer.Allocating on dest.arena (arena) → bumpalo Vec
                     let mut id = bun_alloc::ArenaVec::<u8>::new_in(dest.arena);
                     let mut first = true;
-                    for slice in val.split(|b| *b == b' ') {
+                    for slice in bun_core::strings::split(val, b" ") {
+                        // Without quotes, a run of blanks reads back as one.
+                        if slice.is_empty() {
+                            return dest.serialize_string(val);
+                        }
                         if first {
                             first = false;
                         } else {
@@ -429,52 +401,8 @@ impl FontFamily {
         }
     }
 
-    // eql / hash / deepClone — `PartialEq`/`Clone` hand-impls below; bridged to
+    // eql / deepClone: `PartialEq`/`Clone`, bridged to
     // `CssEql`/`DeepClone` via `bridge_clone_partialeq!` in `generics.rs`.
-}
-
-// PORT NOTE: Zig's `css.implementEql` / `css.implementHash` walked fields by
-// reflection and compared/hashed `[]const u8` by *content*. With `*const [u8]`
-// in Rust, derived `PartialEq`/`Hash` would compare pointers, so hand-roll.
-impl PartialEq for FontFamily {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (FontFamily::Generic(a), FontFamily::Generic(b)) => a == b,
-            (FontFamily::FamilyName(a), FontFamily::FamilyName(b)) => {
-                // SAFETY: arena-owned slices valid for the parse session.
-                unsafe { (&**a).eq(&**b) }
-            }
-            _ => false,
-        }
-    }
-}
-impl Eq for FontFamily {}
-
-impl core::hash::Hash for FontFamily {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        // PORT NOTE: Zig `css.implementHash` hashes the active tag then the
-        // payload bytes. With `*const [u8]` a derived Hash would hash the
-        // pointer address, breaking FontFamilyHashMap dedupe semantics.
-        core::mem::discriminant(self).hash(state);
-        match self {
-            FontFamily::Generic(g) => g.hash(state),
-            FontFamily::FamilyName(p) => {
-                // SAFETY: arena-owned slice valid for the parse session.
-                unsafe { (&**p).hash(state) }
-            }
-        }
-    }
-}
-
-impl Clone for FontFamily {
-    fn clone(&self) -> Self {
-        // PORT NOTE: shallow — arena slice pointers are `Copy`; matches Zig's
-        // implicit struct copy. `deepClone` would re-alloc the slice in 'bump.
-        match self {
-            FontFamily::Generic(g) => FontFamily::Generic(*g),
-            FontFamily::FamilyName(n) => FontFamily::FamilyName(*n),
-        }
-    }
 }
 
 /// A [generic font family](https://www.w3.org/TR/css-fonts-4/#generic-font-families) name,
@@ -496,25 +424,10 @@ pub enum GenericFontFamily {
     UiSansSerif,
     UiMonospace,
     UiRounded,
-
-    // CSS wide keywords. These must be parsed as identifiers so they
-    // don't get serialized as strings.
-    // https://www.w3.org/TR/css-values-4/#common-keywords
-    Initial,
-    Inherit,
-    Unset,
-    // Default is also reserved by the <custom-ident> type.
-    // https://www.w3.org/TR/css-values-4/#custom-idents
-    Default,
-
-    // CSS defaulting keywords
-    // https://drafts.csswg.org/css-cascade-5/#defaulting-keywords
-    Revert,
-    RevertLayer,
 }
 
 impl GenericFontFamily {
-    pub(crate) fn is_compatible(self, browsers: &crate::targets::Browsers) -> bool {
+    fn is_compatible(self, browsers: &crate::targets::Browsers) -> bool {
         match self {
             GenericFontFamily::SystemUi => Feature::FontFamilySystemUi.is_compatible(browsers),
             GenericFontFamily::UiSerif
@@ -538,13 +451,13 @@ pub enum FontStyle {
 }
 
 impl FontStyle {
-    pub(crate) fn default() -> FontStyle {
+    fn default() -> FontStyle {
         FontStyle::Normal
     }
 
-    pub(crate) fn parse(input: &mut css::Parser) -> CssResult<FontStyle> {
+    pub(crate) fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, FontStyle> {
         let location = input.current_source_location();
-        let ident = input.expect_ident_cloned()?;
+        let ident = input.expect_ident()?;
         crate::match_ignore_ascii_case! { ident, {
             b"normal" => Ok(FontStyle::Normal),
             b"italic" => Ok(FontStyle::Italic),
@@ -614,7 +527,7 @@ pub enum FontVariantCaps {
 }
 
 impl FontVariantCaps {
-    pub(crate) fn default() -> FontVariantCaps {
+    fn default() -> FontVariantCaps {
         FontVariantCaps::Normal
     }
 
@@ -622,7 +535,7 @@ impl FontVariantCaps {
         matches!(self, FontVariantCaps::Normal | FontVariantCaps::SmallCaps)
     }
 
-    pub(crate) fn parse_css2(input: &mut css::Parser) -> CssResult<FontVariantCaps> {
+    fn parse_css2<'bump>(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, FontVariantCaps> {
         let value = FontVariantCaps::parse(input)?;
         if !value.is_css2() {
             return Err(input.new_custom_error(ParserError::invalid_value));
@@ -647,9 +560,8 @@ pub enum LineHeight {
 }
 
 impl LineHeight {
-    // PORT NOTE: Zig `css.DeriveParse(@This()).parse` — keyword variant first
-    // (`normal`), then payload variants in declaration order.
-    pub(crate) fn parse(input: &mut css::Parser) -> CssResult<Self> {
+    // Keyword variant first (`normal`), then payload variants in declaration order.
+    pub(crate) fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         if input
             .try_parse(|p| p.expect_ident_matching(b"normal"))
             .is_ok()
@@ -680,38 +592,36 @@ impl LineHeight {
     // eql → derived PartialEq
     // deepClone → derived Clone
 
-    pub(crate) fn default() -> LineHeight {
+    fn default() -> LineHeight {
         LineHeight::Normal
     }
 }
 
 /// A value for the [font](https://www.w3.org/TR/css-fonts-4/#font-prop) shorthand property.
-// PORT NOTE: Zig's `eql`/`deepClone` were reflection-based (`css.implementEql`
-// / `css.implementDeepClone`); the field-wise `#[derive(DeepClone, CssEql)]`
-// is the Rust equivalent — every field type carries the trait via the
-// blankets/bridges in `generics.rs`.
+// Field-wise `#[derive(DeepClone, CssEql)]` — every field type carries the
+// trait via the blankets/bridges in `generics.rs`.
 #[derive(DeepClone, CssEql)]
-pub struct Font {
+pub struct Font<'bump> {
     /// The font family.
-    pub family: Vec<FontFamily>,
+    pub(crate) family: Vec<FontFamily<'bump>>,
     /// The font size.
-    pub size: FontSize,
+    pub(crate) size: FontSize,
     /// The font style.
-    pub style: FontStyle,
+    pub(crate) style: FontStyle,
     /// The font weight.
-    pub weight: FontWeight,
+    pub(crate) weight: FontWeight,
     /// The font stretch.
-    pub stretch: FontStretch,
+    pub(crate) stretch: FontStretch,
     /// The line height.
-    pub line_height: LineHeight,
+    pub(crate) line_height: LineHeight,
     /// How the text should be capitalized. Only CSS 2.1 values are supported.
-    pub variant_caps: FontVariantCaps,
+    pub(crate) variant_caps: FontVariantCaps,
 }
 
-impl Font {
+impl<'bump> Font<'bump> {
     // (old using name space) css.DefineShorthand(@This(), css.PropertyIdTag.font, PropertyFieldMap);
 
-    pub(crate) fn parse(input: &mut css::Parser) -> CssResult<Font> {
+    pub(crate) fn parse(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Font<'bump>> {
         let mut style: Option<FontStyle> = None;
         let mut weight: Option<FontWeight> = None;
         let mut stretch: Option<FontStretch> = None;
@@ -745,8 +655,7 @@ impl Font {
                 }
             }
 
-            if variant_caps.is_some() {
-                // PORT NOTE: Zig has `if (variant_caps != null)` here — preserved verbatim (likely upstream bug; should be `== null`)
+            if variant_caps.is_none() {
                 if let Ok(value) = input.try_parse(FontVariantCaps::parse_css2) {
                     variant_caps = Some(value);
                     count += 1;
@@ -776,11 +685,7 @@ impl Font {
             None
         };
 
-        // PORT NOTE: Zig `Vec(FontFamily).parse` parsed a comma-separated
-        // list and packed it; route through `parse_comma_separated` + move.
-        let family = input
-            .parse_comma_separated(FontFamily::parse)
-            .map(Vec::<FontFamily>::move_from_list)?;
+        let family = input.parse_comma_separated(FontFamily::parse)?;
 
         Ok(Font {
             family,
@@ -809,8 +714,11 @@ impl Font {
             dest.write_char(b' ')?;
         }
 
-        if self.stretch != FontStretch::default() {
-            self.stretch.to_css(dest)?;
+        // `font` takes no percentage, which is what `FontStretch::to_css` minifies a keyword to.
+        if let FontStretch::Keyword(stretch) = self.stretch
+            && stretch != FontStretchKeyword::default()
+        {
+            stretch.to_css(dest)?;
             dest.write_char(b' ')?;
         }
 
@@ -837,27 +745,6 @@ impl Font {
     // deepClone → css::implementDeepClone (generics blanket impl)
 }
 
-/// A keyword for the [vertical align](https://drafts.csswg.org/css2/#propdef-vertical-align) property.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, css::DefineEnumProperty)]
-pub(crate) enum VerticalAlignKeyword {
-    /// Align the baseline of the box with the baseline of the parent box.
-    Baseline,
-    /// Lower the baseline of the box to the proper position for subscripts of the parent's box.
-    Sub,
-    /// Raise the baseline of the box to the proper position for superscripts of the parent's box.
-    Super,
-    /// Align the top of the aligned subtree with the top of the line box.
-    Top,
-    /// Align the top of the box with the top of the parent's content area.
-    TextTop,
-    /// Align the vertical midpoint of the box with the baseline of the parent box plus half the x-height of the parent.
-    Middle,
-    /// Align the bottom of the aligned subtree with the bottom of the line box.
-    Bottom,
-    /// Align the bottom of the box with the bottom of the parent's content area.
-    TextBottom,
-}
-
 bitflags::bitflags! {
     #[derive(Default, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct FontProperty: u8 {
@@ -875,10 +762,8 @@ bitflags::bitflags! {
 impl FontProperty {
     const FONT: FontProperty = FontProperty::all();
 
-    pub(crate) fn try_from_property_id(
-        property_id: crate::properties::PropertyIdTag,
-    ) -> Option<FontProperty> {
-        // TODO(port): Zig used `inline for` over std.meta.fields + @field; expanded by hand
+    fn try_from_property_id(property_id: crate::properties::PropertyIdTag) -> Option<FontProperty> {
+        // Keep in sync when new Font* PropertyIdTag variants are added.
         use crate::properties::PropertyIdTag;
         match property_id {
             PropertyIdTag::FontFamily => Some(FontProperty::FONT_FAMILY),
@@ -895,8 +780,8 @@ impl FontProperty {
 }
 
 #[derive(Default)]
-pub struct FontHandler {
-    family: Option<Vec<FontFamily>>,
+pub struct FontHandler<'bump> {
+    family: Option<Vec<FontFamily<'bump>>>,
     size: Option<FontSize>,
     style: Option<FontStyle>,
     weight: Option<FontWeight>,
@@ -904,26 +789,25 @@ pub struct FontHandler {
     line_height: Option<LineHeight>,
     variant_caps: Option<FontVariantCaps>,
     flushed_properties: FontProperty,
+    /// `flush` writes `font` only if the rule did: it also resets longhands with no field here.
+    has_shorthand: bool,
     has_any: bool,
 }
 
-impl FontHandler {
-    // blocked_on: generics::is_compatible/eql/deepClone blankets,
-    // PropertyHandlerContext::arena(), DeclarationList::push,
-    // Property::Font*/Unparsed payloads, FontFamilyHashMap.
+impl<'bump> FontHandler<'bump> {
     pub(crate) fn handle_property(
         &mut self,
-        property: &crate::properties::Property,
-        dest: &mut crate::DeclarationList<'_>,
-        context: &mut crate::PropertyHandlerContext<'_>,
+        property: &crate::properties::Property<'bump>,
+        dest: &mut crate::DeclarationList<'bump>,
+        context: &mut crate::PropertyHandlerContext,
     ) -> bool {
         use crate::properties::Property;
-        // PORT NOTE: `arena` field dropped from PropertyHandlerContext; the
+        // `arena` field dropped from PropertyHandlerContext; the
         // arena is recovered via `dest.bump()` (DeclarationList = bumpalo::Vec).
         let arena = dest.bump();
 
-        // TODO(port): Zig used `comptime prop: []const u8` + @field for property_helper / flush_helper / push.
-        // No Rust equivalent for field-name reflection — expanded as macro_rules! over (handler_field, Property variant, FontProperty flag).
+        // macro_rules! over (handler_field, Property variant, FontProperty flag)
+        // for property_helper / flush_helper / push.
         macro_rules! flush_helper {
             ($this:expr, $field:ident, $val:expr) => {{
                 if $this.$field.is_some()
@@ -971,6 +855,7 @@ impl FontHandler {
                 self.stretch = Some(val.stretch);
                 self.line_height = Some(val.line_height.clone());
                 self.variant_caps = Some(val.variant_caps);
+                self.has_shorthand = true;
                 self.has_any = true;
                 // TODO: reset other properties
             }
@@ -979,11 +864,22 @@ impl FontHandler {
                     self.flush(dest, context);
                     self.flushed_properties
                         .insert(FontProperty::try_from_property_id(val.property_id.tag()).unwrap());
-                    // PERF(port): was dest.append(context.arena, property.*) on arena
                     dest.push(property.deep_clone(arena));
                 } else {
                     return false;
                 }
+            }
+            Property::Custom(val) => {
+                // `font` resets `font-kerning` and the like, so they stay behind a buffered `font`.
+                if self.has_shorthand
+                    && bun_core::strings::starts_with_case_insensitive_ascii(
+                        crate::VendorPrefix::strip_from(val.name.as_str()).1,
+                        b"font-",
+                    )
+                {
+                    self.flush(dest, context);
+                }
+                return false;
             }
             _ => return false,
         }
@@ -993,25 +889,22 @@ impl FontHandler {
 
     pub(crate) fn finalize(
         &mut self,
-        decls: &mut crate::DeclarationList<'_>,
-        context: &mut crate::PropertyHandlerContext<'_>,
+        decls: &mut crate::DeclarationList<'bump>,
+        context: &mut crate::PropertyHandlerContext,
     ) {
         self.flush(decls, context);
         self.flushed_properties = FontProperty::empty();
     }
 
-    // blocked_on: FontFamilyHashMap, PropertyHandlerContext::arena(),
-    // Vec::ordered_remove/insert/at, generics::is_compatible.
     fn flush(
         &mut self,
-        decls: &mut crate::DeclarationList<'_>,
-        context: &mut crate::PropertyHandlerContext<'_>,
+        decls: &mut crate::DeclarationList<'bump>,
+        context: &mut crate::PropertyHandlerContext,
     ) {
         use crate::properties::Property;
 
         macro_rules! push_prop {
             (Font, $val:expr) => {{
-                // PERF(port): was dest.append(ctx.arena, ..) on arena-backed list
                 decls.push(Property::Font($val));
                 self.flushed_properties.insert(FontProperty::FONT);
             }};
@@ -1026,6 +919,7 @@ impl FontHandler {
         }
 
         self.has_any = false;
+        let has_shorthand = core::mem::take(&mut self.has_shorthand);
 
         let mut family: Option<Vec<FontFamily>> = self.family.take();
         if !self.flushed_properties.contains(FontProperty::FONT_FAMILY) {
@@ -1044,26 +938,6 @@ impl FontHandler {
         let line_height: Option<LineHeight> = self.line_height.take();
         let variant_caps: Option<FontVariantCaps> = self.variant_caps.take();
 
-        if let Some(f) = family.as_mut() {
-            if f.len() > 1 {
-                // Dedupe
-                // PERF(port): was std.heap.stackFallback(664, default_allocator) — profile if it shows up on a hot path
-                let mut seen: FontFamilyHashMap<()> = Default::default();
-
-                let mut i: usize = 0;
-                while i < f.len() {
-                    // TODO(port): seen.getOrPut equivalent — using entry API
-                    let key = f.at(i).clone();
-                    if seen.contains_key(&key) {
-                        let _ = f.ordered_remove(i);
-                    } else {
-                        seen.insert(key, ());
-                        i += 1;
-                    }
-                }
-            }
-        }
-
         if let (Some(_), Some(_), Some(_), Some(_), Some(_), Some(_), Some(variant_caps_v)) = (
             family.as_ref(),
             size.as_ref(),
@@ -1072,8 +946,11 @@ impl FontHandler {
             stretch.as_ref(),
             line_height.as_ref(),
             variant_caps.as_ref(),
-        ) {
+        ) && has_shorthand
+        {
             let caps = *variant_caps_v;
+            let stretch = stretch.unwrap();
+            let is_keyword = matches!(stretch, FontStretch::Keyword(_));
             push_prop!(
                 Font,
                 Font {
@@ -1081,7 +958,11 @@ impl FontHandler {
                     size: size.unwrap(),
                     style: style.unwrap(),
                     weight: weight.unwrap(),
-                    stretch: stretch.unwrap(),
+                    stretch: if is_keyword {
+                        stretch
+                    } else {
+                        FontStretch::default()
+                    },
                     line_height: line_height.unwrap(),
                     variant_caps: if caps.is_css2() {
                         caps
@@ -1095,6 +976,11 @@ impl FontHandler {
             // If we have a CSS 3+ value, we need to add a separate property.
             if !caps.is_css2() {
                 push_prop!(FontVariantCaps, FONT_VARIANT_CAPS, caps);
+            }
+
+            // Nor does it accept a percentage for font-stretch.
+            if !is_keyword {
+                push_prop!(FontStretch, FONT_STRETCH, stretch);
             }
         } else {
             if let Some(val) = family {
@@ -1128,8 +1014,6 @@ impl FontHandler {
     }
 }
 
-// TODO(port): SYSTEM_UI was `const FontFamily = .{ .generic = .system_ui }`; cannot be a `const` here
-// because FontFamily contains a raw pointer. Compare against the Generic variant directly instead.
 fn is_system_ui(f: &FontFamily) -> bool {
     matches!(f, FontFamily::Generic(GenericFontFamily::SystemUi))
 }
@@ -1147,30 +1031,36 @@ const DEFAULT_SYSTEM_FONTS: &[&[u8]] = &[
     b"Helvetica Neue",
 ];
 
-// blocked_on: Vec::insert arena threading + arena Bump param.
 #[inline]
 fn compatible_font_family(
-    _family: Option<Vec<FontFamily>>,
+    _family: Option<Vec<FontFamily<'_>>>,
     is_supported: bool,
-) -> Option<Vec<FontFamily>> {
+) -> Option<Vec<FontFamily<'_>>> {
     let mut family = _family;
     if is_supported {
         return family;
     }
 
     if let Some(families) = family.as_mut() {
-        // PORT NOTE: Zig (font.zig:1029-1035) iterates `families.sliceConst()`
-        // by value while inserting into `families` mid-loop, then `break`s.
-        // In Rust the immutable slice borrow would alias the &mut needed for
-        // `insert` (and `insert` may reallocate, invalidating the iterator).
-        // Reshape: capture the system-ui index first, drop the borrow, then
+        // Iterating the slice while inserting into `families` mid-loop would
+        // alias the &mut needed for `insert` (and `insert` may reallocate,
+        // invalidating the iterator).
+        // Capture the system-ui index first, drop the borrow, then
         // perform the inserts using the captured index.
         if let Some(i) = families.slice_const().iter().position(is_system_ui) {
-            for (j, name) in DEFAULT_SYSTEM_FONTS.iter().enumerate() {
-                families.insert(
-                    i + j + 1,
-                    FontFamily::FamilyName(std::ptr::from_ref::<[u8]>(*name)),
-                );
+            let mut at = i + 1;
+            for name in DEFAULT_SYSTEM_FONTS {
+                let fallback = FontFamily::FamilyName(*name);
+                // A fallback the list already names is not added a second time.
+                match families.slice_const().iter().position(|f| *f == fallback) {
+                    Some(j) if j < i => continue,
+                    Some(j) => {
+                        let _ = families.ordered_remove(j);
+                    }
+                    None => {}
+                }
+                families.insert(at, fallback);
+                at += 1;
             }
         }
     }
@@ -1193,5 +1083,3 @@ fn is_font_property(property_id: &crate::properties::PropertyId) -> bool {
             | PropertyId::Font
     )
 }
-
-// ported from: src/css/properties/font.zig

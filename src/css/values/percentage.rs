@@ -9,11 +9,11 @@ use core::cmp::Ordering;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Percentage {
-    pub v: CSSNumber,
+    pub(crate) v: CSSNumber,
 }
 
 impl Percentage {
-    pub(crate) fn parse(input: &mut css::Parser) -> CssResult<Percentage> {
+    pub(crate) fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Percentage> {
         if let Ok(calc_value) = input.try_parse(Calc::<Percentage>::parse) {
             if let Calc::Value(v) = calc_value {
                 return Ok(*v);
@@ -30,7 +30,6 @@ impl Percentage {
     pub(crate) fn to_css(self, dest: &mut Printer) -> Result<(), PrintErr> {
         let x = self.v * 100.0;
         let int_value: Option<i32> = if (x - x.trunc()) == 0.0 {
-            // PORT NOTE: Rust `as` saturates on overflow/NaN where Zig is UB.
             Some(self.v as i32)
         } else {
             None
@@ -48,14 +47,7 @@ impl Percentage {
             if percent.to_css_generic(&mut fbs).is_err() {
                 return Err(dest.add_fmt_error());
             }
-            let buf = fbs.get_written();
-            if self.v < 0.0 {
-                dest.write_char(b'-')?;
-                dest.write_str(bun_core::strings::trim_leading_pattern2(buf, b'-', b'0'))?;
-            } else {
-                dest.write_str(bun_core::trim_leading_char(buf, b'0'))?;
-            }
-            Ok(())
+            css::serializer::write_without_leading_zero(fbs.get_written(), dest)
         } else {
             percent.to_css(dest)
         }
@@ -70,7 +62,7 @@ impl Percentage {
         self.add(other)
     }
 
-    pub(crate) fn add(self, rhs: Percentage) -> Percentage {
+    fn add(self, rhs: Percentage) -> Percentage {
         Percentage { v: self.v + rhs.v }
     }
 
@@ -86,7 +78,7 @@ impl Percentage {
         css::signfns::sign_f32(self.v)
     }
 
-    pub(crate) fn try_sign(self) -> Option<f32> {
+    fn try_sign(self) -> Option<f32> {
         Some(self.sign())
     }
 
@@ -152,26 +144,23 @@ impl<D: PartialEq + Clone> PartialEq for DimensionPercentage<D> {
 }
 
 // `Zero`/`MulF32`/`TryAdd`/`Parse` protocol traits live in
-// `crate::values::protocol` until `generics::parse_tocss_numeric_gated`
-// un-gates. The bound set below mirrors the full Zig comptime-method surface
-// on `D`; per-method `where` clauses narrow further so plain
-// `DimensionPercentage<D>` (no behavior) needs only `D: Clone`.
-impl<D> DimensionPercentage<D>
-where
-    // TODO(port): narrow these bounds; mirroring methods called on D below.
-    D: Clone,
-{
-    pub(crate) fn parse(input: &mut css::Parser) -> CssResult<Self>
+// `crate::values::protocol`. Bounds on `D` are expressed via per-method
+// `where` clauses, so plain `DimensionPercentage<D>` (no behavior) needs no
+// bounds at all.
+impl<D> DimensionPercentage<D> {
+    pub(crate) fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Self>
     where
         Self: crate::values::calc::CalcValue,
-        D: protocol::Parse,
+        D: protocol::Parse<'bump>,
     {
-        if let Ok(calc_value) = input.try_parse(Calc::<Self>::parse) {
-            if let Calc::Value(v) = calc_value {
-                return Ok(*v);
+        match input.try_parse(Calc::<Self>::parse) {
+            Ok(Calc::Value(v)) => return Ok(*v),
+            // `calc(0)` is a number, and unlike `0` not a dimension.
+            Ok(Calc::Number(_)) => {
+                return Err(input.new_custom_error(ParserError::invalid_value));
             }
-            // PERF(port): was arena alloc (bun.create with input.arena()) — profile if hot.
-            return Ok(Self::Calc(Box::new(calc_value)));
+            Ok(calc) => return Ok(Self::Calc(Box::new(calc))),
+            Err(_) => {}
         }
 
         if let Ok(length) = input.try_parse(D::parse) {
@@ -209,19 +198,20 @@ where
         }
     }
 
-    pub(crate) fn deep_clone(&self) -> Self {
+    pub(crate) fn deep_clone(&self) -> Self
+    where
+        D: Clone,
+    {
         match self {
-            // PORT NOTE: Zig branched on `comptime needs_deepclone` to avoid cloning POD types.
-            // In Rust, D: Clone covers both — Copy types' clone is a bitwise copy.
+            // D: Clone covers POD types too — Copy types' clone is a bitwise copy.
             Self::Dimension(d) => Self::Dimension(d.clone()),
             Self::Percentage(p) => Self::Percentage(*p),
-            // PERF(port): was arena alloc (bun.create) — profile if hot.
             Self::Calc(calc) => Self::Calc(Box::new(calc.deep_clone())),
         }
     }
 
-    // PORT NOTE: `deinit` dropped — Box<Calc<...>> frees via Drop; D's Drop (if any) runs
-    // automatically. Zig body only freed owned fields, so no explicit `impl Drop` needed.
+    // No explicit `impl Drop` needed — Box<Calc<...>> frees via Drop; D's Drop
+    // (if any) runs automatically.
 
     pub(crate) fn zero() -> Self
     where
@@ -256,7 +246,6 @@ where
         match self {
             Self::Dimension(d) => Self::Dimension(Self::mul_value_f32(d, other)),
             Self::Percentage(p) => Self::Percentage(p.mul_f32(other)),
-            // PERF(port): was arena alloc (bun.create) — profile if hot.
             Self::Calc(c) => Self::Calc(Box::new(c.mul_f32(other))),
         }
     }
@@ -289,9 +278,9 @@ where
             (Self::Calc(this_calc), _) => match this_calc.as_ref() {
                 Calc::Value(v) => return v.add_recursive(other),
                 Calc::Sum { left, right } => {
-                    // PORT NOTE: reshaped for borrowck — Zig wrapped sum.left/right (raw ptrs)
-                    // directly in This{.calc = ...}. Here we deep_clone since Box is owning.
-                    // TODO(port): lifetime — sum.left/right ownership semantics need review.
+                    // With owning Boxes we deep_clone the sum operands. The values
+                    // are only read during this computation, so the clone is
+                    // semantically equivalent (just extra allocation).
                     let left_calc = Self::Calc(left.deep_clone_boxed());
                     if let Some(res) = left_calc.add_recursive(other) {
                         return Some(res.add_impl(Self::Calc(right.deep_clone_boxed())));
@@ -361,13 +350,10 @@ where
                 };
                 a.add_impl(*v)
             }
-            (a, b) => {
-                // PERF(port): was arena alloc (bun.create) — profile if hot.
-                Self::Calc(Box::new(Calc::Sum {
-                    left: Box::new(a.into_calc()),
-                    right: Box::new(b.into_calc()),
-                }))
-            }
+            (a, b) => Self::Calc(Box::new(Calc::Sum {
+                left: Box::new(a.into_calc()),
+                right: Box::new(b.into_calc()),
+            })),
         }
     }
 
@@ -438,7 +424,6 @@ where
     pub(crate) fn into_calc(self) -> Calc<DimensionPercentage<D>> {
         match self {
             Self::Calc(calc) => *calc,
-            // PERF(port): was arena alloc (bun.create) — profile if hot.
             other => Calc::Value(Box::new(other)),
         }
     }
@@ -454,10 +439,11 @@ pub enum NumberOrPercentage {
 }
 
 impl NumberOrPercentage {
-    // PORT NOTE: Zig used `css.DeriveParse(@This()).parse` / `css.DeriveToCss(@This()).toCss`
-    // (comptime reflection derives). Hand-rolled here as the trivial two-variant
-    // try-parse cascade so `AlphaValue::parse` doesn't panic at runtime.
-    pub(crate) fn parse(input: &mut css::Parser) -> CssResult<NumberOrPercentage> {
+    // Hand-rolled as the trivial two-variant try-parse cascade so
+    // `AlphaValue::parse` doesn't panic at runtime.
+    pub(crate) fn parse<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
+    ) -> CssResult<'bump, NumberOrPercentage> {
         if let Ok(n) = input.try_parse(crate::values::number::CSSNumberFns::parse) {
             return Ok(NumberOrPercentage::Number(n));
         }
@@ -470,17 +456,6 @@ impl NumberOrPercentage {
             NumberOrPercentage::Percentage(p) => p.to_css(dest),
         }
     }
-
-    // pub fn parse(input: *css.Parser) Result(NumberOrPercentage) {
-    //     _ = input; // autofix
-    //     @panic(css.todo_stuff.depth);
-    // }
-
-    // pub fn toCss(this: *const NumberOrPercentage, dest: *css.Printer) css.PrintErr!void {
-    //     _ = this; // autofix
-    //     _ = dest; // autofix
-    //     @panic(css.todo_stuff.depth);
-    // }
 
     pub(crate) fn into_f32(&self) -> f32 {
         match self {
@@ -497,5 +472,3 @@ impl PartialEq for Percentage {
 }
 
 crate::css_eql_partialeq!(NumberOrPercentage);
-
-// ported from: src/css/values/percentage.zig

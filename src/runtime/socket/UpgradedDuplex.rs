@@ -9,265 +9,520 @@
 //! file descriptors),
 //!
 //! The duplex stream manages the SSL handshake, certificate validation, encryption/decryption,
-//! and integrates with Bun's event loop for timeouts and async operations. It maintains
+//! and queues its start and its free on Bun's event loop. It maintains
 //! JavaScript callbacks for handling connection events and errors.
 
-use core::ffi::{CStr, c_uint, c_void};
-use core::ptr::NonNull;
+use core::cell::{Cell, OnceCell};
+use core::ffi::c_void;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
+use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{CallFrame, GlobalRef, JSGlobalObject, JSValue, JsResult, StrongOptional, host_fn};
-use bun_uws::{us_bun_verify_error_t, uws_callback};
+use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsCell, JsResult, host_fn};
+use bun_ptr::{AliasableBox, RefPtr};
+use bun_uws::ssl_wrapper::{self, SSLWrapper};
+use bun_uws::{
+    SocketOwner as _, SocketOwnerRef, SocketWithOwner, Transport, us_bun_verify_error_t,
+};
 
-use super::ssl_wrapper::SSLWrapper;
-use crate::timer::{ElTimespec, EventLoopTimer, EventLoopTimerState, EventLoopTimerTag};
+use super::TLSSocket;
+use crate::dispatch::fold;
+use crate::generated_bindgen::socket_body::js_TLSSocket;
+use crate::generated_bindgen::upgraded_duplex::{self as listeners, DuplexChunk};
 
 bun_output::declare_scope!(UpgradedDuplex, visible);
 
+/// Live engines, read by `bun:internal-for-testing` leak tests.
+pub(crate) static LIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(bun_ptr::CellRefCounted)]
+#[ref_count(destroy_box = Self::queue_free)]
 pub(crate) struct UpgradedDuplex {
-    pub wrapper: Option<WrapperType>,
-    pub origin: StrongOptional, // any duplex
+    /// One ref for the open connection, one for the queued `start_tls` and one per entry point on the stack ([`Self::keep_alive`]). At zero the free is queued.
+    ref_count: Cell<u32>,
+    handle: bun_uws::TransportHandle,
+    connection_ref: JsCell<Option<RefPtr<Self>>>,
+    /// The socket that hears this engine's events. `None` once it heard its close or its connect error.
+    tls: SocketOwnerRef<TLSSocket, true>,
+    /// Taken by `start_tls`.
+    ctx: JsCell<Option<bun_boringssl_sys::OwnedSslCtx>>,
+    is_open: Cell<bool>,
+    is_client: bool,
+    server_verify: ServerVerify,
+    /// The peer's close_notify ends the read side only.
+    half_open: bool,
+    /// No uSockets group holds this socket, so the context that upgraded it closes it through this owner when it stops.
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
+    /// That context.
+    context: bun_jsc::ContextId,
+    /// Set by `start_tls` and freed with `self`: a `handle_traffic` frame can be on the stack when the connection closes.
+    wrapper: OnceCell<SSLWrapper>,
+    /// The owning `JSTLSSocket` wrapper. Its `internalFields` root `origin` and
+    /// the three listener thunks; the `JSValue` fields below are read-side
+    /// shadows of those slots.
+    pub js_wrapper: JSValue,
+    pub origin: Cell<JSValue>, // any duplex
     // JSC_BORROW per LIFETIMES.tsv.
-    pub global: Option<GlobalRef>,
-    pub ssl_error: CertError,
-    // JSC_BORROW per LIFETIMES.tsv. `Option` so the struct is zero-initializable
-    // (socket_body.rs `DuplexUpgradeContext` two-phase init builds this field as
-    // `zeroed()` before overwriting via `from()`).
-    pub vm: Option<&'static VirtualMachine>,
-    pub handlers: Handlers,
-    pub on_data_callback: StrongOptional,
-    pub on_end_callback: StrongOptional,
-    pub on_writable_callback: StrongOptional,
-    pub on_close_callback: StrongOptional,
-    pub event_loop_timer: EventLoopTimer,
-    pub current_timeout: u32,
+    pub global: GlobalRef,
+    // JSC_BORROW per LIFETIMES.tsv.
+    pub vm: &'static VirtualMachine,
+    pub on_data_callback: Cell<JSValue>,
+    pub on_end_callback: Cell<JSValue>,
+    pub on_close_callback: Cell<JSValue>,
+    /// Transport bytes that arrived before the TLS engine existed.
+    ///
+    /// `upgrade_duplex_to_tls` defers `start_tls` to an event-loop task (so
+    /// `on_open` cannot re-enter JS before the caller holds the handle), but the
+    /// JS caller attaches its `data` listener as soon as that function returns.
+    /// When both ends of a `duplexPair()` are wrapped in-process, the peer's
+    /// engine starts first and writes its ClientHello while this side's
+    /// `wrapper` is still `None`. Dropping those bytes deadlocks the handshake
+    /// forever, so stage them here and replay them from
+    /// [`Self::drain_pending`] as soon as the engine is up.
+    pub pending_data: JsCell<Vec<u8>>,
+    /// The transport closed before the TLS engine existed (same window as
+    /// [`Self::pending_data`]). Consumed by the queued `start_tls`.
+    pub pending_close: Cell<bool>,
+    /// [`Self::shutdown`] arrived before the engine existed. [`Self::drain_pending`] replays it.
+    pub pending_shutdown: Cell<bool>,
+    /// `pause_stream` paused the wrapped stream and `resume_stream` has not run since.
+    paused_origin: Cell<bool>,
+    /// Data was written after the peer's close_notify, so a reader waits for ours.
+    answered_after_end: Cell<bool>,
 }
 
-bun_event_loop::impl_timer_owner!(UpgradedDuplex; from_timer_ptr => event_loop_timer);
-
-#[derive(Default)]
-pub struct CertError {
-    pub error_no: i32,
-    // Owned NUL-terminated copies (Zig: `[:0]const u8` allocated via `dupeZ`, freed in deinit).
-    // `None` represents the Zig default `""`.
-    pub code: Option<Box<CStr>>,
-    pub reason: Option<Box<CStr>>,
-}
-// Zig `CertError.deinit` only freed `code`/`reason`; `Box<CStr>` drops automatically — no explicit Drop needed.
-
-type WrapperType = SSLWrapper<*mut UpgradedDuplex>;
-
-pub struct Handlers {
-    // BACKREF per LIFETIMES.tsv — container holding self as `.upgrade`.
-    pub ctx: *mut (),
-    pub on_open: fn(*mut ()),
-    pub on_handshake: fn(*mut (), bool, us_bun_verify_error_t),
-    pub on_data: fn(*mut (), &[u8]),
-    pub on_close: fn(*mut ()),
-    pub on_end: fn(*mut ()),
-    pub on_writable: fn(*mut ()),
-    pub on_error: fn(*mut (), JSValue),
-    pub on_timeout: fn(*mut ()),
+/// Server-side peer-certificate policy for a duplex TLS upgrade, resolved in
+/// `UpgradeOptions::server_verify` and applied via `SSLWrapper::set_server_verify`.
+/// Ignored for client upgrades.
+#[derive(Clone, Copy)]
+pub(crate) struct ServerVerify {
+    /// `requestCert` — whether to send a CertificateRequest at all.
+    pub request_cert: bool,
+    /// `rejectUnauthorized` — only meaningful when `request_cert` is set.
+    pub reject_unauthorized: bool,
 }
 
-use crate::jsc_hooks::timer_all_mut as timer_all;
-
-/// Lazily create-and-cache a JS host-function callback in `slot`.
-///
-/// All four `get_js_handlers` slots follow the identical pattern from
-/// `UpgradedDuplex.zig:getJSHandlers` (lines 268/287/306/324):
+/// Lazily create-and-cache a JS host-function callback in `shadow`, mirrored
+/// into the owning `JSTLSSocket` wrapper's internal field (the GC
+/// root). All three `get_js_handlers` slots follow the identical
 /// `NewFunctionWithData(global, null, 0, fn, self)` → `ensureStillAlive` →
-/// redundant `setFunctionData(self)` → `Strong.Optional.create`. The
-/// redundant `set_function_data` is preserved verbatim from the Zig source.
+/// `setFunctionData(self)` → store pattern.
 #[inline]
 fn lazy_js_handler(
-    slot: &mut StrongOptional,
+    shadow: &Cell<JSValue>,
+    js_wrapper: JSValue,
+    set_slot: fn(JSValue, &JSGlobalObject, JSValue),
     global: &JSGlobalObject,
-    func: host_fn::JsHostFn,
+    func: host_fn::JSHostFn,
     this_ptr: *mut c_void,
 ) -> JSValue {
-    match slot.get() {
-        Some(cb) => cb,
-        None => {
-            let callback = host_fn::new_function_with_data(global, None, 0, func, this_ptr);
-            callback.ensure_still_alive();
-            host_fn::set_function_data(callback, Some(this_ptr));
-            *slot = StrongOptional::create(callback, global);
-            callback
+    if !shadow.get().is_empty() {
+        return shadow.get();
+    }
+    let callback = host_fn::new_function_with_data(global, None, 0, func, this_ptr);
+    callback.ensure_still_alive();
+    host_fn::set_function_data(callback, Some(this_ptr));
+    set_slot(js_wrapper, global, callback);
+    shadow.set(callback);
+    callback
+}
+
+impl UpgradedDuplex {
+    #[inline]
+    fn wrapper_ref(&self) -> Option<&SSLWrapper> {
+        self.wrapper.get()
+    }
+
+    /// Holds a ref on `self` until the returned guard drops.
+    ///
+    /// `self` must not be freed while a frame of this engine is on the
+    /// stack. It frees itself from a task that it queues once the connection
+    /// has closed and nothing holds it, and a VM that is being torn down releases
+    /// that task at once. The close can come from the program, the peer or
+    /// the engine. An entry point that dispatches to a handler, to the TLS
+    /// engine or to the wrapped stream holds this guard, so the free waits
+    /// until the entry point is done.
+    fn keep_alive(&self) -> RefPtr<Self> {
+        debug_assert!(
+            self.ref_count.get() > 0,
+            "UpgradedDuplex entered after its last ref was released"
+        );
+        // SAFETY: `self` is the live heap allocation.
+        unsafe { RefPtr::init_ref(std::ptr::from_ref(self).cast_mut()) }
+    }
+
+    /// A handler or the wrapped stream runs JS, which can close the socket.
+    #[inline]
+    fn debug_assert_kept_alive(&self) {
+        debug_assert!(
+            self.ref_count.get() > u32::from(self.connection_ref.get().is_some()),
+            "UpgradedDuplex dispatch with no keep_alive() on the stack"
+        );
+    }
+
+    /// `self` as the socket handle its `TLSSocket` holds.
+    fn socket(&self) -> bun_uws::SocketTLS<'_> {
+        bun_uws::SocketTLS::from_transport(&self.handle)
+    }
+
+    fn socket_with_owner(&self) -> SocketWithOwner<'_, TLSSocket, true> {
+        // SAFETY: `tls` drops with `self`.
+        unsafe { SocketWithOwner::new(&self.tls, self.socket()) }
+    }
+
+    /// What to dispatch an event to. Every dispatch runs under an entry point's [`Self::keep_alive`].
+    fn listener(&self) -> SocketWithOwner<'_, TLSSocket, true> {
+        self.debug_assert_kept_alive();
+        self.socket_with_owner()
+    }
+}
+
+impl ssl_wrapper::Handler for &UpgradedDuplex {
+    fn on_open(&mut self) {
+        bun_output::scoped_log!(UpgradedDuplex, "onOpen");
+        self.is_open.set(true);
+        TLSSocket::on_transport_open(&self.listener());
+    }
+
+    fn on_data(&mut self, decoded_data: &[u8]) {
+        bun_output::scoped_log!(UpgradedDuplex, "onData ({})", decoded_data.len());
+        TLSSocket::dispatch_data(self.listener(), decoded_data);
+    }
+
+    fn on_handshake(&mut self, handshake_success: bool, ssl_error: us_bun_verify_error_t) {
+        bun_output::scoped_log!(UpgradedDuplex, "onHandshake");
+        TLSSocket::dispatch_handshake(self.listener(), handshake_success as i32, ssl_error);
+        // Retry writes parked during the handshake, like openssl.cpp's `ssl_write_wants_read`.
+        if handshake_success && !self.is_shutdown() {
+            TLSSocket::dispatch_writable(self.listener());
         }
+    }
+
+    fn on_close(&mut self) {
+        bun_output::scoped_log!(UpgradedDuplex, "onClose");
+        self.finish_close();
+    }
+
+    fn on_end(&mut self) -> bool {
+        if self.half_open
+            && let Some(tls) = self.listener().owner().cloned()
+        {
+            fold(tls.on_end());
+        }
+        self.half_open
+    }
+
+    fn write(&mut self, encoded_data: &[u8]) -> usize {
+        self.write_encrypted(encoded_data);
+        encoded_data.len()
     }
 }
 
 impl UpgradedDuplex {
-    fn on_open(this: *mut Self) {
-        bun_output::scoped_log!(UpgradedDuplex, "onOpen");
-        // SAFETY: SSLWrapper handlers ctx is `self as *mut Self`; live for the wrapper's lifetime.
-        let this = unsafe { &mut *this };
-        (this.handlers.on_open)(this.handlers.ctx);
-    }
+    fn finish_close(&self) {
+        let _keep_alive = self.keep_alive();
+        // Keep the wrapper (and so its visited `duplex*` slots) reachable
+        // across `TLSSocket::on_close`, which downgrades the socket's own strong
+        // self-reference and re-enters JS.
+        let js_wrapper = self.js_wrapper;
+        js_wrapper.ensure_still_alive();
 
-    fn on_data(this: *mut Self, decoded_data: &[u8]) {
-        bun_output::scoped_log!(UpgradedDuplex, "onData ({})", decoded_data.len());
-        // SAFETY: SSLWrapper handlers ctx is `self as *mut Self`; live for the wrapper's lifetime.
-        let this = unsafe { &mut *this };
-        (this.handlers.on_data)(this.handlers.ctx, decoded_data);
-    }
-
-    fn on_handshake(this: *mut Self, handshake_success: bool, ssl_error: us_bun_verify_error_t) {
-        bun_output::scoped_log!(UpgradedDuplex, "onHandshake");
-        // SAFETY: SSLWrapper handlers ctx is `self as *mut Self`; live for the wrapper's lifetime.
-        let this = unsafe { &mut *this };
-
-        this.ssl_error = CertError {
-            error_no: ssl_error.error_no,
-            code: ssl_error
-                .code()
-                .filter(|_| ssl_error.error_no != 0)
-                .map(Into::into),
-            reason: ssl_error
-                .reason()
-                .filter(|_| ssl_error.error_no != 0)
-                .map(Into::into),
-        };
-        (this.handlers.on_handshake)(this.handlers.ctx, handshake_success, ssl_error);
-    }
-
-    fn on_close(this: *mut Self) {
-        bun_output::scoped_log!(UpgradedDuplex, "onClose");
-        // SAFETY: SSLWrapper handlers ctx is `self as *mut Self`; live for the wrapper's lifetime.
-        let this = unsafe { &mut *this };
-        // Zig: `defer this.deinit();` — runs after the two calls below.
-
-        (this.handlers.on_close)(this.handlers.ctx);
+        // Taken first: a throw from `duplex.end()` below must not reach the closed socket.
+        if let Some(tls) = self.tls.take() {
+            fold(tls.on_close(self.socket(), 0));
+        }
+        self.release_connection();
         // closes the underlying duplex
-        this.call_write_or_end(None, false);
+        self.call_write_or_end(None, false);
+        // Left paused, a net.Socket transport never reads its peer's FIN and stays open.
+        if self.paused_origin.get() {
+            self.resume_stream();
+        }
 
-        // Early teardown (Zig calls deinit explicitly here; struct itself is dropped later by parent).
-        this.teardown();
+        // Early teardown (a task drops the struct later).
+        self.teardown();
+        js_wrapper.ensure_still_alive();
     }
 
-    fn call_write_or_end(&mut self, data: Option<&[u8]>, msg_more: bool) {
-        // `vm` is always set via `from()`; `None` only in the zeroed placeholder
-        // state, which never reaches here.
-        let Some(vm) = self.vm else { return };
-        if vm.is_shutting_down() {
+    /// `origin[name]()`. A throw goes to `on_error`. False when the call did not complete.
+    fn call_origin(&self, name: &str) -> bool {
+        self.debug_assert_kept_alive();
+        let duplex = self.origin.get();
+        if duplex.is_empty() {
+            return false;
+        }
+        let global = self.global;
+        let result = match duplex.get(&global, name) {
+            Ok(Some(method)) if method.is_callable() => method.call(&global, duplex, &[]),
+            Ok(_) => return false,
+            Err(err) => Err(err),
+        };
+        match result {
+            Ok(_) => true,
+            Err(err) => {
+                self.on_error(global.take_error(err));
+                false
+            }
+        }
+    }
+
+    fn call_write_or_end(&self, data: Option<&[u8]>, msg_more: bool) {
+        self.debug_assert_kept_alive();
+        // No JS duplex to talk to: `teardown` ran, or the owning socket's finalizer abandoned it (`abandon_js_side`).
+        let duplex = self.origin.get();
+        if duplex.is_empty() {
             return;
         }
-        let Some(duplex) = self.origin.get() else {
-            return;
-        };
-        // global is set in `from()` whenever origin is set.
-        let Some(global) = self.global else { return };
+        let global = self.global;
 
-        // Zig `JSValue.getFunction` — `.get()` + callable check (`catch return orelse return`).
+        // Teardown-phase bytes (close_notify / the trailing end()) aimed at a
+        // duplex whose write side already ended (TLS-inception teardown) only
+        // surface a spurious EPIPE - drop them. Ordinary data writes skip the
+        // probe so write-after-end still errors like node.
+        let teardown = data.is_none() || self.is_shutdown();
+        if teardown {
+            // A teardown payload (close_notify) after the transport's readable
+            // side ended has no reader behind it: node writes nothing there,
+            // and a transport that forwards into an auto-ended net.Socket
+            // throws writeAfterFIN (EPIPE). The trailing end() is not a write
+            // and still goes through the writableEnded probe below, so a
+            // half-open transport sees our FIN.
+            if data.is_some() && !self.answered_after_end.get() {
+                match Self::transport_got_eof(duplex, &global) {
+                    Ok(false) => {}
+                    Ok(true) => return,
+                    Err(err) => {
+                        self.on_error(global.take_error(err));
+                        return;
+                    }
+                }
+            }
+            // Node ends no destroyed stream.
+            for property in ["writableEnded", "destroyed"] {
+                match duplex.get(&global, property) {
+                    Ok(Some(done)) if done.to_boolean() => return,
+                    Ok(_) => {}
+                    // Best-effort probe: consume the exception and fall through.
+                    Err(err) => drop(global.take_exception(err)),
+                }
+            }
+        }
+
         let name = if msg_more { "write" } else { "end" };
         let write_or_end = match duplex.get(&global, name) {
             Ok(Some(f)) if f.is_callable() => f,
-            _ => return,
+            Ok(_) => return,
+            Err(err) => {
+                self.on_error(global.take_error(err));
+                return;
+            }
         };
 
         if let Some(data) = data {
             let buffer = match bun_jsc::array_buffer::BinaryType::Buffer.to_js(data, &global) {
                 Ok(b) => b,
                 Err(err) => {
-                    (self.handlers.on_error)(self.handlers.ctx, global.take_exception(err));
+                    self.on_error(global.take_error(err));
                     return;
                 }
             };
             buffer.ensure_still_alive();
 
             if let Err(err) = write_or_end.call(&global, duplex, &[buffer]) {
-                (self.handlers.on_error)(self.handlers.ctx, global.take_exception(err));
+                self.on_error(global.take_error(err));
             }
         } else {
             if let Err(err) = write_or_end.call(&global, duplex, &[JSValue::NULL]) {
-                (self.handlers.on_error)(self.handlers.ctx, global.take_exception(err));
+                self.on_error(global.take_error(err));
             }
         }
     }
 
-    fn internal_write(this: *mut Self, encoded_data: &[u8]) {
-        // SAFETY: SSLWrapper handlers ctx is `self as *mut Self`; live for the wrapper's lifetime.
-        let this = unsafe { &mut *this };
-        this.reset_timeout();
+    /// Not the 'end' event, which a paused transport holds back. No public property tells.
+    fn transport_got_eof(duplex: JSValue, global: &JSGlobalObject) -> JsResult<bool> {
+        let ended = match duplex.get(global, "_readableState")? {
+            Some(state) if state.is_object() => state.get(global, "ended")?,
+            _ => None,
+        };
+        Ok(ended.is_some_and(|ended| ended.to_boolean()))
+    }
 
+    fn write_encrypted(&self, encoded_data: &[u8]) {
         // Possible scenarios:
         // Scenario 1: will not write if vm is shutting down (we cannot do anything about it)
         // Scenario 2: will not write if a exception is thrown (will be handled by onError)
         // Scenario 3: will be queued in memory and will be flushed later
         // Scenario 4: no write/end function exists (will be handled by onError)
-        this.call_write_or_end(Some(encoded_data), true);
+        self.call_write_or_end(Some(encoded_data), true);
     }
 
-    #[uws_callback(export = "UpgradedDuplex__flush")]
-    pub(crate) fn flush(&mut self) {
-        if let Some(wrapper) = &mut self.wrapper {
-            let _ = wrapper.flush();
-        }
-    }
-
-    fn on_internal_receive_data(&mut self, data: &[u8]) {
-        // PORT NOTE: reshaped for borrowck — Zig borrowed `wrapper` then called
-        // `self.resetTimeout()` (which needs &mut self). Reordered: reset first, then borrow.
-        if self.wrapper.is_some() {
-            self.reset_timeout();
-            if let Some(wrapper) = &mut self.wrapper {
-                wrapper.receive_data(data);
-            }
-        }
-    }
-
-    pub(crate) fn on_timeout(&mut self) {
-        bun_output::scoped_log!(UpgradedDuplex, "onTimeout");
-
-        let has_been_cleared = self.event_loop_timer.state == EventLoopTimerState::CANCELLED
-            || self.vm.is_none_or(|vm| {
-                vm.script_execution_status() != bun_jsc::ScriptExecutionStatus::Running
-            });
-
-        self.event_loop_timer.state = EventLoopTimerState::FIRED;
-        self.event_loop_timer.heap = Default::default();
-
-        if has_been_cleared {
+    fn on_internal_receive_data(&self, data: &[u8]) {
+        if let Some(w) = self.wrapper_ref() {
+            w.receive_data(&mut &*self, data);
             return;
         }
-
-        (self.handlers.on_timeout)(self.handlers.ctx);
+        // Engine not up yet - `start_tls` is still queued. Stage the bytes;
+        // `drain_pending` feeds them in as soon as the engine is up.
+        self.pending_data.with_mut(|p| p.extend_from_slice(data));
     }
 
-    pub(crate) fn from(
-        global: &JSGlobalObject,
-        origin: JSValue,
-        handlers: Handlers,
-    ) -> UpgradedDuplex {
-        UpgradedDuplex {
-            vm: Some(global.bun_vm()),
-            origin: StrongOptional::create(origin, global),
-            global: Some(GlobalRef::from(global)),
-            wrapper: None,
-            handlers,
-            ssl_error: CertError::default(),
-            on_data_callback: StrongOptional::empty(),
-            on_end_callback: StrongOptional::empty(),
-            on_writable_callback: StrongOptional::empty(),
-            on_close_callback: StrongOptional::empty(),
-            event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::UpgradedDuplex),
-            current_timeout: 0,
+    /// Replays the bytes that arrived before the engine existed. [`Self::start_tls`] calls it once the engine is up.
+    fn drain_pending(&self) {
+        let _keep_alive = self.keep_alive();
+        // Nothing to replay, or the engine never came up (the socket died
+        // before `start_tls`). Bail before taking so the bytes are not
+        // destroyed by a drain that could not deliver them.
+        if self.wrapper_ref().is_none() {
+            return;
+        }
+        if self.pending_data.get().is_empty() {
+            self.drain_pending_shutdown();
+            return;
+        }
+        // Taking ownership is load-bearing: a re-entrant `teardown()` clears `pending_data`.
+        let staged = self.pending_data.replace(Vec::new());
+        if let Some(w) = self.wrapper_ref() {
+            w.receive_data(&mut &*self, &staged);
+        }
+        self.drain_pending_shutdown();
+    }
+
+    /// After the staged input: a server answers a staged ClientHello before the end().
+    fn drain_pending_shutdown(&self) {
+        if self.pending_shutdown.replace(false) {
+            self.shutdown();
         }
     }
 
-    pub(crate) fn get_js_handlers(&mut self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        let array = JSValue::create_empty_array(global, 4)?;
+    /// A throw from the wrapped stream, or bytes it delivered in a form TLS can't read.
+    fn on_error(&self, err_value: JSValue) {
+        if self.is_open.get() {
+            if let Some(tls) = self.listener().owner().cloned() {
+                fold(tls.handle_error(err_value));
+                return;
+            }
+        } else if let Some(tls) = self.tls.take() {
+            return self.fail_connect(tls);
+        }
+        // The socket has closed: uncaught, like what a transport method throws in node.
+        let vm = self.vm;
+        let _ = vm.uncaught_exception(vm.global(), err_value, false);
+    }
+
+    /// Reports ECONNREFUSED to a socket that never opened. The still-queued `start_tls` then finds no socket to open.
+    fn fail_connect(&self, tls: RefPtr<TLSSocket>) {
+        self.debug_assert_kept_alive();
+        // Neuter the listener thunks while the wrapper is still strongly held.
+        self.teardown();
+        fold(tls.handle_connect_error(bun_sys::SystemErrno::ECONNREFUSED, 0));
+    }
+
+    /// The transport closed, or `start_tls` could not start it.
+    fn release_connection(&self) {
+        if let Some(_connection_ref) = self.connection_ref.take() {
+            // Nothing is left for the owning context to close, and its hook would take a ref.
+            self.abort_handle.leave();
+        }
+    }
+
+    /// The last ref is usually an entry point's guard, which drops while that entry point's `&self` is live: a hop frees `this`.
+    fn queue_free(this: AliasableBox<Self>) {
+        let event_loop = this.vm.event_loop();
+        event_loop.enqueue_task(bun_jsc::Task::new::<UpgradedDuplexFree>(this));
+    }
+
+    /// Deferred from [`Self::upgrade`], so that `on_open` can't re-enter JS before the caller holds the handle.
+    pub(crate) fn start_tls(self: RefPtr<Self>) {
+        // A pre-open error took the socket, and no engine exists whose close would release the connection's ref.
+        if self.tls.is_none() {
+            return self.release_connection();
+        }
+        // The transport closed while this hop was queued: an engine started now could never handshake.
+        if self.pending_close.replace(false) {
+            return self.finish_close();
+        }
+        let ctx = self.ctx.take().expect("start_tls ran twice");
+        let w = self
+            .wrapper
+            .get_or_init(|| SSLWrapper::init_with_ctx(ctx, self.is_client));
+        w.set_server_verify(
+            self.server_verify.request_cert,
+            self.server_verify.reject_unauthorized,
+        );
+        w.start(&mut &*self);
+        self.drain_pending();
+    }
+
+    /// Makes `tls` a TLS socket over the JS stream `origin`. Returns the engine, which frees itself after the close.
+    pub(crate) fn upgrade(
+        global: &JSGlobalObject,
+        context: &bun_jsc::ScriptExecutionContext,
+        origin: JSValue,
+        tls: RefPtr<TLSSocket>,
+        js_wrapper: JSValue,
+        ctx: bun_boringssl_sys::OwnedSslCtx,
+        is_client: bool,
+        server_verify: ServerVerify,
+        half_open: bool,
+    ) -> RefPtr<Self> {
+        js_TLSSocket::duplex_origin_set_cached(js_wrapper, global, origin);
+        // No poll ref: the stream's events drive this engine, so like node's TLSWrap over a JS stream it doesn't hold the loop open.
+        tls.mark_active();
+        let this = bun_core::heap::into_raw(Box::new(UpgradedDuplex {
+            ref_count: Cell::new(1),
+            handle: Default::default(),
+            connection_ref: JsCell::new(None),
+            tls: SocketOwnerRef::new(Some(tls)),
+            ctx: JsCell::new(Some(ctx)),
+            is_open: Cell::new(false),
+            is_client,
+            server_verify,
+            half_open,
+            abort_handle: bun_jsc::AbortHandle::for_owner::<Self>(),
+            context: context.id(),
+            vm: global.bun_vm(),
+            js_wrapper,
+            origin: Cell::new(origin),
+            global: GlobalRef::from(global),
+            wrapper: OnceCell::new(),
+            on_data_callback: Cell::new(JSValue::ZERO),
+            on_end_callback: Cell::new(JSValue::ZERO),
+            on_close_callback: Cell::new(JSValue::ZERO),
+            pending_data: JsCell::new(Vec::new()),
+            pending_close: Cell::new(false),
+            pending_shutdown: Cell::new(false),
+            paused_origin: Cell::new(false),
+            answered_after_end: Cell::new(false),
+        }));
+        LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the ref it was made with.
+        let engine = unsafe { RefPtr::from_raw(this) };
+        engine.connection_ref.set(Some(engine.clone()));
+        // SAFETY: `engine` is `this`.
+        unsafe { engine.handle.set(this) };
+        engine.socket_with_owner().attach();
+        // SAFETY: fully initialised and heap-pinned; dropping the handle disarms it.
+        unsafe { bun_jsc::AbortHandle::arm_owner(this, context) };
+        let task = bun_jsc::Task::new::<Self>(engine.clone());
+        engine.vm.event_loop().enqueue_task(task);
+        engine
+    }
+
+    pub(crate) fn get_js_handlers(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
+        let array = JSValue::create_empty_array(global, 3)?;
         array.ensure_still_alive();
 
-        let this_ptr = std::ptr::from_mut(self).cast::<c_void>();
+        let this_ptr = std::ptr::from_ref(self).cast_mut().cast::<c_void>();
+        let js_wrapper = self.js_wrapper;
         array.put_index(
             global,
             0,
             lazy_js_handler(
-                &mut self.on_data_callback,
+                &self.on_data_callback,
+                js_wrapper,
+                js_TLSSocket::duplex_on_data_set_cached,
                 global,
-                __jsc_host_on_received_data,
+                listeners::Bun__UpgradedDuplex__onReceivedData,
                 this_ptr,
             ),
         )?;
@@ -275,9 +530,11 @@ impl UpgradedDuplex {
             global,
             1,
             lazy_js_handler(
-                &mut self.on_end_callback,
+                &self.on_end_callback,
+                js_wrapper,
+                js_TLSSocket::duplex_on_end_set_cached,
                 global,
-                __jsc_host_on_end,
+                listeners::Bun__UpgradedDuplex__onEnd,
                 this_ptr,
             ),
         )?;
@@ -285,19 +542,11 @@ impl UpgradedDuplex {
             global,
             2,
             lazy_js_handler(
-                &mut self.on_writable_callback,
+                &self.on_close_callback,
+                js_wrapper,
+                js_TLSSocket::duplex_on_close_set_cached,
                 global,
-                __jsc_host_on_writable,
-                this_ptr,
-            ),
-        )?;
-        array.put_index(
-            global,
-            3,
-            lazy_js_handler(
-                &mut self.on_close_callback,
-                global,
-                __jsc_host_on_close_js,
+                listeners::Bun__UpgradedDuplex__onCloseJS,
                 this_ptr,
             ),
         )?;
@@ -305,329 +554,230 @@ impl UpgradedDuplex {
         Ok(array)
     }
 
-    pub(crate) fn start_tls(
-        &mut self,
-        ssl_options: &crate::server::server_config::SSLConfig,
-        is_client: bool,
-    ) -> Result<(), bun_core::Error> {
-        // TODO(port): narrow error set
-        self.wrapper = Some(super::ssl_wrapper::init(
-            ssl_options,
-            is_client,
-            super::ssl_wrapper::Handlers {
-                ctx: std::ptr::from_mut::<UpgradedDuplex>(self),
-                on_open: Self::on_open,
-                on_handshake: Self::on_handshake,
-                on_data: Self::on_data,
-                on_close: Self::on_close,
-                write: Self::internal_write,
-            },
-        )?);
-
-        self.wrapper.as_mut().unwrap().start();
-        Ok(())
-    }
-
-    /// Adopts `ctx` (one ref) — freed on both success (via `wrapper.deinit`) and
-    /// error. Mirrors `start_tls` but skips the
-    /// `SSLConfig.asUSockets() → us_ssl_ctx_from_options()` round-trip so a
-    /// memoised `SecureContext` can be reused on the duplex/named-pipe path.
-    pub(crate) fn start_tls_with_ctx(
-        &mut self,
-        ctx: *mut bun_boringssl_sys::SSL_CTX,
-        is_client: bool,
-    ) -> Result<(), bun_core::Error> {
-        // TODO(port): narrow error set
-        // errdefer SSL_CTX_free(ctx) — free the adopted ref on the error path only.
-        let ctx_guard = scopeguard::guard(ctx, |ctx| {
-            // SAFETY: ctx is a valid SSL_CTX* with one ref adopted by this fn.
-            unsafe { bun_boringssl_sys::SSL_CTX_free(ctx) };
-        });
-        let ctx_nn =
-            NonNull::new(ctx).expect("caller passes a non-null SSL_CTX* with one adopted ref");
-        self.wrapper = Some(WrapperType::init_with_ctx(
-            ctx_nn,
-            is_client,
-            super::ssl_wrapper::Handlers {
-                ctx: std::ptr::from_mut::<UpgradedDuplex>(self),
-                on_open: Self::on_open,
-                on_handshake: Self::on_handshake,
-                on_data: Self::on_data,
-                on_close: Self::on_close,
-                write: Self::internal_write,
-            },
-        )?);
-        // Success: disarm the errdefer.
-        scopeguard::ScopeGuard::into_inner(ctx_guard);
-
-        self.wrapper.as_mut().unwrap().start();
-        Ok(())
-    }
-
-    #[uws_callback(export = "UpgradedDuplex__encode_and_write")]
-    pub(crate) fn encode_and_write(&mut self, data: &[u8]) -> i32 {
-        bun_output::scoped_log!(UpgradedDuplex, "encodeAndWrite (len: {})", data.len());
-        if let Some(wrapper) = &mut self.wrapper {
-            return i32::try_from(wrapper.write_data(data).unwrap_or(0)).expect("int cast");
+    /// Runs when the connection closes or fails to open, and again in `Drop`. Idempotent.
+    fn teardown(&self) {
+        bun_output::scoped_log!(UpgradedDuplex, "deinit");
+        if let Some(w) = self.wrapper_ref() {
+            w.deinit();
         }
-        0
+
+        // A late event of `origin` finds no function data instead of a freed `*mut Self`.
+        self.origin.set(JSValue::ZERO);
+        for cb in [
+            &self.on_data_callback,
+            &self.on_end_callback,
+            &self.on_close_callback,
+        ] {
+            let value = cb.get();
+            if !value.is_empty() {
+                host_fn::set_function_data(value, None);
+                cb.set(JSValue::ZERO);
+            }
+        }
+        self.pending_data.set(Vec::new());
+        self.pending_close.set(false);
+        self.pending_shutdown.set(false);
+    }
+}
+
+impl Transport for UpgradedDuplex {
+    /// See `is_shutdown` for the not-yet-started case.
+    fn is_closed(&self) -> bool {
+        self.wrapper_ref().is_some_and(|w| w.is_closed())
     }
 
-    #[uws_callback(export = "UpgradedDuplex__raw_write")]
-    pub(crate) fn raw_write(&mut self, encoded_data: &[u8]) -> i32 {
-        Self::internal_write(std::ptr::from_mut::<Self>(self), encoded_data);
+    /// `None` means `start_tls` has not run yet, not shut down.
+    fn is_shutdown(&self) -> bool {
+        self.wrapper_ref().is_some_and(|w| w.is_write_shutdown())
+    }
+
+    fn write(&self, data: &[u8]) -> (i32, i32) {
+        bun_output::scoped_log!(UpgradedDuplex, "write (len: {})", data.len());
+        let _keep_alive = self.keep_alive();
+        let Some(w) = self.wrapper_ref() else {
+            return (0, 0);
+        };
+        if w.flags.received_ssl_shutdown() {
+            self.answered_after_end.set(true);
+        }
+        let written = w.write_data(&mut &*self, data).unwrap_or(0);
+        (i32::try_from(written).expect("int cast"), 0)
+    }
+
+    fn raw_write(&self, encoded_data: &[u8]) -> i32 {
+        let _keep_alive = self.keep_alive();
+        self.write_encrypted(encoded_data);
         i32::try_from(encoded_data.len()).expect("int cast")
     }
 
-    #[uws_callback(export = "UpgradedDuplex__close")]
-    pub(crate) fn close(&mut self) {
-        if let Some(wrapper) = &mut self.wrapper {
-            let _ = wrapper.shutdown(true);
-        }
-    }
-
-    #[uws_callback(export = "UpgradedDuplex__shutdown")]
-    pub(crate) fn shutdown(&mut self) {
-        if let Some(wrapper) = &mut self.wrapper {
-            let _ = wrapper.shutdown(false);
-        }
-    }
-
-    #[uws_callback(export = "UpgradedDuplex__shutdown_read")]
-    pub(crate) fn shutdown_read(&mut self) {
-        if let Some(wrapper) = &mut self.wrapper {
-            let _ = wrapper.shutdown_read();
-        }
-    }
-
-    #[uws_callback(export = "UpgradedDuplex__is_shutdown", no_catch)]
-    pub(crate) fn is_shutdown(&self) -> bool {
-        if let Some(wrapper) = &self.wrapper {
-            return wrapper.is_shutdown();
-        }
-        true
-    }
-
-    #[uws_callback(export = "UpgradedDuplex__is_closed", no_catch)]
-    pub(crate) fn is_closed(&self) -> bool {
-        if let Some(wrapper) = &self.wrapper {
-            return wrapper.is_closed();
-        }
-        true
-    }
-
-    #[uws_callback(export = "UpgradedDuplex__is_established", no_catch)]
-    pub(crate) fn is_established(&self) -> bool {
-        !self.is_closed()
-    }
-
-    pub(crate) fn ssl(&self) -> Option<*mut bun_boringssl_sys::SSL> {
-        if let Some(wrapper) = &self.wrapper {
-            return wrapper.ssl.map(|p| p.as_ptr());
-        }
-        None
-    }
-
-    #[uws_callback(export = "UpgradedDuplex__ssl_error", no_catch)]
-    pub(crate) fn ssl_error(&self) -> us_bun_verify_error_t {
-        us_bun_verify_error_t {
-            error_no: self.ssl_error.error_no,
-            code: self
-                .ssl_error
-                .code
-                .as_deref()
-                .map_or(c"".as_ptr(), |c| c.as_ptr()),
-            reason: self
-                .ssl_error
-                .reason
-                .as_deref()
-                .map_or(c"".as_ptr(), |c| c.as_ptr()),
-            // TODO(port): us_bun_verify_error_t may have more fields; Zig used implicit defaults.
-        }
-    }
-
-    pub(crate) fn reset_timeout(&mut self) {
-        self.set_timeout_in_milliseconds(self.current_timeout);
-    }
-
-    pub(crate) fn set_timeout_in_milliseconds(&mut self, ms: c_uint) {
-        if self.event_loop_timer.state == EventLoopTimerState::ACTIVE {
-            timer_all().remove(&raw mut self.event_loop_timer);
-        }
-        self.current_timeout = ms;
-
-        // if the interval is 0 means that we stop the timer
-        if ms == 0 {
+    /// Half-close like `us_internal_ssl_shutdown`: close_notify (none mid-handshake), then end().
+    fn shutdown(&self) {
+        let _keep_alive = self.keep_alive();
+        let Some(w) = self.wrapper_ref() else {
+            self.pending_shutdown.set(true);
             return;
-        }
-
-        // reschedule the timer
-        // PORT NOTE: `EventLoopTimer.next` is the lower-tier `ElTimespec` stub;
-        // bridge from `bun_core::Timespec` until the lower tier switches.
-        let next =
-            bun_core::Timespec::ms_from_now(bun_core::TimespecMockMode::AllowMockedTime, ms as i64);
-        self.event_loop_timer.next = ElTimespec {
-            sec: next.sec,
-            nsec: next.nsec,
         };
-        timer_all().insert(&raw mut self.event_loop_timer);
+        let _ = w.shutdown(&mut &*self, false);
+        self.call_write_or_end(None, false);
     }
 
-    #[uws_callback(export = "UpgradedDuplex__set_timeout")]
-    pub(crate) fn set_timeout(&mut self, seconds: c_uint) {
-        bun_output::scoped_log!(UpgradedDuplex, "setTimeout({})", seconds);
-        self.set_timeout_in_milliseconds(seconds * 1000);
+    fn close(&self) {
+        let _keep_alive = self.keep_alive();
+        let Some(w) = self.wrapper_ref() else {
+            // `start_tls` is still queued: no SSL, and no close callback yet.
+            self.pending_close.set(true);
+            return;
+        };
+        let _ = w.shutdown(&mut &*self, true);
     }
 
-    /// Side-effecting teardown shared by `on_close` (early) and `Drop` (final).
-    /// Idempotent — resets to empty state. Not the public API; callers drop the struct.
-    fn teardown(&mut self) {
-        bun_output::scoped_log!(UpgradedDuplex, "deinit");
-        // clear the timer
-        self.set_timeout(0);
+    /// https://github.com/nodejs/node/blob/v26.3.0/lib/internal/js_stream_socket.js#L117-L125
+    fn pause_stream(&self) -> bool {
+        let _keep_alive = self.keep_alive();
+        // Like a connecting fd: `on_open` forgets the owner's pause, so nothing would resume this one.
+        let paused = self.wrapper_ref().is_some() && self.call_origin("pause");
+        self.paused_origin.set(self.paused_origin.get() || paused);
+        paused
+    }
 
-        self.wrapper = None; // Drop runs SSLWrapper teardown
+    fn resume_stream(&self) -> bool {
+        let _keep_alive = self.keep_alive();
+        self.paused_origin.set(false);
+        self.call_origin("resume")
+    }
 
-        self.origin.deinit();
-        if let Some(callback) = self.on_data_callback.get() {
-            host_fn::set_function_data(callback, None);
-            self.on_data_callback.deinit();
+    fn shutdown_read(&self) {
+        if let Some(w) = self.wrapper_ref() {
+            w.shutdown_read();
         }
-        if let Some(callback) = self.on_end_callback.get() {
-            host_fn::set_function_data(callback, None);
-            self.on_end_callback.deinit();
+    }
+
+    fn flush(&self) {
+        let _keep_alive = self.keep_alive();
+        if let Some(w) = self.wrapper_ref() {
+            w.flush(&mut &*self);
         }
-        if let Some(callback) = self.on_writable_callback.get() {
-            host_fn::set_function_data(callback, None);
-            self.on_writable_callback.deinit();
-        }
-        if let Some(callback) = self.on_close_callback.get() {
-            host_fn::set_function_data(callback, None);
-            self.on_close_callback.deinit();
-        }
-        self.ssl_error = CertError::default();
+    }
+
+    fn ssl(&self) -> Option<*mut bun_boringssl_sys::SSL> {
+        Some(self.wrapper_ref()?.ssl()?.as_ptr())
+    }
+
+    /// The JS duplex may be dead too, so the SSL shutdown that follows writes no close_notify and ends nothing.
+    fn abandon_js_side(&self) {
+        self.origin.set(JSValue::ZERO);
+    }
+
+    fn write_runs_js(&self) -> bool {
+        true
     }
 }
 
 impl Drop for UpgradedDuplex {
     fn drop(&mut self) {
+        debug_assert_eq!(self.ref_count.get(), 0);
+        LIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
         self.teardown();
     }
 }
 
-#[bun_jsc::host_fn]
-fn on_received_data(global: &JSGlobalObject, frame: &CallFrame) -> JsResult<JSValue> {
+// `close` may re-enter (`on_close`) and queue the free of `this`.
+bun_jsc::impl_abort_handle_owner!(UpgradedDuplex, abort_handle, |this, _cause| {
+    // SAFETY: trait contract: `this` is live (armed, so `Drop` has not run).
+    unsafe { &*this }.close()
+});
+
+impl bun_event_loop::Taskable for UpgradedDuplex {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::UpgradedDuplex;
+    type Payload = RefPtr<Self>;
+    /// A `start_tls` that never ran made no engine, so no close detached the socket.
+    fn release_unrun(engine: Self::Payload) {
+        if let Some(tls) = engine.tls.take() {
+            // Neuter the listener thunks while the wrapper is still strongly held.
+            engine.teardown();
+            // `Err` is left for the release dispatcher's fold.
+            let _ = tls.on_close(engine.socket(), 0);
+        }
+        engine.release_connection();
+    }
+    /// The hop continues the script that upgraded the stream: once that context has stopped, `start_tls` must not run.
+    fn context(engine: &Self::Payload) -> bun_event_loop::ContextId {
+        engine.context
+    }
+}
+
+/// [`UpgradedDuplex::queue_free`]'s task.
+pub(crate) struct UpgradedDuplexFree;
+impl bun_event_loop::Taskable for UpgradedDuplexFree {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::UpgradedDuplexFree;
+    type Payload = AliasableBox<UpgradedDuplex>;
+    fn release_unrun(_: Self::Payload) {}
+    fn context(engine: &Self::Payload) -> bun_event_loop::ContextId {
+        engine.context
+    }
+}
+
+// SAFETY (all three listeners): the function data is the `*mut UpgradedDuplex`
+// installed by `get_js_handlers`; `teardown` clears it before the storage is
+// freed, so a non-null data pointer is live for the call.
+
+pub(crate) fn on_received_data<'a>(
+    cx: &mut JsScope<'a>,
+    callee: JsLocal<'a>,
+    data: DuplexChunk<'a>,
+) {
     bun_output::scoped_log!(UpgradedDuplex, "onReceivedData");
 
-    let function = frame.callee();
-    let args = frame.arguments_old::<1>();
-
-    if let Some(self_ptr) = host_fn::get_function_data(function) {
-        // SAFETY: function data was set to *mut UpgradedDuplex in get_js_handlers.
-        let this = unsafe { bun_ptr::callback_ctx::<UpgradedDuplex>(self_ptr) };
-        if args.len >= 1 {
-            let data_arg = args.ptr[0];
-            if this.origin.has() {
-                if data_arg.is_empty_or_undefined_or_null() {
-                    return Ok(JSValue::UNDEFINED);
-                }
-                if let Some(array_buffer) = data_arg.as_array_buffer(global) {
-                    // yay we can read the data
-                    let payload = array_buffer.slice();
+    if let Some(self_ptr) = host_fn::get_function_data(callee.to_js()) {
+        // SAFETY: see the note above.
+        let this = unsafe { &*self_ptr.cast::<UpgradedDuplex>() };
+        let _keep_alive = this.keep_alive();
+        if !this.origin.get().is_empty() {
+            match data {
+                DuplexChunk::None => {}
+                // The bytes are copied before a handler of the socket runs.
+                DuplexChunk::Bytes(buffer) => buffer.with_bytes(&cx.heap, |payload| {
                     this.on_internal_receive_data(payload);
-                } else {
+                }),
+                DuplexChunk::Other(_) => {
                     // node.js errors in this case with the same error, lets keep it consistent
-                    let error_value = global
+                    let error_value = cx
+                        .global()
                         .err(
                             bun_jsc::ErrorCode::STREAM_WRAP,
                             format_args!("Stream has StringDecoder set or is in objectMode"),
                         )
                         .to_js();
                     error_value.ensure_still_alive();
-                    (this.handlers.on_error)(this.handlers.ctx, error_value);
+                    this.on_error(error_value);
                 }
             }
         }
     }
-    Ok(JSValue::UNDEFINED)
 }
 
-#[bun_jsc::host_fn]
-fn on_end(_global: &JSGlobalObject, frame: &CallFrame) -> JsResult<JSValue> {
+pub(crate) fn on_end(_: &mut JsScope<'_>, callee: JsLocal<'_>) {
     bun_output::scoped_log!(UpgradedDuplex, "onEnd");
-    let function = frame.callee();
 
-    if let Some(self_ptr) = host_fn::get_function_data(function) {
-        // SAFETY: function data was set to *mut UpgradedDuplex in get_js_handlers.
-        let this = unsafe { bun_ptr::callback_ctx::<UpgradedDuplex>(self_ptr) };
+    if let Some(self_ptr) = host_fn::get_function_data(callee.to_js()) {
+        // SAFETY: see the note above.
+        let this = unsafe { &*self_ptr.cast::<UpgradedDuplex>() };
+        let _keep_alive = this.keep_alive();
 
-        if this.wrapper.is_some() {
-            (this.handlers.on_end)(this.handlers.ctx);
+        // Like node's JSStreamSocket. Ahead of staged bytes too: no handshake can complete after it.
+        if let Some(tls) = this.listener().owner().cloned() {
+            fold(tls.on_end());
         }
     }
-    Ok(JSValue::UNDEFINED)
 }
 
-#[bun_jsc::host_fn]
-fn on_writable(_global: &JSGlobalObject, frame: &CallFrame) -> JsResult<JSValue> {
-    bun_output::scoped_log!(UpgradedDuplex, "onWritable");
-
-    let function = frame.callee();
-
-    if let Some(self_ptr) = host_fn::get_function_data(function) {
-        // SAFETY: function data was set to *mut UpgradedDuplex in get_js_handlers.
-        let this = unsafe { bun_ptr::callback_ctx::<UpgradedDuplex>(self_ptr) };
-        // flush pending data
-        if let Some(wrapper) = &mut this.wrapper {
-            let _ = wrapper.flush();
-        }
-        // call onWritable (will flush on demand)
-        (this.handlers.on_writable)(this.handlers.ctx);
-    }
-
-    Ok(JSValue::UNDEFINED)
-}
-
-#[bun_jsc::host_fn]
-fn on_close_js(_global: &JSGlobalObject, frame: &CallFrame) -> JsResult<JSValue> {
+pub(crate) fn on_close_js(_: &mut JsScope<'_>, callee: JsLocal<'_>) {
     bun_output::scoped_log!(UpgradedDuplex, "onCloseJS");
 
-    let function = frame.callee();
-
-    if let Some(self_ptr) = host_fn::get_function_data(function) {
-        // SAFETY: function data was set to *mut UpgradedDuplex in get_js_handlers.
-        let this = unsafe { bun_ptr::callback_ctx::<UpgradedDuplex>(self_ptr) };
+    if let Some(self_ptr) = host_fn::get_function_data(callee.to_js()) {
+        // SAFETY: see the note above.
+        let this = unsafe { &*self_ptr.cast::<UpgradedDuplex>() };
         // flush pending data
-        if let Some(wrapper) = &mut this.wrapper {
-            let _ = wrapper.shutdown(true);
-        }
-    }
-
-    Ok(JSValue::UNDEFINED)
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// `bun_uws::UpgradedDuplex` link-time-dispatch shims (cycle break).
-//
-// `src/uws_sys/lib.rs` declares `UpgradedDuplex` as an opaque handle and binds
-// these symbols via `extern "C"` so the low-tier socket dispatch can call into
-// the runtime without an upward crate dep. Signatures MUST match the
-// `unsafe extern "C"` block there.
-//
-// All but `ssl` are emitted by `#[uws_callback(export = "...")]` on the
-// inherent methods above; `ssl` keeps a hand-written shim because the safe
-// method returns `Option<*mut SSL>` while the C ABI flattens to a nullable
-// raw pointer.
-// ──────────────────────────────────────────────────────────────────────────
-
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn UpgradedDuplex__ssl(this: *const c_void) -> *mut bun_boringssl_sys::SSL {
-    // SAFETY: `this` is a live `*const UpgradedDuplex` from the uws_sys opaque handle.
-    unsafe {
-        (*this.cast::<UpgradedDuplex>())
-            .ssl()
-            .unwrap_or(core::ptr::null_mut())
+        this.close();
     }
 }
-
-// ported from: src/runtime/socket/UpgradedDuplex.zig

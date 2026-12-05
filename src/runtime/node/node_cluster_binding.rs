@@ -4,34 +4,27 @@
 //   at all. It should happen in the protocol before it reaches JS.
 // - We should not be creating JSFunction's in process.nextTick.
 
-use bun_core::String as BunString;
-use bun_jsc::ipc::{IsInternal, SerializeAndSendResult};
-use bun_jsc::{CallFrame, JSGlobalObject, JSValue, JsResult, StringJsc as _, StrongOptional};
+use crate::ipc::{IsInternal, SerializeAndSendResult};
+use bun_jsc::bindgen::{Callable, JsLocal, JsScope};
+use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::{JSGlobalObject, JSObject, JSValue, JsResult, StrongOptional};
 
 use crate::api::bun::subprocess::Subprocess;
+use crate::generated_bindgen::node_cluster_binding::{
+    BindAddress, BindAddressType, BindResult, BoundHandle,
+};
 
-// PORT NOTE: struct moved to `bun_jsc::ipc` (cycle-break per docs/PORTING.md) —
+// Struct lives in `crate::ipc` —
 // `SendQueue` stores one inline so it must live at that tier. Re-exported here so
 // existing `bun_runtime` paths (`node_cluster_binding::InternalMsgHolder`) keep working.
-pub use bun_jsc::ipc::InternalMsgHolder;
+pub(crate) use crate::ipc::InternalMsgHolder;
 
 bun_output::declare_scope!(IPC, visible);
 
-// `JSGlobalObject` is `#[repr(C)]` with `UnsafeCell<[u8; 0]>` — `&JSGlobalObject`
-// is ABI-identical to a non-null pointer with no `readonly`/`noalias`. Both
-// shims take only the global plus by-value `JSValue`s, so the validity proof
-// lives in the type signature.
-unsafe extern "C" {
-    pub safe fn Bun__Process__queueNextTick1(global: &JSGlobalObject, f: JSValue, arg: JSValue);
-    pub(crate) safe fn Process__emitErrorEvent(global: &JSGlobalObject, value: JSValue);
-}
-
-// TODO(port): `pub var` mutable global with !Sync fields (Strong). Only ever accessed on the
-// JS thread; wrap in a JS-thread-local cell or assert const-init of fields.
-// PORT NOTE: ArrayHashMap::new() is not const, so the global is lazily seeded on first
+// ArrayHashMap::new() is not const, so the global is lazily seeded on first
 // access via `child_singleton()`.
-// PORTING.md §Global mutable state: JS-thread-only singleton with `!Sync`
-// fields (`Strong`). RacyCell — single-thread access is the contract.
+// One for each JS thread: a `Strong` belongs to the VM that made it.
+#[thread_local]
 pub(crate) static CHILD_SINGLETON: bun_core::RacyCell<Option<InternalMsgHolder>> =
     bun_core::RacyCell::new(None);
 
@@ -39,167 +32,158 @@ pub(crate) static CHILD_SINGLETON: bun_core::RacyCell<Option<InternalMsgHolder>>
 ///
 /// Centralises the `RacyCell<Option<_>> → &mut InternalMsgHolder` deref so the
 /// three host-fn callers stay safe at the call site (PORTING.md §Global mutable
-/// state — same shape as `cron::vm_mut`). Callers must be on the JS thread and
+/// state). Callers must be on the JS thread and
 /// must not hold the borrow across a re-entrant `child_singleton()` call.
 #[inline]
 fn child_singleton<'a>() -> &'a mut InternalMsgHolder {
-    // SAFETY: only called on the single JS thread; mirrors Zig `pub var`
-    // access. `RacyCell::get` returns `*mut Option<_>`; the `Option` lives in
-    // `'static` storage so the returned `&mut` is valid for any caller-chosen
-    // `'a`. Aliasing: each of the three callers borrows for a single
-    // statement/block with no nested call to this fn.
+    // SAFETY: `RacyCell::get` returns `*mut Option<_>` into this thread's
+    // storage, which outlives every caller on this thread. Aliasing: no caller uses its borrow after a call that
+    // can get here again.
     unsafe { (*CHILD_SINGLETON.get()).get_or_insert_with(Default::default) }
 }
 
-#[bun_jsc::host_fn]
-pub(crate) fn send_helper_child(global: &JSGlobalObject, frame: &CallFrame) -> JsResult<JSValue> {
-    bun_output::scoped_log!(IPC, "sendHelperChild");
-
-    let arguments = frame.arguments_old::<3>().ptr;
-    let message = arguments[0];
-    let handle = arguments[1];
-    let callback = arguments[2];
-
-    let vm = global.bun_vm().as_mut();
-    // SAFETY: `bun_vm()` never returns null for a Bun-owned global; sole &mut on JS thread.
-
-    if vm.ipc.is_none() {
-        return Ok(JSValue::FALSE);
-    }
-    if message.is_undefined() {
-        return Err(global.throw_missing_arguments_value(&["message"]));
-    }
-    if !handle.is_null() {
-        return Err(global.throw(format_args!("passing 'handle' not implemented yet")));
-    }
-    if !message.is_object() {
-        return Err(global.throw_invalid_argument_type_value("message", "object", message));
-    }
-    let singleton = child_singleton();
-    if callback.is_function() {
-        // TODO: remove this strong. This is expensive and would be an easy way to create a memory leak.
-        // These sequence numbers shouldn't exist from JavaScript's perspective at all.
-        let _ = singleton
-            .callbacks
-            .put(singleton.seq, StrongOptional::create(callback, global));
-    }
-
-    // sequence number for InternalMsgHolder
-    message.put(global, b"seq", JSValue::js_number(singleton.seq as f64));
-    singleton.seq = singleton.seq.wrapping_add(1);
-
-    // similar code as Bun__Process__send
-    #[cfg(debug_assertions)]
-    {
-        let mut formatter = bun_jsc::console_object::Formatter::new(global);
-        bun_output::scoped_log!(
-            IPC,
-            "child: {}",
-            bun_jsc::console_object::formatter::ZigFormatter::new(&mut formatter, message)
-        );
-    }
-
-    let ipc_instance = vm.get_ipc_instance().unwrap();
-    // SAFETY: `get_ipc_instance` returns a live owned IPCInstance pointer; sole &mut on JS thread.
-    let ipc_instance = unsafe { &mut *ipc_instance };
-
-    #[bun_jsc::host_fn]
-    fn impl_(global_: &JSGlobalObject, frame_: &CallFrame) -> JsResult<JSValue> {
-        let arguments_ = frame_.arguments_old::<1>();
-        let arguments_ = arguments_.slice();
-        let ex = arguments_[0];
-        Process__emitErrorEvent(global_, ex.to_error().unwrap_or(ex));
-        Ok(JSValue::UNDEFINED)
-    }
-
-    let good = ipc_instance.data.serialize_and_send(
-        global,
-        message,
-        IsInternal::Internal,
-        JSValue::NULL,
-        None,
-    );
-
-    if good == SerializeAndSendResult::Failure {
-        let ex = global.create_type_error_instance(format_args!("sendInternal() failed"));
-        ex.put(
-            global,
-            b"syscall",
-            BunString::static_str("write").to_js(global)?,
-        );
-        let fnvalue =
-            bun_jsc::JSFunction::create(global, "", __jsc_host_impl_, 1, Default::default());
-        JSValue::call_next_tick_1(fnvalue, global, ex)?;
-        return Ok(JSValue::FALSE);
-    }
-
-    Ok(if good == SerializeAndSendResult::Success {
-        JSValue::TRUE
-    } else {
-        JSValue::FALSE
-    })
-}
-
-#[bun_jsc::host_fn]
-pub(crate) fn on_internal_message_child(
-    global: &JSGlobalObject,
-    frame: &CallFrame,
-) -> JsResult<JSValue> {
+pub(crate) fn on_internal_message_child<'a>(
+    cx: &mut JsScope<'a>,
+    worker: JsLocal<'a>,
+    callback: JsLocal<'a>,
+) -> JsResult<()> {
     bun_output::scoped_log!(IPC, "onInternalMessageChild");
-    let arguments = frame.arguments_old::<2>().ptr;
+    let global = cx.global();
     let singleton = child_singleton();
     // TODO: we should not create two jsc.Strong.Optional here. If absolutely necessary, a single Array. should be all we use.
-    singleton.worker = StrongOptional::create(arguments[0], global);
-    singleton.cb = StrongOptional::create(arguments[1], global);
-    singleton.flush(global)?;
-    Ok(JSValue::UNDEFINED)
+    singleton.worker = StrongOptional::create(worker.to_js(), global);
+    singleton.cb = StrongOptional::create(callback.to_js(), global);
+    for message in core::mem::take(&mut singleton.messages) {
+        if let Some(message) = message.get() {
+            handle_internal_message_child(global, message, JSValue::NULL)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_child_listening() -> bool {
+    child_singleton().is_ready()
 }
 
 pub(crate) fn handle_internal_message_child(
     global: &JSGlobalObject,
     message: JSValue,
+    handle: JSValue,
 ) -> JsResult<()> {
     bun_output::scoped_log!(IPC, "handleInternalMessageChild");
 
-    child_singleton().dispatch(message, global)
+    // A worker that hasn't loaded node:cluster has no server to close first. If it loads later, it finds the message.
+    if !is_child_listening()
+        && message.is_object()
+        && let Some(act) = message.get(global, "act")?
+        && act.is_string()
+        && act.to_bun_string(global)?.eq_ascii(b"disconnect")
+    {
+        crate::hw_exports::close_child_ipc(global);
+    }
+
+    let singleton = child_singleton();
+    let Some((cb, worker)) = singleton.cb.get().zip(singleton.worker.get()) else {
+        // Queued messages drop their handle; the cluster listener is
+        // installed before any handle-bearing reply can arrive.
+        singleton.enqueue(message, global);
+        return Ok(());
+    };
+    global.bun_vm().event_loop().run_callback(
+        bun_event_loop::ContextId::NONE,
+        cb,
+        global,
+        worker,
+        &[message, handle],
+    );
+    Ok(())
 }
 
-#[bun_jsc::host_fn]
-pub(crate) fn send_helper_primary(global: &JSGlobalObject, frame: &CallFrame) -> JsResult<JSValue> {
+pub(crate) fn send_helper_primary<'a>(
+    cx: &mut JsScope<'a>,
+    process_handle: Option<&bun_ptr::RefPtr<Subprocess>>,
+    message: JsLocal<'a, JSObject>,
+    handle: Option<JsLocal<'a, JSObject>>,
+    callback: Option<JsLocal<'a, Callable>>,
+) -> JsResult<Option<bool>> {
     bun_output::scoped_log!(IPC, "sendHelperPrimary");
 
-    let arguments = frame.arguments_old::<4>().ptr;
-    // `as_class_ref` is the safe shared-borrow downcast (centralised deref
-    // proof in `JSValue`); `Subprocess::ipc(&self)` projects the `JsCell`.
-    let subprocess = arguments[0].as_class_ref::<Subprocess<'_>>().unwrap();
-    let message = arguments[1];
-    let handle = arguments[2];
-    let callback = arguments[3];
+    // `cluster.Worker({ process })` accepts any object, so `process[kHandle]`
+    // is `undefined` unless `cluster.fork()` created the process; Node's
+    // `sendHelper` returns false for a worker with no IPC channel.
+    let Some(subprocess) = process_handle else {
+        return Ok(None);
+    };
+    let global = cx.global();
+    let message = message.to_js();
 
     let Some(ipc_data) = subprocess.ipc() else {
-        return Ok(JSValue::FALSE);
+        return Ok(None);
     };
 
-    if message.is_undefined() {
-        return Err(global.throw_missing_arguments_value(&["message"]));
+    let mut native_handle: Option<crate::ipc::Handle> = None;
+    if let Some(handle) = handle {
+        let handle = handle.to_js();
+        let Some(fd_value) = handle.get(global, "fd")? else {
+            return Err(global.throw(format_args!("cluster handle is missing 'fd'")));
+        };
+        if !fd_value.is_number() {
+            return Err(global.throw_invalid_argument_type_value("handle.fd", "number", fd_value));
+        }
+        #[cfg(not(windows))]
+        let native_fd = {
+            let raw_fd = fd_value.to_int32();
+            if raw_fd < 0 {
+                return Ok(None);
+            }
+            bun_sys::Fd::from_crt(raw_fd)
+        };
+        #[cfg(windows)]
+        let native_fd = {
+            let raw = fd_value.to_number(global)?;
+            if !(raw.is_finite() && raw >= 0.0) {
+                return Ok(None);
+            }
+            bun_sys::Fd::from_system(raw as u64 as usize as *mut core::ffi::c_void)
+        };
+        message.put(global, b"$hasHandle", JSValue::TRUE);
+        #[cfg(windows)]
+        {
+            if subprocess.has_exited() {
+                return Ok(None);
+            }
+            let peer_pid = subprocess.pid() as u32;
+            native_handle = crate::ipc::Handle::init_export(native_fd, peer_pid, handle, false);
+            if native_handle.is_none() {
+                return Ok(None);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            native_handle = match crate::ipc::Handle::init_dup(native_fd, handle, false) {
+                Ok(h) => Some(h),
+                Err(_) => return Ok(None),
+            };
+        }
     }
-    if !message.is_object() {
-        return Err(global.throw_invalid_argument_type_value("message", "object", message));
-    }
-    if callback.is_function() {
-        let _ = ipc_data.internal_msg_queue.callbacks.put(
-            ipc_data.internal_msg_queue.seq,
-            StrongOptional::create(callback, global),
-        );
+    let this_seq = ipc_data.internal_msg_queue.with_mut(|q| {
+        let seq = q.seq;
+        if let Some(callback) = callback {
+            let _ = q
+                .callbacks
+                .put(seq, StrongOptional::create(callback.to_js(), global));
+        }
+        q.seq = seq.wrapping_add(1);
+        seq
+    });
+    if callback.is_some() {
+        if let Some(h) = &mut native_handle {
+            h.cluster_seq = Some(this_seq);
+        }
     }
 
     // sequence number for InternalMsgHolder
-    message.put(
-        global,
-        b"seq",
-        JSValue::js_number(ipc_data.internal_msg_queue.seq as f64),
-    );
-    ipc_data.internal_msg_queue.seq = ipc_data.internal_msg_queue.seq.wrapping_add(1);
+    message.put(global, b"seq", JSValue::js_number(this_seq as f64));
 
     // similar code as bun.jsc.Subprocess.doSend
     #[cfg(debug_assertions)]
@@ -212,31 +196,40 @@ pub(crate) fn send_helper_primary(global: &JSGlobalObject, frame: &CallFrame) ->
         );
     }
 
-    let _ = handle;
-    let success =
-        ipc_data.serialize_and_send(global, message, IsInternal::Internal, JSValue::NULL, None);
-    Ok(if success == SerializeAndSendResult::Success {
-        JSValue::TRUE
-    } else {
-        JSValue::FALSE
+    let success = ipc_data.serialize_and_send(
+        global,
+        message,
+        IsInternal::Internal,
+        JSValue::NULL,
+        native_handle,
+    );
+    Ok(match success {
+        SerializeAndSendResult::Success => Some(true),
+        SerializeAndSendResult::Backoff => Some(false),
+        SerializeAndSendResult::Failure => None,
     })
 }
 
-#[bun_jsc::host_fn]
-pub(crate) fn on_internal_message_primary(
-    global: &JSGlobalObject,
-    frame: &CallFrame,
-) -> JsResult<JSValue> {
-    let arguments = frame.arguments_old::<3>().ptr;
-    // `as_class_ref` is the safe shared-borrow downcast; `ipc()` takes `&self`.
-    let subprocess = arguments[0].as_class_ref::<Subprocess<'_>>().unwrap();
-    let Some(ipc_data) = subprocess.ipc() else {
-        return Ok(JSValue::UNDEFINED);
+pub(crate) fn on_internal_message_primary<'a>(
+    cx: &mut JsScope<'a>,
+    handle: Option<&bun_ptr::RefPtr<Subprocess>>,
+    worker: JsLocal<'a>,
+    callback: JsLocal<'a>,
+) {
+    // Same guard as `send_helper_primary`: nothing to subscribe to when the
+    // worker's process has no native child handle.
+    let Some(subprocess) = handle else {
+        return;
     };
+    let Some(ipc_data) = subprocess.ipc() else {
+        return;
+    };
+    let global = cx.global();
     // TODO: remove these strongs.
-    ipc_data.internal_msg_queue.worker = StrongOptional::create(arguments[1], global);
-    ipc_data.internal_msg_queue.cb = StrongOptional::create(arguments[2], global);
-    Ok(JSValue::UNDEFINED)
+    ipc_data.internal_msg_queue.with_mut(|q| {
+        q.worker = StrongOptional::create(worker.to_js(), global);
+        q.cb = StrongOptional::create(callback.to_js(), global);
+    });
 }
 
 pub(crate) fn handle_internal_message_primary(
@@ -248,32 +241,29 @@ pub(crate) fn handle_internal_message_primary(
         return Ok(());
     };
 
-    if !ipc_data.internal_msg_queue.is_ready() {
+    if !message.is_object() || !ipc_data.internal_msg_queue.get().is_ready() {
         return Ok(());
     }
 
-    let event_loop = global.bun_vm().event_loop_mut();
+    let event_loop = global.bun_vm().event_loop();
 
     // TODO: investigate if "ack" and "seq" are observable and if they're not, remove them entirely.
     if let Some(p) = message.get(global, "ack")? {
-        if !p.is_undefined() {
-            let ack = p.to_int32();
-            // PORT NOTE: reshaped for borrowck — Zig copied the Strong out of the
-            // entry, then `defer deinit()` + swapRemove. Here we peek the JSValue
-            // first (ending the immutable borrow), then swap_remove (which drops the
-            // Strong == `defer cbstrong.deinit()`).
-            let entry = ipc_data
-                .internal_msg_queue
-                .callbacks
-                .get(&ack)
-                .map(|s| s.get());
-            if let Some(callback_opt) = entry {
-                ipc_data.internal_msg_queue.callbacks.swap_remove(&ack);
-                let cb = callback_opt.unwrap();
+        if p.is_int32() {
+            let ack = p.as_int32();
+            let entry = ipc_data.internal_msg_queue.with_mut(|q| {
+                let cb = q.callbacks.get(&ack).and_then(|s| s.get());
+                if q.callbacks.contains_key(&ack) {
+                    q.callbacks.swap_remove(&ack);
+                }
+                cb.zip(q.worker.get())
+            });
+            if let Some((cb, worker)) = entry {
                 event_loop.run_callback(
+                    subprocess.context,
                     cb,
                     global,
-                    ipc_data.internal_msg_queue.worker.get().unwrap(),
+                    worker,
                     &[
                         message,
                         JSValue::NULL, // handle
@@ -283,11 +273,15 @@ pub(crate) fn handle_internal_message_primary(
             }
         }
     }
-    let cb = ipc_data.internal_msg_queue.cb.get().unwrap();
+    let (cb, worker) = {
+        let q = ipc_data.internal_msg_queue.get();
+        (q.cb.get().unwrap(), q.worker.get().unwrap())
+    };
     event_loop.run_callback(
+        subprocess.context,
         cb,
         global,
-        ipc_data.internal_msg_queue.worker.get().unwrap(),
+        worker,
         &[
             message,
             JSValue::NULL, // handle
@@ -300,58 +294,279 @@ pub(crate) fn handle_internal_message_primary(
 //
 //
 
-#[bun_jsc::host_fn]
-pub(crate) fn set_ref(global: &JSGlobalObject, frame: &CallFrame) -> JsResult<JSValue> {
-    let arguments = frame.arguments_old::<1>().ptr;
-
-    if arguments.len() == 0 {
-        return Err(global.throw_missing_arguments_value(&["enabled"]));
-    }
-    if !arguments[0].is_boolean() {
-        return Err(global.throw_invalid_argument_type_value("enabled", "boolean", arguments[0]));
-    }
-
-    let enabled = arguments[0].to_boolean();
-    let vm = global.bun_vm().as_mut();
-    vm.channel_ref_overridden = true;
+pub(crate) fn set_ref(enabled: bool) {
+    let vm = VirtualMachine::get();
+    vm.channel_ref_overridden.set(true);
     if enabled {
-        vm.channel_ref.ref_(bun_io::js_vm_ctx());
+        vm.channel_ref.ref_(vm.loop_ctx());
     } else {
-        vm.channel_ref.unref(bun_io::js_vm_ctx());
+        vm.channel_ref.unref(vm.loop_ctx());
     }
-    Ok(JSValue::UNDEFINED)
 }
 
 // HOST_EXPORT(Bun__refChannelUnlessOverridden, c)
-pub fn ref_channel_unless_overridden(global: &JSGlobalObject) {
-    let vm = global.bun_vm().as_mut();
-    if !vm.channel_ref_overridden {
-        vm.channel_ref.ref_(bun_io::js_vm_ctx());
+pub(crate) fn ref_channel_unless_overridden(global: &JSGlobalObject) {
+    let vm = global.bun_vm();
+    if !vm.channel_ref_overridden.get() {
+        vm.channel_ref.ref_(vm.loop_ctx());
     }
 }
 
 // HOST_EXPORT(Bun__unrefChannelUnlessOverridden, c)
-pub fn unref_channel_unless_overridden(global: &JSGlobalObject) {
-    let vm = global.bun_vm().as_mut();
-    if !vm.channel_ref_overridden {
-        vm.channel_ref.unref(bun_io::js_vm_ctx());
+pub(crate) fn unref_channel_unless_overridden(global: &JSGlobalObject) {
+    let vm = global.bun_vm();
+    if !vm.channel_ref_overridden.get() {
+        vm.channel_ref.unref(vm.loop_ctx());
     }
 }
 
-#[bun_jsc::host_fn]
-pub(crate) fn channel_ignore_one_disconnect_event_listener(
-    global: &JSGlobalObject,
-    _frame: &CallFrame,
-) -> JsResult<JSValue> {
-    let vm = global.bun_vm().as_mut();
-    vm.channel_ref_should_ignore_one_disconnect_event_listener = true;
-    Ok(JSValue::FALSE)
+pub(crate) fn channel_ignore_one_disconnect_event_listener() {
+    let vm = VirtualMachine::get();
+    vm.channel_ref_should_ignore_one_disconnect_event_listener
+        .set(true);
 }
 
 // HOST_EXPORT(Bun__shouldIgnoreOneDisconnectEventListener, c)
-pub fn should_ignore_one_disconnect_event_listener(global: &JSGlobalObject) -> bool {
+pub(crate) fn should_ignore_one_disconnect_event_listener(global: &JSGlobalObject) -> bool {
     let vm = global.bun_vm();
     vm.channel_ref_should_ignore_one_disconnect_event_listener
+        .get()
 }
 
-// ported from: src/runtime/node/node_cluster_binding.zig
+pub(crate) fn cluster_raw_bind<'a>(
+    _cx: &mut JsScope<'a>,
+    address_type: BindAddressType<'a>,
+    address: BindAddress<'a>,
+    port: f64,
+    flags: i32,
+) -> JsResult<BindResult> {
+    let port = port as i32;
+
+    #[cfg(windows)]
+    {
+        match address_type {
+            BindAddressType::Udp(_) => return Ok(BindResult::Errno(-bun_sys::UV_E::NOTSUP)),
+            BindAddressType::Family(family) if family == -1.0 => {
+                return Ok(BindResult::Errno(-bun_sys::UV_E::NOTSUP));
+            }
+            BindAddressType::Family(_) | BindAddressType::Ignored(_) => {}
+        }
+
+        let (host_owned, fallback_host) = match address {
+            BindAddress::Text(host) => (bun_core::ZBox::from_bytes(host), None),
+            BindAddress::Ignored(_) => (bun_core::ZBox::from_bytes(b"::"), Some(c"0.0.0.0")),
+        };
+
+        let options: core::ffi::c_int = if flags & 1 != 0 {
+            bun_uws::LIBUS_SOCKET_IPV6_ONLY
+        } else {
+            0
+        };
+
+        let mut out_port: core::ffi::c_int = 0;
+        let mut err: core::ffi::c_int = 0;
+        let mut fd = bun_uws::socket_transfer::bsd_create_bound_socket(
+            host_owned.as_zstr().into(),
+            if port >= 0 { port } else { 0 },
+            options,
+            &mut out_port,
+            &mut err,
+        );
+        const WSAEADDRINUSE: core::ffi::c_int = 10048;
+        if fd == bun_uws::LIBUS_SOCKET_DESCRIPTOR::MAX && err != WSAEADDRINUSE {
+            if let Some(v4) = fallback_host {
+                let mut err2: core::ffi::c_int = 0;
+                let retry = bun_uws::socket_transfer::bsd_create_bound_socket(
+                    v4.into(),
+                    if port >= 0 { port } else { 0 },
+                    options,
+                    &mut out_port,
+                    &mut err2,
+                );
+                if retry != bun_uws::LIBUS_SOCKET_DESCRIPTOR::MAX {
+                    err = 0;
+                    fd = retry;
+                }
+            }
+        }
+        if fd == bun_uws::LIBUS_SOCKET_DESCRIPTOR::MAX {
+            return Ok(BindResult::Errno(match err {
+                0 => bun_errno::uv::UV_UNKNOWN,
+                err => bun_errno::uv_translate_sys_error(err),
+            }));
+        }
+
+        return Ok(BindResult::Handle(BoundHandle {
+            fd: fd as u64,
+            port: out_port,
+        }));
+    }
+    #[cfg(not(windows))]
+    {
+        use bun_sys::Fd;
+        use bun_sys::net::{Address, bind, getsockname, setsockopt_int};
+        use core::ffi::c_int;
+        use core::net::{Ipv4Addr, Ipv6Addr};
+
+        let (is_udp, atype): (bool, i32) = match address_type {
+            BindAddressType::Udp(name) => (true, if name == b"udp6" { 6 } else { 4 }),
+            BindAddressType::Family(6.0) => (false, 6),
+            BindAddressType::Family(-1.0) => (false, -1),
+            BindAddressType::Family(_) | BindAddressType::Ignored(_) => (false, 4),
+        };
+
+        use bun_uws::udp::raw::{bsd_close_socket, bsd_create_socket};
+
+        fn create_and_bind(
+            family: c_int,
+            socktype: c_int,
+            flags: i32,
+            address: &[u8],
+        ) -> Result<Fd, i32> {
+            let mut err: c_int = 0;
+            let fd = bsd_create_socket(family, socktype, 0, &mut err);
+            if fd < 0 {
+                return Err(-err);
+            }
+            let fd = Fd::from_native(fd);
+
+            let is_udp = socktype == libc::SOCK_DGRAM;
+            if !is_udp || flags & 0x4 != 0 {
+                #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+                if is_udp {
+                    let _ = setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1);
+                }
+                let _ = setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1);
+            }
+            if family == libc::AF_INET6 {
+                let _ = setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, flags & 0x1);
+            }
+
+            if let Err(err) = bind(fd, address) {
+                bsd_close_socket(fd.native());
+                return Err(-i32::from(err.errno));
+            }
+            Ok(fd)
+        }
+
+        if atype == -1 {
+            let BindAddress::Text(path_bytes) = address else {
+                return Ok(BindResult::Errno(-(libc::EINVAL)));
+            };
+            let mut err: c_int = 0;
+            // SAFETY: `path_bytes` is readable for its length, and `err` is a live local.
+            let fd = unsafe {
+                bun_uws::socket_transfer::bsd_create_bound_socket_unix(
+                    path_bytes.as_ptr().cast(),
+                    path_bytes.len(),
+                    &raw mut err,
+                )
+            };
+            if fd < 0 {
+                return Ok(BindResult::Errno(-err));
+            }
+            return Ok(BindResult::Handle(BoundHandle {
+                fd: fd as u64,
+                port: -1,
+            }));
+        }
+
+        let family: c_int = if atype == 6 {
+            libc::AF_INET6
+        } else {
+            libc::AF_INET
+        };
+        let socktype: c_int = if is_udp {
+            libc::SOCK_DGRAM
+        } else {
+            libc::SOCK_STREAM
+        };
+
+        let bound = if let BindAddress::Text(addr_bytes) = address {
+            let mut addr_z: [u8; 256] = [0; 256];
+            let Some(host) = bun_core::strings::copy_z(&mut addr_z, addr_bytes) else {
+                return Ok(BindResult::Errno(-(libc::EINVAL)));
+            };
+
+            let parsed = bun_core::ip_address::parse_strict(addr_bytes)
+                .filter(|ip| ip.is_ipv6() == (family == libc::AF_INET6));
+            let address = if let Some(ip) = parsed {
+                Address::from_ip(ip, port as u16)
+            } else {
+                let mut hints: libc::addrinfo = bun_core::ffi::zeroed();
+                hints.ai_family = family;
+                hints.ai_socktype = socktype;
+                let list = bun_dns::AddrInfoList::lookup(Some(host), None, Some(&hints));
+                let Some(first) = list.iter().flat_map(|list| list.addresses()).next() else {
+                    return Ok(BindResult::Errno(-(libc::EINVAL)));
+                };
+                let mut address = Address::from_bytes(first);
+                address.set_port(port as u16);
+                address
+            };
+            create_and_bind(family, socktype, flags, address.as_bytes())
+        } else {
+            let any6 = Address::from_ip(Ipv6Addr::UNSPECIFIED.into(), port as u16);
+            match create_and_bind(libc::AF_INET6, socktype, flags, any6.as_bytes()) {
+                Err(e) if e != -(libc::EADDRINUSE) => {
+                    let any4 = Address::from_ip(Ipv4Addr::UNSPECIFIED.into(), port as u16);
+                    create_and_bind(libc::AF_INET, socktype, flags, any4.as_bytes())
+                }
+                result => result,
+            }
+        };
+        let fd = match bound {
+            Ok(fd) => fd,
+            Err(e) => return Ok(BindResult::Errno(e)),
+        };
+
+        let bound_port = getsockname(fd).ok().and_then(|addr| addr.port());
+        Ok(BindResult::Handle(BoundHandle {
+            fd: fd.native() as u64,
+            port: bound_port.map_or(port, i32::from),
+        }))
+    }
+}
+
+/// Returns 0 if `fd` is an unconnected socket of the wanted type that this thread doesn't listen on, or a negative errno.
+pub(crate) fn cluster_validate_fd(fd: f64, want_dgram: bool) -> i32 {
+    #[cfg(not(windows))]
+    {
+        let number = fd;
+        let fd = number as i32;
+        // Reject a fractional fd like 3.5 instead of truncating it.
+        if f64::from(fd) != number {
+            return -bun_sys::UV_E::INVAL;
+        }
+        if fd < 0 {
+            return -bun_sys::UV_E::BADF;
+        }
+        let wanted = if want_dgram {
+            libc::SOCK_DGRAM
+        } else {
+            libc::SOCK_STREAM
+        };
+        let fd = bun_sys::Fd::from_native(fd);
+        // node's createServerHandle: EINVAL for anything that cannot listen (e.g. a connected stdio socketpair), fd left untouched.
+        if bun_sys::net::socket_type(fd) != Some(wanted)
+            || (!want_dgram && bun_sys::net::is_connected(fd))
+        {
+            return -bun_sys::UV_E::INVAL;
+        }
+        if !want_dgram && VirtualMachine::get().uws_loop().listens_on(fd.native()) {
+            return -bun_sys::UV_E::EXIST;
+        }
+        0
+    }
+    #[cfg(windows)]
+    {
+        let _ = (fd, want_dgram);
+        -bun_sys::UV_E::INVAL
+    }
+}
+
+pub(crate) fn cluster_close_handle(fd: f64) {
+    if fd.is_finite() && fd >= 0.0 {
+        bun_uws::socket_transfer::bsd_close_socket(fd as u64 as bun_uws::LIBUS_SOCKET_DESCRIPTOR);
+    }
+}

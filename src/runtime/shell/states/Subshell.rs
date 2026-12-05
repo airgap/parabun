@@ -1,44 +1,41 @@
+use bun_ptr::AliasableBox;
+
 use crate::shell::ExitCode;
 use crate::shell::ast;
-use crate::shell::interpreter::{
-    Interpreter, Node, NodeId, ShellExecEnv, ShellExecEnvKind, StateKind, log,
-};
+use crate::shell::interpreter::{Interpreter, Node, NodeId, ShellExecEnv, ShellExecEnvKind, log};
 use crate::shell::io::IO;
-use crate::shell::states::base::Base;
+use crate::shell::states::base::{Base, Env};
 use crate::shell::states::script::Script;
 use crate::shell::yield_::Yield;
 
-pub struct Subshell {
-    pub base: Base,
+pub(crate) struct Subshell {
+    pub(crate) base: Base,
     pub node: bun_ptr::BackRef<ast::Subshell>,
-    pub io: IO,
-    pub state: SubshellState,
-    pub exit_code: ExitCode,
+    pub(crate) io: IO,
+    pub(crate) state: SubshellState,
+    pub(crate) exit_code: ExitCode,
+    shell: AliasableBox<ShellExecEnv>,
 }
 
 #[derive(Default, strum::IntoStaticStr)]
 pub enum SubshellState {
     #[default]
     Idle,
-    Expanding,
     Exec,
-    WaitWriteErr,
     Done,
 }
 
 impl Subshell {
-    /// `shell` must already be a duped env owned by this node (see
-    /// `init_dupe_shell_state` for the Stmt/Binary path; Pipeline dupes the
-    /// env itself before calling this). `Subshell::deinit` frees it.
     pub(crate) fn init(
         interp: &Interpreter,
-        shell: *mut ShellExecEnv,
+        shell: AliasableBox<ShellExecEnv>,
         node: &ast::Subshell,
         parent: NodeId,
         io: IO,
     ) -> NodeId {
         interp.alloc_node(Node::Subshell(Subshell {
-            base: Base::new(StateKind::Subshell, parent, shell),
+            base: Base::new(parent),
+            shell,
             node: bun_ptr::BackRef::new(node),
             io,
             state: SubshellState::Idle,
@@ -46,7 +43,7 @@ impl Subshell {
         }))
     }
 
-    /// Zig `Subshell.initDupeShellState` — dupe the parent env and `init`.
+    /// Runs in a dupe of the parent env.
     /// Called by Stmt/Binary via `Interpreter::spawn_expr`. Pipeline does
     /// NOT use this (it dupes per-child itself and calls `init` directly).
     ///
@@ -55,7 +52,6 @@ impl Subshell {
     /// state for the duration of this call.
     // Caller (Interpreter::spawn_expr) holds the parent env as a raw pointer;
     // the safety contract is documented above and at the call site.
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub(crate) fn init_dupe_shell_state(
         interp: &Interpreter,
         parent_shell: *mut ShellExecEnv,
@@ -66,8 +62,8 @@ impl Subshell {
         // SAFETY: caller guarantees `parent_shell` points to a live
         // `ShellExecEnv` owned by the parent state for the duration of this
         // call (see `# Safety` above).
-        let duped = unsafe { (*parent_shell).dupe_for_subshell(&io, ShellExecEnvKind::Subshell) }?;
-        Ok(Self::init(interp, duped, node, parent, io))
+        let env = unsafe { (*parent_shell).dupe_for_subshell(&io, ShellExecEnvKind::Subshell) }?;
+        Ok(Self::init(interp, env, node, parent, io))
     }
 
     pub(crate) fn start(_interp: &Interpreter, this: NodeId) -> Yield {
@@ -82,47 +78,27 @@ impl Subshell {
         log!("Subshell {} next state={}", this, state_tag);
         match interp.as_subshell(this).state {
             SubshellState::Idle => {
-                // Spec (Subshell.zig start()): spawn Script directly with
-                // `this.base.shell`. The env was already duped at construction
+                // Spawn Script directly with
+                // `this.shell`. The env was already duped at construction
                 // (by `init_dupe_shell_state` or by Pipeline) — do NOT dupe
                 // again here.
                 let (shell, io, node) = {
                     let me = interp.as_subshell(this);
-                    (me.base.shell, me.io.clone(), me.node)
+                    (me.shell.as_ptr(), me.io.clone(), me.node)
                 };
-                let script_node: *const ast::Script = &raw const node.get().script;
                 interp.as_subshell_mut(this).state = SubshellState::Exec;
-                // TODO(port): apply `(*node).redirect` / `redirect_flags`
-                // to `io` once IOWriter redirect open is wired.
-                let script = Script::init(interp, shell, script_node, this, io);
+                // `node.redirect` is always `None` here: the parser rejects
+                // subshells with redirections ("Subshells with redirections
+                // are currently not supported", shell_parser/parse.rs).
+                let script = Script::init(interp, Env::inherited(shell), &node.script, this, io);
                 Script::start(interp, script)
             }
-            SubshellState::Expanding | SubshellState::Exec => Yield::suspended(),
-            SubshellState::WaitWriteErr => Yield::suspended(),
+            SubshellState::Exec => Yield::suspended(),
             SubshellState::Done => {
                 let exit = interp.as_subshell(this).exit_code;
                 interp.child_done(parent, this, exit)
             }
         }
-    }
-
-    /// Spec: Subshell.zig `onIOWriterChunk` (lines 163-174).
-    pub(crate) fn on_io_writer_chunk(
-        interp: &Interpreter,
-        this: NodeId,
-        _written: usize,
-        _err: Option<bun_sys::SystemError>,
-    ) -> Yield {
-        debug_assert!(matches!(
-            interp.as_subshell(this).state,
-            SubshellState::WaitWriteErr
-        ));
-        let (parent, exit) = {
-            let me = interp.as_subshell_mut(this);
-            me.state = SubshellState::Done;
-            (me.base.parent, me.exit_code)
-        };
-        interp.child_done(parent, this, exit)
     }
 
     pub(crate) fn child_done(
@@ -139,20 +115,4 @@ impl Subshell {
         }
         Yield::Next(this)
     }
-
-    pub(crate) fn deinit(interp: &Interpreter, this: NodeId) {
-        log!("Subshell {} deinit", this);
-        let me = interp.as_subshell_mut(this);
-        // The env was duped at construction (either by Pipeline or by
-        // `init_dupe_shell_state`) — Subshell always owns it.
-        if !me.base.shell.is_null() {
-            // SAFETY: `me.base.shell` is the duped env this Subshell owned;
-            // null-checked and exclusively held here.
-            ShellExecEnv::deinit_impl(me.base.shell);
-            me.base.shell = core::ptr::null_mut();
-        }
-        me.base.end_scope();
-    }
 }
-
-// ported from: src/shell/states/Subshell.zig

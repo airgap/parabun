@@ -1,312 +1,334 @@
-//! `jsc.EventLoop` — the JS-thread event loop. Port of `src/jsc/event_loop.zig`.
+//! `jsc.EventLoop` — the JS-thread event loop.
 //!
 //! `tick`/`enter`/`exit`/`drain_microtasks`/`run_callback`/concurrent-queue
 //! plumbing are real. The two hot dispatch loops (`tickQueueWithCount`'s
-//! per-`Task` switch and `ImmediateObject::runImmediateTask`) name
+//! per-`Task` switch and `ImmediateObject::run`) name
 //! `bun_runtime` types and are hoisted to that tier via link-time
-//! `extern "Rust"` (`__bun_tick_queue_with_count` / `__bun_run_immediate_task`);
+//! `declare_linked!` (`__bun_tick_queue_with_count` / `__bun_run_immediate_task`);
 //! `auto_tick`/`auto_tick_active` likewise
 //! dispatch through `virtual_machine::RuntimeHooks` (need `Timer::All` for the
 //! poll deadline). See PORTING.md §Dispatch.
 
+use core::cell::{Cell, OnceCell, UnsafeCell};
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
 
-use bun_io::{self as Async, Waker};
+use bun_core::scoped::{ScopedCell as _, ScopedFlag as _};
+use bun_io as Async;
+use bun_ptr::VecCellExt as _;
 use bun_uws as uws;
 
 use crate::js_promise::Status as PromiseStatus;
+use crate::spawn_sync_event_loop::SuppressMicrotaskDrain;
 use crate::virtual_machine::VirtualMachine;
-use crate::{self as jsc, CallFrame, JSGlobalObject, JSValue, JsResult};
+use crate::{self as jsc, JSGlobalObject, JSValue, JsResult};
 
 // ──────────────────────────────────────────────────────────────────────────
 // Re-exports (thin re-exports of sibling/neighbor modules — do NOT inline
-// bodies). Kept so downstream `bun_jsc::event_loop::Foo` paths match the
-// Zig namespace shape (`jsc.EventLoop.Foo` re-exports at file tail).
+// bodies). Kept so downstream `bun_jsc::event_loop::Foo` paths resolve.
 // ──────────────────────────────────────────────────────────────────────────
-pub use bun_event_loop::AnyTask;
-pub use bun_event_loop::AnyTaskWithExtraContext;
 pub use bun_event_loop::ConcurrentTask::{
     self, ConcurrentTask as ConcurrentTaskItem, Queue as ConcurrentQueue,
 };
 pub use bun_event_loop::DeferredTaskQueue::{self, DeferredRepeatingTask};
-pub use bun_event_loop::ManagedTask;
-pub use bun_event_loop::MiniEventLoop::{self, AbstractVM, EventLoopKind, MiniVM};
+pub use bun_event_loop::MiniEventLoop;
 pub use bun_event_loop::Task;
-pub use bun_event_loop::any_event_loop::{
-    AnyEventLoop, EventLoopHandle, EventLoopTask, EventLoopTaskPtr,
-};
+pub use bun_event_loop::any_event_loop::{EventLoopHandle, EventLoopTask};
 pub use bun_threading::work_pool::{Task as WorkPoolTask, WorkPool};
 
-pub use crate::concurrent_promise_task::ConcurrentPromiseTask;
 pub use crate::cpp_task::{ConcurrentCppTask, CppTask};
 pub use crate::garbage_collection_controller::GarbageCollectionController;
 pub use crate::jsc_scheduler as JSCScheduler;
-pub use crate::posix_signal_handle::{PosixSignalHandle, PosixSignalTask};
-pub use crate::work_task::{WorkTask, WorkTaskContext};
+pub use crate::posix_signal_handle::PosixSignalHandle;
+pub use crate::posix_signal_handle::PosixSignalTask;
 
 bun_core::declare_scope!(EventLoop, hidden);
 
 pub type Queue =
     bun_collections::LinearFifo<Task, bun_collections::linear_fifo::DynamicBuffer<Task>>;
 
+/// For the JS thread, but for `post`, `wakeup` and the atomics. No borrow of a queue spans a task.
 pub struct EventLoop {
-    pub tasks: Queue,
+    pub(crate) tasks: UnsafeCell<Queue>,
+    /// Set when teardown releases the queue: from then on `enqueue_task`
+    /// releases instead of parking (nothing will tick this loop again).
+    closed_for_tasks: Cell<bool>,
+    /// Set when teardown goes on to destroy the JSC VM: the global object goes
+    /// with it, in no particular order with the finalizers that still enqueue.
+    global_is_going: Cell<bool>,
 
     /// setImmediate() gets it's own two task queues
     /// When you call `setImmediate` in JS, it queues to the start of the next tick
     /// This is confusing, but that is how it works in Node.js.
     ///
     /// So we have two queues:
-    ///   - next_immediate_tasks: tasks that will run on the next tick
+    ///   - next_immediate_tasks: always empty, the buffer that replaces the one a tick takes
     ///   - immediate_tasks: tasks that will run on the current tick
     ///
     /// Having two queues avoids infinite loops creating by calling `setImmediate` in a `setImmediate` callback.
-    ///
-    /// PORT NOTE (§Dispatch): payload is `*mut ()` — the real
-    /// `bun_runtime::timer::ImmediateObject` lives in the higher-tier crate
-    /// (cycle). Low tier stores the erased pointer; the high-tier hook
-    /// (link-time `__bun_run_immediate_task`) casts it back.
-    pub immediate_tasks: Vec<*mut ()>,
-    pub next_immediate_tasks: Vec<*mut ()>,
+    immediate_tasks: Cell<Vec<QueuedImmediate>>,
+    next_immediate_tasks: Cell<Vec<QueuedImmediate>>,
+    /// Tasks that asked to run on the *next* loop iteration — after I/O and
+    /// timers have had a turn — rather than in the current drain, which runs
+    /// until the queue is empty (a task that re-posts itself there never lets
+    /// the loop poll). Promoted into `tasks` by `auto_tick`, like immediates.
+    yield_tasks: Cell<Vec<Task>>,
+    /// The last checkpoint may have left `deferred_tasks` unrun. Counts as a yielded task, as `tick()` always runs a checkpoint.
+    owes_checkpoint: Cell<bool>,
 
-    pub concurrent_tasks: ConcurrentQueue,
-    // TODO(port): lifetime — *JSGlobalObject backref owned by VM
-    pub global: Option<NonNull<JSGlobalObject>>,
-    // TODO(port): lifetime — *VirtualMachine backref (EventLoop is a field of VirtualMachine)
-    pub virtual_machine: Option<NonNull<VirtualMachine>>,
-    pub waker: Option<Waker>,
-    // TODO(port): lifetime — ?*uws.Timer FFI handle
-    pub forever_timer: Option<NonNull<uws::Timer>>,
+    pub(crate) concurrent_tasks: ConcurrentQueue,
+    /// See `TaskTag::is_plugin_request`: as other threads post them, and as this thread has taken them.
+    concurrent_plugin_requests: ConcurrentQueue,
+    plugin_requests: UnsafeCell<Queue>,
+    /// How many more times this `tick()` takes what other threads posted to `concurrent_plugin_requests`.
+    plugin_request_refills_left: Cell<u32>,
+    /// Set only on Bun.spawnSync's isolated loop: how other threads reach *this*
+    /// loop's queue (the VM's handle names only the VM's own loop).
+    pub(crate) isolated_poster: OnceCell<std::sync::Arc<crate::vm_handle::IsolatedPoster>>,
+    // BACKREF — see `global_ref`.
+    global: Cell<Option<NonNull<JSGlobalObject>>>,
+    // BACKREF — owning `*VirtualMachine` (EventLoop is a value field of it).
+    virtual_machine: NonNull<VirtualMachine>,
+    // see `hold_forever_poll`
+    holds_forever_poll: Cell<bool>,
     pub deferred_tasks: DeferredTaskQueue::DeferredTaskQueue,
-    #[cfg(windows)]
-    // TODO(port): lifetime — ?*uws.Loop FFI handle
-    pub uws_loop: Option<NonNull<uws::Loop>>,
-    #[cfg(not(windows))]
-    pub uws_loop: (),
+    /// The uws loop this `EventLoop` runs on: the process loop for the VM's
+    /// embedded loop, a private one for a spawnSync loop. Set by
+    /// `ensure_waker` / `with_uws_loop`.
+    uws_loop: Cell<Option<&'static uws::Loop>>,
 
-    pub debug: Debug,
-    pub entered_event_loop_count: isize,
-    pub concurrent_ref: AtomicI32,
-    /// `std.atomic.Value(?*Timer.WTFTimer)` — atomic nullable pointer.
+    entered_event_loop_count: Cell<isize>,
+    /// How many times `tasks` was drained. One uws loop iteration drains it several times, so a
+    /// `fetch` can start and finish within one iteration. Atomic because a Worker may read it.
+    task_drains: AtomicU64,
+    pub(crate) concurrent_ref: AtomicI32,
+    /// Atomic nullable pointer to the next-due `WTFTimer`.
     ///
-    /// PORT NOTE (§Dispatch): payload is `*mut ()` — the real
+    /// Note (§Dispatch): payload is `*mut ()` — the real
     /// `bun_runtime::timer::WTFTimer` lives in the higher-tier crate (cycle).
     /// Low tier stores the erased pointer; the high-tier hook installed via
     /// (link-time `__bun_run_wtf_timer`) casts it back.
     pub imminent_gc_timer: AtomicPtr<()>,
 
-    #[cfg(unix)]
     /// Boxed `PosixSignalHandle` ring buffer, leaked once by
     /// `Bun__ensureSignalHandler` and live for the process lifetime. Stored as
     /// a [`bun_ptr::BackRef`] so the per-tick `drain()` / signal-context
     /// `enqueue()` reads go through the single audited `BackRef::deref`
     /// instead of an open-coded `NonNull::as_ref` `unsafe` at each site.
-    pub signal_handler: Option<bun_ptr::BackRef<PosixSignalHandle>>,
-    #[cfg(not(unix))]
-    pub signal_handler: (),
+    pub(crate) signal_handler: Cell<Option<bun_ptr::BackRef<PosixSignalHandle>>>,
 }
 
-impl Default for EventLoop {
-    fn default() -> Self {
+impl EventLoop {
+    /// `vm` owns the loop.
+    pub(crate) fn new(vm: NonNull<VirtualMachine>) -> Self {
         Self {
-            tasks: Queue::init(),
-            immediate_tasks: Vec::new(),
-            next_immediate_tasks: Vec::new(),
+            tasks: UnsafeCell::new(Queue::init()),
+            closed_for_tasks: Cell::new(false),
+            global_is_going: Cell::new(false),
+            immediate_tasks: Cell::default(),
+            next_immediate_tasks: Cell::default(),
+            yield_tasks: Cell::default(),
+            owes_checkpoint: Cell::new(false),
             concurrent_tasks: ConcurrentQueue::default(),
-            global: None,
-            virtual_machine: None,
-            waker: None,
-            forever_timer: None,
+            concurrent_plugin_requests: ConcurrentQueue::default(),
+            plugin_requests: UnsafeCell::new(Queue::init()),
+            plugin_request_refills_left: Cell::new(Self::CONCURRENT_REFILLS_PER_TICK),
+            isolated_poster: OnceCell::new(),
+            global: Cell::new(None),
+            virtual_machine: vm,
+            holds_forever_poll: Cell::new(false),
             deferred_tasks: DeferredTaskQueue::DeferredTaskQueue::default(),
-            #[cfg(windows)]
-            uws_loop: None,
-            #[cfg(not(windows))]
-            uws_loop: (),
-            debug: Debug::default(),
-            entered_event_loop_count: 0,
+            uws_loop: Cell::new(None),
+            entered_event_loop_count: Cell::new(0),
+            task_drains: AtomicU64::new(0),
             concurrent_ref: AtomicI32::new(0),
             imminent_gc_timer: AtomicPtr::new(core::ptr::null_mut()),
-            #[cfg(unix)]
-            signal_handler: None,
-            #[cfg(not(unix))]
-            signal_handler: (),
+            signal_handler: Cell::new(None),
         }
     }
-}
 
-#[cfg(debug_assertions)]
-#[derive(Default)]
-pub struct Debug {
-    pub is_inside_tick_queue: bool,
-    pub js_call_count_outside_tick_queue: usize,
-    pub drain_microtasks_count_outside_tick_queue: usize,
-    pub _prev_is_inside_tick_queue: bool,
-    /// RAII: deref-on-drop. `exit()` just `take()`s; if `Debug` is dropped
-    /// without `exit()` running, the +1 from the last `run_callback` no
-    /// longer leaks.
-    pub last_fn_name: bun_core::OwnedString,
-    pub track_last_fn_name: bool,
-}
-
-#[cfg(debug_assertions)]
-impl Debug {
-    pub fn enter(&mut self) {
-        self._prev_is_inside_tick_queue = self.is_inside_tick_queue;
-        self.is_inside_tick_queue = true;
-        self.js_call_count_outside_tick_queue = 0;
-        self.drain_microtasks_count_outside_tick_queue = 0;
+    /// A loop of `vm` that runs on `uws_loop`.
+    pub(crate) fn with_uws_loop(vm: &VirtualMachine, uws_loop: &'static uws::Loop) -> Self {
+        Self {
+            global: Cell::new(NonNull::new(vm.global.get())),
+            uws_loop: Cell::new(Some(uws_loop)),
+            ..Self::new(NonNull::from(vm))
+        }
     }
 
-    pub fn exit(&mut self) {
-        self.is_inside_tick_queue = self._prev_is_inside_tick_queue;
-        self._prev_is_inside_tick_queue = false;
-        self.js_call_count_outside_tick_queue = 0;
-        self.drain_microtasks_count_outside_tick_queue = 0;
-        drop(core::mem::take(&mut self.last_fn_name));
+    /// `vm`, whose loop this is, may have another global object by now.
+    pub(crate) fn copy_global_from(&self, vm: &VirtualMachine) {
+        self.global.set(NonNull::new(vm.global.get()));
     }
-}
 
-#[cfg(not(debug_assertions))]
-#[derive(Default)]
-pub struct Debug;
-
-#[cfg(not(debug_assertions))]
-impl Debug {
+    /// For the crates that cannot name this type.
     #[inline]
-    pub fn enter(&mut self) {}
-    #[inline]
-    pub fn exit(&mut self) {}
-}
-
-/// RAII pairing for [`Debug::enter`] / [`Debug::exit`] — the Rust spelling of
-/// Zig's `loop.debug.enter(); defer loop.debug.exit();`. Holds the raw pointer
-/// (not `&mut`) so re-entrant JS callbacks that touch the same loop while the
-/// guard is live don't alias a long-lived mutable borrow.
-#[must_use = "dropping immediately exits the debug scope"]
-pub struct DebugEnterGuard {
-    debug: *mut Debug,
-}
-
-impl Drop for DebugEnterGuard {
-    #[inline]
-    fn drop(&mut self) {
-        // SAFETY: `debug` was live at `enter_scope` and is owned by the
-        // process-lifetime `EventLoop`.
-        unsafe { (*self.debug).exit() };
-    }
-}
-
-impl Debug {
-    /// `enter()` now, `exit()` on drop.
-    ///
-    /// # Safety
-    /// `debug` must point to a live `Debug` (the `event_loop.debug` field) and
-    /// remain valid for the guard's lifetime.
-    #[inline]
-    pub unsafe fn enter_scope(debug: *mut Debug) -> DebugEnterGuard {
-        // SAFETY: caller contract — `debug` is live; short-lived `&mut` only.
-        unsafe { (*debug).enter() };
-        DebugEnterGuard { debug }
+    pub fn as_handle(&self) -> EventLoopHandle {
+        EventLoopHandle::init(core::ptr::from_ref(self).cast_mut().cast())
     }
 }
 
 mod drain_result {
     pub(super) const SUCCESS: u8 = 0;
-    pub(super) const JS_TERMINATED: u8 = 1;
+    pub(super) const STOPPED: u8 = 1;
+    /// A (non-termination) exception is pending: no checkpoint ran.
+    pub(super) const PENDING_EXCEPTION: u8 = 2;
 }
 
-// TODO(port): move to jsc_sys
-//
 // `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle; C++ mutating
 // the microtask queue through it is interior mutation invisible to Rust.
 unsafe extern "C" {
     safe fn JSC__JSGlobalObject__drainMicrotasks(global: &JSGlobalObject) -> u8;
+    safe fn Bun__noteEntryEvaluation(global: &JSGlobalObject);
 }
 
-#[derive(thiserror::Error, strum::IntoStaticStr, Debug)]
-pub enum JsTerminated {
-    #[error("JSTerminated")]
-    JSTerminated,
-}
-
-/// Zig: `bun.JSTerminated!T` — short alias for `Result<T, JsTerminated>`.
-pub type JsTerminatedResult<T> = Result<T, JsTerminated>;
-
-impl From<JsTerminated> for bun_core::Error {
-    fn from(_: JsTerminated) -> Self {
-        bun_core::err!("JSTerminated")
+impl JSGlobalObject {
+    /// Run one microtask checkpoint: `process.nextTick` callbacks, then the
+    /// JSC microtask queue, and nothing else. No timers, no I/O, no deferred tasks.
+    ///
+    /// `Err` means the drain met this VM's termination; it is left pending for the caller's landing frame.
+    pub fn drain_microtasks_and_next_ticks(&self) -> Result<(), Stopped> {
+        jsc::mark_binding();
+        match JSC__JSGlobalObject__drainMicrotasks(self) {
+            drain_result::SUCCESS | drain_result::PENDING_EXCEPTION => Ok(()),
+            drain_result::STOPPED => Err(Stopped),
+            _ => unreachable!(),
+        }
     }
+}
+
+/// This VM no longer runs script (a worker being terminated, or teardown has begun): what loop-level
+/// code -- ticks, task completions, waits, "should I enter JS?" -- returns to say "stand down". Only
+/// loop-level code reads the gate (`script_allowed`) and speaks `Stopped`; code inside a JS operation
+/// (`JsResult`) only ever sees exceptions. A boundary that entered JS produces `Stopped` when the
+/// exception it takes is the termination (WebCore: `isTerminationException(returned)`) -- and takes it:
+/// nothing stays pending past a landing frame; the stop itself is the closed gate. The opposite crossing
+/// -- a stop that must become a `JsError` -- is [`Stopped::throw`], never an implicit `From`.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[error("Stopped")]
+pub struct Stopped;
+
+impl Stopped {
+    /// Cross into a `JsResult` function. Beneath script (a microtask drain inside a host function),
+    /// throw the VM's TerminationException for real — what `VMTraps` does on trap — so JSC unwinds the
+    /// script above and `Err(Thrown)` keeps meaning "an exception is pending". Outside script there is
+    /// nothing to unwind: `Terminated`, nothing pending.
+    #[cold]
+    pub fn throw(self, global: &JSGlobalObject) -> crate::JsError {
+        if !global.vm().is_entered() {
+            return crate::JsError::Terminated;
+        }
+        match crate::cpp::JSC__JSGlobalObject__throwTerminationException(global) {
+            Err(err) => err,
+            Ok(()) => {
+                unreachable!("throwTerminationException returned without an exception pending")
+            }
+        }
+    }
+}
+
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopLevelWaitError {
+    #[error("Stopped")]
+    Stopped,
+    #[error("the event loop is empty, so nothing can settle it anymore")]
+    NothingLeft,
 }
 
 // ──────────────────────────────────────────────────────────────────────────
 // §Dispatch hot-path — `tick_queue_with_count` is the per-tick dispatch over
-// `Task { tag, ptr }`. Per PORTING.md, the *high tier owns the match loop*:
+// `Task { tag, payload }`. Per PORTING.md, the *high tier owns the match loop*:
 // `bun_runtime` registers the real dispatcher at init; this crate only stores
-// `(tag, ptr)` and the hook. The dispatch match lives in
+// `(tag, payload)` and the hook. The dispatch match lives in
 // `bun_runtime::dispatch::run_tasks` (every arm names a `bun_runtime` type).
 // ──────────────────────────────────────────────────────────────────────────
 // The hook receives the specific `EventLoop` to drain (which may be the
 // isolated `SpawnSyncEventLoop`, not `vm.event_loop()`) plus the VM.
-unsafe extern "Rust" {
+bun_core::declare_linked! {
     /// `bun_runtime::dispatch::tick_queue_with_count` — the real per-task
-    /// match loop (Zig `tickQueueWithCount`). Link-time resolved.
+    /// match loop. Link-time resolved.
     fn __bun_tick_queue_with_count(
-        el: *mut EventLoop,
-        vm: *mut VirtualMachine,
+        el: &EventLoop,
+        vm: &VirtualMachine,
         counter: &mut u32,
-    ) -> Result<(), JsTerminated>;
-    /// `ImmediateObject::runImmediateTask` — `task` is an erased
-    /// `*mut bun_runtime::timer::ImmediateObject`; returns whether the callback
-    /// threw. Defined in `bun_runtime::dispatch`. Link-time resolved.
-    fn __bun_run_immediate_task(task: *mut (), vm: *mut VirtualMachine) -> bool;
-    /// Release the event loop's `+1` ref on a still-queued `ImmediateObject`
-    /// without running it. Defined in `bun_runtime::dispatch`.
-    fn __bun_cancel_pending_immediate(task: *mut (), vm: *mut VirtualMachine);
+    ) -> Result<(), Stopped>;
+    /// `ImmediateObject::run`: returns whether the caller still has to run the microtask checkpoint.
+    fn __bun_run_immediate_task(task: QueuedImmediate, vm: &VirtualMachine) -> bool;
+    /// `ImmediateObject::release_unrun`, while `RuntimeState` is still installed.
+    fn __bun_cancel_pending_immediate(task: QueuedImmediate);
     /// `WTFTimer::run` — `timer` is an erased `*mut bun_runtime::timer::WTFTimer`.
     /// Defined in `bun_runtime::dispatch`. Link-time resolved.
-    fn __bun_run_wtf_timer(timer: *mut (), vm: *mut VirtualMachine);
-    /// Tag-specific shutdown release for a queued-but-never-run task. Called
-    /// from `release_queued_tasks_for_shutdown` (after `shutdown_for_exit`,
-    /// before `destructOnExit`) for every entry left in `self.tasks`.
-    /// Returns `true` iff the tag was consumed; `false` means the entry
-    /// must be left in the queue (it stays reachable from the static-rooted
-    /// VM box, which is the pre-`532a5411961b` behaviour for tags that don't
-    /// own JSC handles or whose callback isn't safe to no-op-dispatch).
-    /// Defined in `bun_runtime::dispatch`. Link-time resolved.
-    fn __bun_release_task_at_shutdown(task: bun_event_loop::Task) -> bool;
+    unsafe fn __bun_run_wtf_timer(timer: *mut (), vm: &VirtualMachine);
+    /// Free a queued task that will never run, through its type's
+    /// `release_unrun` (one arm per tag in `bun_runtime::dispatch`).
+    /// JS thread, JSC heap alive. Link-time resolved.
+    unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task);
 }
 
-#[inline]
-fn tick_queue_with_count(
-    el: &mut EventLoop,
-    vm: *mut VirtualMachine,
-    counter: &mut u32,
-) -> Result<(), JsTerminated> {
-    // SAFETY: `el` is the queue to drain (may be the isolated spawnSync loop);
-    // `vm` is the live per-thread VM (caller contract).
-    unsafe { __bun_tick_queue_with_count(el, vm, counter) }
+/// An owned ref on a type-erased `bun_runtime::timer::ImmediateObject`. Like `Task`, it has no `Drop`.
+pub struct QueuedImmediate(*mut ());
+
+impl QueuedImmediate {
+    /// SAFETY: `task` comes from `RefPtr::<ImmediateObject>::into_raw`, and the caller transfers that ref.
+    pub unsafe fn from_raw(task: *mut ()) -> Self {
+        Self(task)
+    }
+
+    pub fn into_raw(self) -> *mut () {
+        self.0
+    }
 }
 
 /// RAII pairing for [`EventLoop::enter`] / [`EventLoop::exit`].
-///
-/// Holds the raw `*mut EventLoop` (not `&mut`) so re-entrant JS callbacks that
-/// touch the same loop while the guard is live don't alias a long-lived mutable
-/// borrow — the `&mut` is formed only at the enter/exit call sites. Construct
-/// via [`EventLoop::enter_scope`].
+/// Construct via [`EventLoop::enter_scope`].
 #[must_use = "dropping immediately exits the event loop scope"]
-pub struct EventLoopEnterGuard {
-    loop_: *mut EventLoop,
+pub struct EventLoopEnterGuard<'a> {
+    loop_: &'a EventLoop,
 }
 
-impl Drop for EventLoopEnterGuard {
+impl Drop for EventLoopEnterGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        // SAFETY: `loop_` was live at `enter_scope` and the VM owns it for the
-        // process lifetime; forming a short-lived `&mut` here mirrors the
-        // manual `(*loop_).exit()` callers previously wrote.
-        unsafe { (*self.loop_).exit() };
+        self.loop_.exit();
     }
+}
+
+/// RAII pairing for [`EventLoop::enter`] / [`EventLoop::exit_without_checkpoint`].
+/// Construct via [`EventLoop::enter_scope_without_checkpoint`].
+#[must_use = "dropping immediately exits the event loop scope"]
+pub struct EventLoopEnterNoCheckpointGuard<'a> {
+    loop_: &'a EventLoop,
+}
+
+impl Drop for EventLoopEnterNoCheckpointGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.loop_.exit_without_checkpoint();
+    }
+}
+
+/// RAII pairing for [`EventLoop::ref_keep_alive`] / [`EventLoop::unref_keep_alive`].
+struct KeptAlive<'a>(&'a EventLoop);
+
+impl<'a> KeptAlive<'a> {
+    fn new(loop_: &'a EventLoop) -> Self {
+        loop_.ref_keep_alive();
+        Self(loop_)
+    }
+}
+
+impl Drop for KeptAlive<'_> {
+    fn drop(&mut self) {
+        self.0.unref_keep_alive();
+    }
+}
+
+/// What [`EventLoop::enter_js`] found.
+enum EnterJs<'a> {
+    /// The callback may be called, inside this scope (none for [`ContextId::NONE`](crate::ContextId::NONE)).
+    Entered(Option<crate::virtual_machine::ContextScope<'a>>),
+    /// The callback must not be called now.
+    CannotEnter,
 }
 
 impl EventLoop {
@@ -318,44 +340,71 @@ impl EventLoop {
     /// event loop. To make that work, we count enter/exit calls and once that
     /// counter reaches 0, we drain the microtasks.
     #[inline]
-    pub fn enter(&mut self) {
-        bun_core::scoped_log!(EventLoop, "enter() = {}", self.entered_event_loop_count);
-        self.entered_event_loop_count += 1;
-        self.debug.enter();
+    pub fn enter(&self) {
+        let count = self.entered_event_loop_count.get();
+        bun_core::scoped_log!(EventLoop, "enter() = {}", count);
+        self.entered_event_loop_count.set(count + 1);
     }
 
     /// "exit" a microtask context in the event loop. See `enter`.
-    pub fn exit(&mut self) {
-        let count = self.entered_event_loop_count;
+    ///
+    /// The outermost exit is a microtask checkpoint — unless the frame is
+    /// leaving with an exception pending (`drainMicrotasks` sees it and does
+    /// nothing): that exception is on its way to a fold, which takes it and
+    /// then drains.
+    pub fn exit(&self) {
+        let count = self.entered_event_loop_count.get();
         bun_core::scoped_log!(EventLoop, "exit() = {}", count - 1);
 
         if count == 1 && !self.vm_ref().is_inside_deferred_task_queue.get() {
             let _ = self.drain_microtasks();
         }
 
-        self.entered_event_loop_count -= 1;
-        self.debug.exit();
-        // PORT NOTE: reshaped for borrowck — Zig `defer this.debug.exit()` moved to tail; no early returns
+        self.entered_event_loop_count.update(|count| count - 1);
     }
 
-    /// `enter()` now, `exit()` on drop. Takes the raw VM-owned pointer so the
-    /// guard doesn't hold a long-lived `&mut EventLoop` across re-entrant JS.
-    ///
-    /// # Safety
-    /// `loop_` must be the live `vm.event_loop()` pointer and remain valid for
-    /// the guard's lifetime (the VM owns it for the process lifetime).
+    /// `enter()` now, `exit()` on drop.
     #[inline]
-    pub unsafe fn enter_scope(loop_: *mut EventLoop) -> EventLoopEnterGuard {
-        // SAFETY: caller contract — `loop_` is live; short-lived `&mut` only.
-        unsafe { (*loop_).enter() };
-        EventLoopEnterGuard { loop_ }
+    pub fn enter_scope(&self) -> EventLoopEnterGuard<'_> {
+        self.enter();
+        EventLoopEnterGuard { loop_: self }
     }
 
-    pub fn exit_maybe_drain_microtasks(
-        &mut self,
-        allow_drain_microtask: bool,
-    ) -> Result<(), JsTerminated> {
-        let count = self.entered_event_loop_count;
+    /// Balance an [`enter`](Self::enter) without the checkpoint [`exit`](Self::exit)
+    /// runs at the outermost level. See [`Self::enter_scope_without_checkpoint`].
+    #[inline]
+    fn exit_without_checkpoint(&self) {
+        let count = self.entered_event_loop_count.get() - 1;
+        bun_core::scoped_log!(EventLoop, "exit_without_checkpoint() = {}", count);
+        self.entered_event_loop_count.set(count);
+    }
+
+    /// `enter()` now, [`exit_without_checkpoint`](Self::exit_without_checkpoint)
+    /// on drop.
+    ///
+    /// For a dispatcher that runs the checkpoint itself once the callback has
+    /// returned, at points of its own choosing: the HTTP request paths drain
+    /// explicitly so that they can look at a returned promise that the drain
+    /// settled (`RequestContext::on_response`, the node:http dispatch), and a
+    /// checkpoint on exit would add an empty one per request.
+    ///
+    /// What the scope is for is the count. Only while it is above zero is the
+    /// callback's frame safe from a checkpoint in the middle of it: a native
+    /// call made from inside the callback that dispatches another callback
+    /// through `enter()`/`exit()` (`server.upgrade()` running `open()`,
+    /// `ws.close()` running `close()`) is then a nested pair, not the outermost
+    /// one, so its exit does not run the nextTicks and promise reactions the
+    /// callback queued before its next statement. The dispatcher's explicit
+    /// drains are unconditional, so the held count does not skip them, and the
+    /// continuations they run are covered by it as well.
+    #[inline]
+    pub fn enter_scope_without_checkpoint(&self) -> EventLoopEnterNoCheckpointGuard<'_> {
+        self.enter();
+        EventLoopEnterNoCheckpointGuard { loop_: self }
+    }
+
+    pub fn exit_maybe_drain_microtasks(&self, allow_drain_microtask: bool) -> Result<(), Stopped> {
+        let count = self.entered_event_loop_count.get();
         bun_core::scoped_log!(EventLoop, "exit() = {}", count - 1);
 
         let inside_deferred = self.vm_ref().is_inside_deferred_task_queue.get();
@@ -365,41 +414,24 @@ impl EventLoop {
             Ok(())
         };
 
-        // PORT NOTE: spec event_loop.zig:92-103 uses `try drainMicrotasksWithGlobal(...)`
-        // which returns BEFORE reaching `entered_event_loop_count -= 1`; only
-        // `defer this.debug.exit()` runs on the error path. Mirror that here.
+        // On the error path, `entered_event_loop_count` is intentionally NOT
+        // decremented.
         if result.is_ok() {
-            self.entered_event_loop_count -= 1;
+            self.entered_event_loop_count.update(|count| count - 1);
         }
-        self.debug.exit();
         result
     }
 
-    #[inline]
-    pub fn get_vm_impl(&self) -> *mut VirtualMachine {
-        self.vm()
-    }
-
-    /// SAFETY: returns `&mut` into VM-owned scratch; two calls alias the same
-    /// buffer. Caller must not hold another live `&mut` to it.
-    pub unsafe fn pipe_read_buffer(&mut self) -> &mut [u8] {
-        // SAFETY: vm() is the live owning VM; rare_data() lazily inits the
-        // per-VM scratch buffer. Caller contract (see doc): no concurrent &mut.
-        unsafe { &mut (*self.vm()).rare_data().pipe_read_buffer()[..] }
-    }
-
     pub fn drain_microtasks_with_global(
-        &mut self,
+        &self,
         global_object: &JSGlobalObject,
         jsc_vm: &jsc::VM,
-    ) -> Result<(), JsTerminated> {
-        // Hoist the VM backref once. LLVM can't CSE the `Option<NonNull>` field
-        // load across the FFI calls below (`release_weak_refs`, `drainMicrotasks`,
+    ) -> Result<(), Stopped> {
+        // Hoist the VM backref once. LLVM can't CSE the field
+        // load across the FFI calls below (`release_weak_refs`, `JSC__JSGlobalObject__drainMicrotasks`,
         // `deferred_tasks.run`), so each `self.vm_ref()` re-loaded
         // `self.virtual_machine` from memory (5× per call, ~2×/request).
-        // SAFETY: `virtual_machine` is set in `VirtualMachine::init()` to the
-        // owning per-thread singleton; non-null and outlives `self`.
-        let vm = unsafe { self.virtual_machine.unwrap_unchecked().as_ref() };
+        let vm = self.vm_ref();
 
         // During spawnSync, the isolated event loop shares the same VM/GlobalObject.
         // Draining microtasks would execute user JavaScript, which must not happen.
@@ -408,133 +440,207 @@ impl EventLoop {
         }
 
         jsc::mark_binding();
+        if self.drain_microtasks_once(vm, global_object, jsc_vm)? {
+            return self.run_pending_test_steps();
+        }
+        Ok(())
+    }
+
+    /// Returns whether `bun test` has a test or hook to run next.
+    #[inline(always)]
+    fn drain_microtasks_once(
+        &self,
+        vm: &VirtualMachine,
+        global_object: &JSGlobalObject,
+        jsc_vm: &jsc::VM,
+    ) -> Result<bool, Stopped> {
         jsc_vm.release_weak_refs();
 
         match JSC__JSGlobalObject__drainMicrotasks(global_object) {
             drain_result::SUCCESS => {}
-            drain_result::JS_TERMINATED => return Err(JsTerminated::JSTerminated),
+            drain_result::STOPPED => return Err(Stopped),
+            // The exception is on its way to a fold, which drains after taking
+            // it; the deferred tasks wait for that checkpoint too.
+            drain_result::PENDING_EXCEPTION => return Ok(false),
             _ => unreachable!(),
         }
 
-        // `Cell` write through `&VirtualMachine` — no `&mut VM` formed (would
-        // overlap `&mut self: EventLoop`, which is a value field of the VM).
-        vm.is_inside_deferred_task_queue.set(true);
-        self.deferred_tasks.run();
-        vm.is_inside_deferred_task_queue.set(false);
-
-        // PORT NOTE: spec event_loop.zig:144-146 guards on `event_loop_handle != null`
-        // but then calls `this.virtual_machine.uwsLoop().drainQuicIfNecessary()`.
-        // On Windows `uwsLoop()` returns `uws.Loop.get()` (NOT `event_loop_handle`,
-        // which is the libuv loop). Mirror that here.
-        if vm.event_loop_handle.is_some() {
-            vm.uws_loop_mut().drain_quic_if_necessary();
-        }
-
-        #[cfg(debug_assertions)]
         {
-            self.debug.drain_microtasks_count_outside_tick_queue +=
-                (!self.debug.is_inside_tick_queue) as usize;
+            let _inside = vm.is_inside_deferred_task_queue.raise_for_scope();
+            self.deferred_tasks.run();
         }
 
-        Ok(())
+        // Drain again, or the microtasks that JS queued wait for the next event and are lost if the loop exits first.
+        if vm.deferred_task_called_js.take() {
+            let _scope = self.enter_scope_without_checkpoint();
+            global_object.drain_microtasks_and_next_ticks()?;
+        }
+        self.owes_checkpoint
+            .set(self.deferred_tasks.may_have_unrun_tasks());
+
+        // A QUIC pass also calls handlers, so under script it is left to the checkpoint after that script.
+        if vm.event_loop_handle.get().is_some() && vm.uws_loop().has_quic() && !jsc_vm.is_entered()
+        {
+            vm.uws_loop().drain_quic_if_necessary();
+        }
+
+        // Through `self`: `vm` would need one more saved register to outlive the calls above.
+        Ok(self.vm_ref().has_pending_test_step.get())
+    }
+
+    /// Runs the next test or hook before any other timer or I/O callback.
+    /// Jest and Vitest chain them with promises, so nothing runs in between.
+    /// Out of line, so that `drain_microtasks_with_global` needs no larger frame for it in programs that are not `bun test`.
+    #[cold]
+    #[inline(never)]
+    fn run_pending_test_steps(&self) -> Result<(), Stopped> {
+        let vm = self.vm_ref();
+        let global_object = self.global_ref();
+        let jsc_vm = vm.jsc_vm();
+        loop {
+            if self.entered_event_loop_count.get() > 1 || jsc_vm.is_entered() {
+                return Ok(());
+            }
+            vm.has_pending_test_step.set(false);
+            let Some(hooks) = crate::virtual_machine::runtime_hooks() else {
+                return Ok(());
+            };
+            // The last test may have ended in a callback of a `Bun.ModuleGraph`. What follows is not that graph's.
+            let _left = vm.leave_entered_contexts();
+            let file = vm.test_isolation_state.file_context.get();
+            let _file = (file != crate::ContextId::NONE).then(|| vm.enter_context(file));
+            // `exit()` drains before it decrements the count. Reset it so each test callback still drains its microtasks.
+            {
+                let _entered = self.entered_event_loop_count.set_for_scope(0);
+                (hooks.run_pending_test_step)(vm.global());
+            }
+            if !self.drain_microtasks_once(vm, global_object, jsc_vm)? {
+                return Ok(());
+            }
+        }
     }
 
     #[inline(always)]
-    pub fn drain_microtasks(&mut self) -> Result<(), JsTerminated> {
-        // Zig spec (event_loop.zig:153) reads `this.global` directly — match
-        // it via `global_ref()` instead of round-tripping through
-        // `virtual_machine` (saves a dependent load on the hot path).
+    pub fn drain_microtasks(&self) -> Result<(), Stopped> {
+        // Read `this.global` directly via `global_ref()` instead of
+        // round-tripping through `virtual_machine` (saves a dependent load on
+        // the hot path).
         let global = self.global_ref();
         let jsc_vm = self.vm_ref().jsc_vm();
         self.drain_microtasks_with_global(global, jsc_vm)
     }
 
     // should be called after exit()
-    pub fn maybe_drain_microtasks(&mut self) {
-        if self.entered_event_loop_count == 0 && !self.vm_ref().is_inside_deferred_task_queue.get()
+    pub fn maybe_drain_microtasks(&self) -> Result<(), Stopped> {
+        if self.entered_event_loop_count.get() == 0
+            && !self.vm_ref().is_inside_deferred_task_queue.get()
         {
-            let _ = self.drain_microtasks();
+            return self.drain_microtasks();
         }
+        Ok(())
+    }
+
+    /// `run_callback*`'s way in: whether a callback may be called at all, and if so the scope it
+    /// is called inside of. Not with an exception pending. `context` is entered for
+    /// the call; [`ContextId::NONE`](crate::ContextId::NONE) enters nothing.
+    #[inline]
+    fn enter_js<'a>(context: crate::ContextId, global_object: &'a JSGlobalObject) -> EnterJs<'a> {
+        if global_object.has_exception() {
+            return EnterJs::CannotEnter;
+        }
+        EnterJs::Entered(
+            (context != crate::ContextId::NONE)
+                .then(|| global_object.bun_vm().enter_context(context)),
+        )
     }
 
     /// When you call a JavaScript function from outside the event loop task
     /// queue, it has to be wrapped in `runCallback` to ensure that microtasks
     /// are drained and errors are handled.
+    ///
+    /// `context`: whose script `callback` continues, as a task says it. The call is made inside
+    /// that context (a stopped one is called for nobody: `JSValue::call`). [`ContextId::NONE`](crate::ContextId::NONE): no context of
+    /// the caller's to enter (nothing owns the callback, or it carries its own: one stored with
+    /// `with_async_context_if_needed`).
     pub fn run_callback(
-        &mut self,
+        &self,
+        context: crate::ContextId,
         callback: JSValue,
         global_object: &JSGlobalObject,
         this_value: JSValue,
         arguments: &[JSValue],
     ) {
-        // R-2 noalias mitigation (see PORT_NOTES_PLAN R-2; precedent
-        // `b818e70e1c57` NodeHTTPResponse::cork): `&mut self` carries LLVM
-        // `noalias`, and `callback.call()` receives nothing derived from
-        // `self`, so LLVM is licensed to forward `self.entered_event_loop_count`
-        // (written by `enter()`) across the JS call into `exit()`. JS re-enters
-        // via host-fns that reach this same `EventLoop` through
-        // `vm.event_loop()` and may run nested `enter()/exit()` pairs (or call
-        // `drain_microtasks` directly), making the cached count stale. ASM-
-        // verified PROVEN_CACHED. Launder `self` so the post-call access goes
-        // through an opaque pointer LLVM can't prove is in the noalias scope.
-        let this: *mut Self = core::hint::black_box(core::ptr::from_mut(self));
-        // SAFETY: `this` is the unique live `EventLoop` (a value field of the
-        // process-lifetime `VirtualMachine`); short-lived `&mut` only.
-        unsafe { (*this).enter() };
+        // The gate for native code entering user JS from outside the task
+        // queue (all 50+ callers funnel through here): not once teardown has
+        // forbidden script (Node's `can_call_into_js`), and not with an
+        // exception already pending — a prior callback's microtasks can request
+        // termination (worker.terminate()), and entering JS then would trip
+        // executeCallImpl's `assertNoException`.
+        let EnterJs::Entered(_context) = Self::enter_js(context, global_object) else {
+            return;
+        };
+        let _entered = self.enter_scope();
         if let Err(err) = callback.call(global_object, this_value, arguments) {
-            global_object.report_active_exception_as_unhandled(err);
+            // A top-level call: reported (or, for the VM's termination, taken) here; the caller reads
+            // the gate, not a pending exception, to know the VM has stopped.
+            let _ = crate::task::report_error_or_terminate(global_object, err);
         }
-        // Force a re-escape between the JS call and the post-call `exit()` so
-        // LLVM cannot forward any `*this` field across `call()`.
-        let this: *mut Self = core::hint::black_box(this);
-        // SAFETY: as above.
-        unsafe { (*this).exit() };
-        // PORT NOTE: reshaped for borrowck — `defer this.exit()` moved to tail; no early returns
     }
 
+    /// `context`: as for [`run_callback`](Self::run_callback).
     pub fn run_callback_with_result(
-        &mut self,
+        &self,
+        context: crate::ContextId,
         callback: JSValue,
         global_object: &JSGlobalObject,
         this_value: JSValue,
         arguments: &[JSValue],
     ) -> JSValue {
-        // R-2 noalias mitigation — see `run_callback` above.
-        let this: *mut Self = core::hint::black_box(core::ptr::from_mut(self));
-        // SAFETY: `this` is the unique live `EventLoop`; short-lived `&mut`.
-        unsafe { (*this).enter() };
-        let result = match callback.call(global_object, this_value, arguments) {
+        let EnterJs::Entered(_context) = Self::enter_js(context, global_object) else {
+            return JSValue::ZERO;
+        };
+        let _entered = self.enter_scope();
+        match callback.call(global_object, this_value, arguments) {
             Ok(v) => v,
             Err(err) => {
-                global_object.report_active_exception_as_unhandled(err);
+                let _ = crate::task::report_error_or_terminate(global_object, err);
                 JSValue::ZERO
             }
-        };
-        let this: *mut Self = core::hint::black_box(this);
-        // SAFETY: as above.
-        unsafe { (*this).exit() };
-        // PORT NOTE: reshaped for borrowck — `defer this.exit()` moved to tail
-        result
+        }
     }
 
-    fn tick_with_count(&mut self, virtual_machine: *mut VirtualMachine) -> u32 {
+    /// `None`: a task's fold or the checkpoint after it met the VM's termination and landed it; the
+    /// turn is over (`tick()` / `tick_tasks_only()` return rather than run more against that VM).
+    fn tick_with_count(&self, virtual_machine: &VirtualMachine) -> Result<u32, Stopped> {
         let mut counter: u32 = 0;
-        let _ = tick_queue_with_count(self, virtual_machine, &mut counter);
-        counter
+        // Only this thread writes `task_drains`, so a plain load and store is enough.
+        let drains = self.task_drains.load(Ordering::Relaxed);
+        self.task_drains.store(drains + 1, Ordering::Relaxed);
+        __bun_tick_queue_with_count(self, virtual_machine, &mut counter)?;
+        Ok(counter)
     }
 
-    fn tick_concurrent(&mut self) {
+    /// See [`EventLoop::task_drains`].
+    pub fn task_drains(&self) -> u64 {
+        self.task_drains.load(Ordering::Relaxed)
+    }
+
+    fn tick_concurrent(&self) {
         let _ = self.tick_concurrent_with_count();
     }
 
-    /// Check whether refConcurrently has been called but the change has not yet been applied to the
-    /// underlying event loop's `active` counter
+    /// Whether a keep-alive delta (`ref_keep_alive`, here or through a
+    /// `VmHandle`) has been queued but not yet applied to the loop's `active` count.
     pub fn has_pending_refs(&self) -> bool {
         self.concurrent_ref.load(Ordering::SeqCst) > 0
     }
 
-    pub fn run_imminent_gc_timer(&mut self) {
-        // Spec event_loop.zig:302-306: `if (swap()) |timer| timer.run(vm)`.
+    /// Other threads have posted work that this loop's next drain will pick up.
+    pub(crate) fn has_concurrent_tasks(&self) -> bool {
+        !self.concurrent_tasks.is_empty() || !self.concurrent_plugin_requests.is_empty()
+    }
+
+    pub fn run_imminent_gc_timer(&self) {
         // The real `WTFTimer` lives in `bun_runtime` (cycle), so the body
         // dispatches through `__bun_run_wtf_timer` (link-time extern).
         let ptr = self
@@ -543,758 +649,669 @@ impl EventLoop {
         if !ptr.is_null() {
             // SAFETY: `ptr` was published by `WTFTimer::update` and remains
             // valid until `run` removes it; `vm()` is the live owning VM.
-            unsafe { __bun_run_wtf_timer(ptr, self.vm()) };
+            unsafe { __bun_run_wtf_timer(ptr, self.vm_ref()) };
         }
     }
 
-    pub fn tick_concurrent_with_count(&mut self) -> usize {
-        self.update_counts();
+    pub fn tick_concurrent_with_count(&self) -> usize {
+        self.apply_concurrent_ref_delta();
 
-        #[cfg(unix)]
-        {
-            if let Some(signal_handler) = self.signal_handler {
-                // `signal_handler` is a `BackRef` to the leaked process-lifetime
-                // `PosixSignalHandle` (see field doc); the ring-buffer backing is
-                // disjoint from `*self`, so the `&PosixSignalHandle` materialised
-                // by `BackRef::deref` does not alias the `&mut self` passed here.
-                signal_handler.drain(self);
-            }
+        if let Some(signal_handler) = self.signal_handler.get() {
+            signal_handler.drain(self);
         }
 
         self.run_imminent_gc_timer();
 
         let concurrent = self.concurrent_tasks.pop_batch();
-        let count = concurrent.count;
+        let count = concurrent.len();
         if count == 0 {
             return 0;
         }
 
-        let mut iter = concurrent.iterator();
-        let start_count = self.tasks.readable_length();
-        // PORT NOTE: Zig resets `head = 0` when empty as a micro-opt; LinearFifo
-        // realigns internally on grow, so this is folded into `ensure_unused_capacity`.
+        // SAFETY: from here on tasks are only moved between queues.
+        let tasks = unsafe { &mut *self.tasks.get() };
+        let start_count = tasks.readable_length();
+        let _ = tasks.ensure_unused_capacity(count);
+        Self::take_concurrent_tasks(tasks, concurrent);
+        tasks.readable_length() - start_count
+    }
 
-        let _ = self.tasks.ensure_unused_capacity(count);
+    /// Fold refs/unrefs queued through `ref_keep_alive`/`unref_keep_alive`
+    /// (here, or from another thread through `VmHandle`) into this loop's
+    /// keep-alive count. Runs at the top of every tick, and once more from a
+    /// worker's shutdown after its stop phase (which unrefs
+    /// ports/channels/sockets on a loop that no longer ticks) so the loop is not
+    /// torn down still believing something keeps it alive.
+    pub(crate) fn apply_concurrent_ref_delta(&self) {
+        let delta = self.concurrent_ref.swap(0, Ordering::SeqCst);
+        let loop_ = self.usockets_loop();
+        loop_.num_polls.update(|num_polls| num_polls + delta);
+        loop_
+            .active
+            .update(|active| active.saturating_add_signed(delta));
+    }
 
-        // Defer destruction of the ConcurrentTask to avoid issues with pointer aliasing
-        let mut to_destroy: Option<*mut ConcurrentTaskItem> = None;
+    /// The uws loop this `EventLoop` runs on.
+    pub fn usockets_loop(&self) -> &'static uws::Loop {
+        self.uws_loop
+            .get()
+            .expect("usockets_loop: uws_loop not initialized (call ensure_waker first)")
+    }
 
-        loop {
-            let task = iter.next();
-            if task.is_null() {
+    #[inline]
+    pub fn process_gc_timer(&self) {
+        self.vm_ref().gc_controller.process_gc_timer();
+    }
+
+    /// How many times one `tick()` refills the task queue from the concurrent
+    /// queue before returning to let the loop poll. Other threads can post
+    /// faster than this thread runs what they post; without a bound a steady
+    /// producer (a worker flooding postMessage) keeps `tick()` from ever
+    /// returning and timers / I/O never run. What is left is picked up by the
+    /// next `tick()`, after a non-blocking poll (`has_pending_tasks`).
+    const CONCURRENT_REFILLS_PER_TICK: u32 = 8;
+
+    /// Work is queued that the next `tick()` will run: the poll before it must
+    /// not block.
+    pub fn has_pending_tasks(&self) -> bool {
+        self.queued_task_count() > 0
+            // SAFETY: a read of the length.
+            || unsafe { &*self.plugin_requests.get() }.readable_length() > 0
+            || self.has_concurrent_tasks()
+    }
+
+    fn queued_task_count(&self) -> usize {
+        // SAFETY: a read of the length.
+        unsafe { &*self.tasks.get() }.readable_length()
+    }
+
+    /// Any thread.
+    pub(crate) fn post(&self, task: ConcurrentTask::OwnedConcurrentTask) {
+        match task.tag().is_plugin_request() {
+            true => self.concurrent_plugin_requests.push(task),
+            false => self.concurrent_tasks.push(task),
+        }
+    }
+
+    /// The task that the drain of the queue runs next. Plugin requests go first. Like every other
+    /// task that another thread posts, they cannot keep `tick()` from returning: it takes new ones
+    /// `CONCURRENT_REFILLS_PER_TICK` times in a row, and again after each other task.
+    pub fn next_task(&self) -> Option<Task> {
+        // SAFETY: tasks are only moved between queues here; the caller runs them.
+        let (tasks, plugin_requests) =
+            unsafe { (&mut *self.tasks.get(), &mut *self.plugin_requests.get()) };
+        let refills_left = &self.plugin_request_refills_left;
+        if refills_left.get() > 0
+            && plugin_requests.readable_length() == 0
+            && !self.concurrent_plugin_requests.is_empty()
+        {
+            refills_left.update(|left| left - 1);
+            let batch = self.concurrent_plugin_requests.pop_batch();
+            Self::take_concurrent_tasks(plugin_requests, batch);
+        }
+        if let Some(request) = plugin_requests.read_item() {
+            plugin_requests.reset_head_if_empty();
+            return Some(request);
+        }
+        let Some(task) = tasks.read_item() else {
+            tasks.reset_head_if_empty();
+            return None;
+        };
+        refills_left.update(|left| (left + 1).min(Self::CONCURRENT_REFILLS_PER_TICK));
+        Some(task)
+    }
+
+    /// No script, task or callback is on the stack. A VM that has stopped leaves its scopes unbalanced.
+    pub fn is_at_top_level(&self) -> bool {
+        let vm = self.vm_ref();
+        !vm.jsc_vm().is_entered()
+            && (self.entered_event_loop_count.get() == 0 || !vm.script_allowed())
+    }
+
+    pub fn tick(&self) {
+        jsc::mark_binding();
+        debug_assert!(self.is_at_top_level());
+        crate::top_scope!(scope, self.global_ref());
+        let _entered = self.enter_scope_without_checkpoint();
+        // `Err(Stopped)`: a fold or checkpoint met the VM's termination; the turn is over.
+        let _ = self.tick_turn(&mut scope);
+    }
+
+    fn tick_turn(&self, scope: &mut crate::TopExceptionScope) -> Result<(), Stopped> {
+        let vm = self.vm_ref();
+        self.plugin_request_refills_left
+            .set(Self::CONCURRENT_REFILLS_PER_TICK);
+        self.tick_concurrent();
+        vm.gc_controller.process_gc_timer();
+
+        let global = vm.global();
+        let global_vm = vm.jsc_vm();
+
+        let mut refills = 0u32;
+        'tick: loop {
+            loop {
+                if self.tick_with_count(vm)? == 0 {
+                    break;
+                }
+                if refills == Self::CONCURRENT_REFILLS_PER_TICK {
+                    break 'tick;
+                }
+                refills += 1;
+                self.tick_concurrent();
+                self.global_ref()
+                    .handle_rejected_promises()
+                    .map_err(|_| Stopped)?;
+            }
+            self.drain_microtasks_with_global(global, global_vm)?;
+            if scope.has_exception() {
+                // Every task's exception was folded above; one still pending here escaped whoever
+                // produced it.
+                debug_assert!(false, "a task returned Ok with a JS exception pending");
+                return Ok(());
+            }
+            if refills == Self::CONCURRENT_REFILLS_PER_TICK {
                 break;
             }
-            if let Some(dest) = to_destroy.take() {
-                // SAFETY: dest was returned by iterator and marked auto_delete; uniquely owned here
-                let _ = unsafe { bun_core::heap::take(dest) };
-            }
-
-            // SAFETY: `task` is non-null (checked above) and owned by this batch.
-            let task_ref = unsafe { &mut *task };
-            if task_ref.auto_delete() {
-                to_destroy = Some(task);
-            }
-
-            // PERF(port): Zig wrote into `writable_slice(0)` and bumped `count`
-            // directly; LinearFifo's fields are private — `write_item` is the
-            // public path (single-slot copy, same complexity).
-            let _ = self.tasks.write_item(task_ref.task);
-        }
-
-        if let Some(dest) = to_destroy {
-            // SAFETY: see above
-            let _ = unsafe { bun_core::heap::take(dest) };
-        }
-
-        self.tasks.readable_length() - start_count
-    }
-
-    fn update_counts(&mut self) {
-        // PORT NOTE: spec event_loop.zig:283-284 unwraps `event_loop_handle.?`
-        // (panic). Do NOT silently drop the swapped delta when the handle is
-        // missing — refs queued via `ref_concurrently()` would be lost forever.
-        let delta = self.concurrent_ref.swap(0, Ordering::SeqCst);
-        let loop_ = self
-            .vm_ref()
-            .platform_loop_opt()
-            .expect("event_loop_handle");
-        #[cfg(windows)]
-        {
-            if delta > 0 {
-                loop_.add_active(u32::try_from(delta).expect("int cast"));
-            } else {
-                loop_.sub_active(u32::try_from(-delta).expect("int cast"));
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            if delta > 0 {
-                loop_.num_polls += delta;
-                loop_.active = loop_
-                    .active
-                    .saturating_add(u32::try_from(delta).expect("int cast"));
-            } else {
-                loop_.num_polls -= -delta;
-                loop_.active = loop_
-                    .active
-                    .saturating_sub(u32::try_from(-delta).expect("int cast"));
-            }
-        }
-    }
-
-    /// Walk `self.virtual_machine.event_loop_handle` via raw-pointer
-    /// projection without materializing a `&VirtualMachine` (the VM may be
-    /// mutably borrowed elsewhere on the JS thread when libuv completion
-    /// callbacks reach for the loop). Mirrors Zig
-    /// `this.event_loop.virtual_machine.event_loop_handle.?`.
-    #[inline]
-    pub fn uv_loop(&self) -> *mut crate::PlatformEventLoop {
-        let vm = self.virtual_machine.expect("virtual_machine").as_ptr();
-        // SAFETY: `virtual_machine` is set in `VirtualMachine::init()` to the
-        // owning per-thread singleton; non-null and live for the VM lifetime.
-        // `addr_of!` projects to the field place without forming an
-        // intermediate `&VirtualMachine` that would assert no-alias.
-        unsafe { core::ptr::addr_of!((*vm).event_loop_handle).read() }.expect("event_loop_handle")
-    }
-
-    pub fn usockets_loop(&self) -> *mut uws::Loop {
-        // Spec event_loop.zig:359-365 unwraps `.?` (panic on null). Preserve
-        // that fail-fast contract — callers immediately materialize `&mut *`,
-        // so a null return would be instant UB instead of a clean panic.
-        #[cfg(windows)]
-        {
-            return self
-                .uws_loop
-                .expect("usockets_loop: uws_loop not initialized (call ensure_waker first)")
-                .as_ptr();
-        }
-        #[cfg(not(windows))]
-        {
-            self.vm_ref().event_loop_handle.expect(
-                "usockets_loop: event_loop_handle not initialized (call ensure_waker first)",
-            )
-        }
-    }
-
-    #[inline]
-    pub fn process_gc_timer(&mut self) {
-        self.vm_ref().as_mut().gc_controller.process_gc_timer();
-    }
-
-    pub fn tick(&mut self) {
-        jsc::mark_binding();
-        crate::top_scope!(scope, self.global_ref());
-        self.entered_event_loop_count += 1;
-        self.debug.enter();
-        // PORT NOTE: reshaped for borrowck — Zig
-        //   `defer scope.deinit(); defer { entered_event_loop_count -= 1; debug.exit() }`
-        // is inlined at each return site below (a scopeguard closure would
-        // alias `&mut self`).
-
-        let ctx = self.vm();
-        self.tick_concurrent();
-        self.process_gc_timer();
-
-        // PORT NOTE: reshaped for borrowck — `vm_ref()` is `&'static`, so the
-        // global borrow detaches from `&self` and survives the `&mut self` call.
-        let global = self.vm_ref().global();
-        let global_vm = self.vm_ref().jsc_vm();
-
-        loop {
-            // Zig: while (tickWithCount > 0) : (handleRejectedPromises) { tickConcurrent } else { ... }
-            while self.tick_with_count(ctx) > 0 {
-                self.tick_concurrent();
-                self.global_ref().handle_rejected_promises();
-            }
-            // Zig while-else: else branch runs whenever the condition becomes false.
-            if self
-                .drain_microtasks_with_global(global, global_vm)
-                .is_err()
-                || scope.has_exception()
-            {
-                self.entered_event_loop_count -= 1;
-                self.debug.exit();
-                return;
-            }
+            refills += 1;
             self.tick_concurrent();
-            if self.tasks.readable_length() > 0 {
+            if self.queued_task_count() > 0 {
                 continue;
             }
             break;
         }
 
-        while self.tick_with_count(ctx) > 0 {
+        while refills < Self::CONCURRENT_REFILLS_PER_TICK {
+            if self.tick_with_count(vm)? == 0 {
+                break;
+            }
+            refills += 1;
             self.tick_concurrent();
         }
 
-        self.global_ref().handle_rejected_promises();
-
-        self.entered_event_loop_count -= 1;
-        self.debug.exit();
+        self.global_ref()
+            .handle_rejected_promises()
+            .map_err(|_| Stopped)
     }
 
     /// Tick the task queue without draining microtasks afterward.
-    pub fn tick_tasks_only(&mut self) {
+    pub fn tick_tasks_only(&self) {
+        self.plugin_request_refills_left
+            .set(Self::CONCURRENT_REFILLS_PER_TICK);
         self.tick_concurrent();
 
-        let vm = self.vm();
-        // `Cell` swap through `&VirtualMachine` — no `&mut VM` formed (would
-        // overlap `&mut self: EventLoop`, which is a value field of the VM).
-        let prev = self.vm_ref().suppress_microtask_drain.replace(true);
+        let vm = self.vm_ref();
+        let _suppress = SuppressMicrotaskDrain::new(vm);
 
-        while self.tick_with_count(vm) > 0 {
+        while let Ok(1..) = self.tick_with_count(vm) {
             self.tick_concurrent();
         }
-
-        self.vm_ref().suppress_microtask_drain.set(prev);
-        // PORT NOTE: reshaped for borrowck — `defer vm.suppress_microtask_drain = prev` moved to tail
     }
 
-    pub fn enqueue_task(&mut self, task: Task) {
-        let _ = self.tasks.write_item(task);
+    /// Teardown has released the queue (after forbidding script); tasks arriving now are released on
+    /// arrival, never run.
+    pub fn is_closed_for_tasks(&self) -> bool {
+        self.closed_for_tasks.get()
     }
 
-    /// Drain `concurrent_tasks` without running them and `delete` any
-    /// `EventLoopTask*` payloads so their captured `Ref<>`s drop. Called from
-    /// `global_exit` after `terminate_all_workers_and_wait` (every worker has
-    /// posted its close task by then) and before `destructOnExit` (so
-    /// `~Worker` runs during the final GC sweep with the JSC VM still alive).
-    /// Without this, the last worker's close-task lambda — and the
-    /// `WebWorker` box reachable through its `protectedThis` — leak.
-    pub fn drop_concurrent_cpp_tasks(&mut self) {
-        unsafe extern "C" {
-            fn Bun__deleteEventLoopTask(task: *mut CppTask);
+    pub fn enqueue_task(&self, task: Task) {
+        if self.closed_for_tasks.get() {
+            // Teardown already released the queue and this loop never ticks
+            // again: release the task now, as `release_queued_tasks` would have
+            // — the queue owns refusal, like `VmHandle::post` does off-thread.
+            // SAFETY: JS thread, JSC heap alive (teardown phase B), or a finalizer's
+            // task in phase C, after `release_without_global`.
+            unsafe { self.release_task_unrun(task) };
+            return;
         }
-        let mut iter = self.concurrent_tasks.pop_batch().iterator();
+        // SAFETY: `write_item` only allocates.
+        let _ = unsafe { &mut *self.tasks.get() }.write_item(task);
+    }
+
+    /// Teardown phase C is next. What a finalizer enqueues from here on is
+    /// released without the fold: the releases that enter JS belong to work that
+    /// came back in phase B, and the fold would ask the global object.
+    pub fn release_without_global(&self) {
+        debug_assert!(self.closed_for_tasks.get());
+        self.global_is_going.set(true);
+    }
+
+    /// [`Self::release_without_global`] was called.
+    pub(crate) fn global_is_going(&self) -> bool {
+        self.global_is_going.get()
+    }
+
+    /// Release one task that will never run, folding what its release left
+    /// pending (a few releases run an addon callback that can enter JS).
+    ///
+    /// # Safety
+    /// JS thread, JSC heap alive; `task` just left (or was refused by) the queue.
+    #[cold]
+    #[inline(never)]
+    unsafe fn release_task_unrun(&self, task: Task) {
+        // SAFETY: fn contract.
+        unsafe { __bun_release_task_unrun(task) };
+        if self.global_is_going.get() {
+            return;
+        }
+        if let Some(global) = self.global.get() {
+            // SAFETY: set at VM init; live for the loop's lifetime.
+            let global = unsafe { global.as_ref() };
+            if global.has_exception() {
+                let _ = crate::task::report_error_or_terminate(global, crate::JsError::Thrown);
+            }
+        }
+    }
+
+    /// Move a batch that other threads posted into `tasks`.
+    fn take_concurrent_tasks(tasks: &mut Queue, batch: impl Iterator<Item = Task>) {
+        for task in batch {
+            let _ = tasks.write_item(task);
+        }
+    }
+
+    /// Release, without running, every task still queued — what other
+    /// threads posted and what this thread enqueued — through each type's
+    /// `release_unrun`, and refuse (release on arrival) anything
+    /// enqueued from here on. Teardown phase B (JS thread, script forbidden,
+    /// JSC heap alive, children joined): called on every turn of the wait, and
+    /// once more after `Closed`.
+    pub fn release_queued_tasks(&self) {
+        self.closed_for_tasks.set(true);
         loop {
-            let node = iter.next();
-            if node.is_null() {
+            // SAFETY: both borrows end before `promote_yield_tasks` borrows `tasks` again.
+            let (tasks, plugin_requests) =
+                unsafe { (&mut *self.tasks.get(), &mut *self.plugin_requests.get()) };
+            Self::take_concurrent_tasks(tasks, self.concurrent_tasks.pop_batch());
+            Self::take_concurrent_tasks(
+                plugin_requests,
+                self.concurrent_plugin_requests.pop_batch(),
+            );
+            let _ = self.promote_yield_tasks();
+            while let Some(task) = self.next_task() {
+                // SAFETY: JS thread, heap alive; `task` just left the queue.
+                unsafe { self.release_task_unrun(task) };
+            }
+            // Releasing a task can post another.
+            if self.concurrent_tasks.is_empty() {
                 break;
             }
-            // SAFETY: `node` is non-null and owned by the popped batch; the
-            // iterator advanced past it before returning, so reading then
-            // freeing here is sound.
-            let (task, auto_delete) = unsafe { ((*node).task, (*node).auto_delete()) };
-            if task.tag == bun_event_loop::task_tag::CppTask {
-                // SAFETY: every `CppTask` payload is a heap
-                // `WebCore::EventLoopTask*` (`ScriptExecutionContext::postTask*`
-                // → `new EventLoopTask`); we own it once popped.
-                unsafe { Bun__deleteEventLoopTask(task.ptr.cast::<CppTask>()) };
-            } else {
-                // Hand non-Cpp payloads to `self.tasks` so `deinit()`'s
-                // existing per-tag reclaim handles them.
-                let _ = self.tasks.write_item(task);
-            }
-            if auto_delete {
-                // SAFETY: heap-owned (see `ConcurrentTask::create`); not yet
-                // freed, and the iterator no longer references it.
-                drop(unsafe { bun_core::heap::take(node) });
-            }
+        }
+        // Pending immediates likewise: cancelling one drops its keep-alive on
+        // this thread's loop, so it happens now, not after the loop is gone.
+        self.release_pending_immediates();
+    }
+
+    /// Cancel (never run) every queued ImmediateObject; each cancel drops the
+    /// immediate's keep-alive on this loop, so the loop must still exist.
+    fn release_pending_immediates(&self) {
+        drop(self.next_immediate_tasks.take());
+        for task in self.immediate_tasks.take() {
+            __bun_cancel_pending_immediate(task);
         }
     }
 
-    /// Release queued-but-never-run tasks that own a ref the dispatch path
-    /// would have dropped. Called from `global_exit` after `shutdown_for_exit`
-    /// (HTTP daemon parked, no further cross-thread posts) and before
-    /// `destructOnExit` (JSC still live, so `FetchTasklet::deinit` can drop
-    /// its `Strong`/`Weak` handles). Re-runs `drop_concurrent_cpp_tasks` first
-    /// so any task the HTTP thread posted after the earlier drain — its
-    /// `is_shutting_down()` read is non-atomic and can lag — is forwarded into
-    /// `self.tasks` for the per-tag release below.
-    ///
-    /// `ManagedTask` entries are deliberately re-queued rather than freed:
-    /// owners (e.g. `SendQueue.close_next_tick` / `after_close_task`) keep raw
-    /// back-pointers that they `cancel()` from `Drop`, and those `Drop`s fire
-    /// during `destructOnExit` (`Subprocess::finalize` → `SendQueue::drop`).
-    /// Freeing the box here would leave those pointers dangling and make
-    /// `cancel()` a heap-use-after-free. `deinit()` runs after `destructOnExit`
-    /// — every owner has cancelled and cleared its pointer by then — so it is
-    /// the correct teardown point for `ManagedTask`s.
-    ///
-    /// Tags `__bun_release_task_at_shutdown` doesn't claim are likewise
-    /// re-queued so they remain reachable from the static-rooted VM box (the
-    /// pre-`532a5411961b` state). Consuming them silently here unhooked that
-    /// root and surfaced the boxes as direct leaks (e.g. `AnyTaskJob<_>`); the
-    /// definer can't safely dispatch every `AnyTask` callback at shutdown.
-    pub fn release_queued_tasks_for_shutdown(&mut self) {
-        self.drop_concurrent_cpp_tasks();
-        let mut requeue: Vec<bun_event_loop::Task> = Vec::new();
-        while let Some(task) = self.tasks.read_item() {
-            // SAFETY: tag-specific release (drops JSC handles while the VM is
-            // still live); definer in `bun_runtime::dispatch` matches the same
-            // tag set `tick_queue_with_count` does. `false` ⇒ not handled.
-            let consumed = task.tag != bun_event_loop::task_tag::ManagedTask
-                && unsafe { __bun_release_task_at_shutdown(task) };
-            if !consumed {
-                requeue.push(task);
-            }
-        }
-        for task in requeue {
-            let _ = self.tasks.write_item(task);
-        }
+    pub(crate) fn is_drained(&self) -> bool {
+        !self.has_pending_tasks() && self.immediate_task_count() == 0
     }
 
-    pub fn deinit(&mut self) {
-        // Free (don't run — running could re-enter the dying VM) queued
-        // ManagedTask boxes. Other tags are left in place: they were re-queued
-        // by `release_queued_tasks_for_shutdown` because their callback can't
-        // be no-op-dispatched safely (`AnyTask` callbacks call into JS) and
-        // their box may be aliased by the originator. Keeping them in
-        // `self.tasks` (a field of the static-rooted `VirtualMachine` box that
-        // is never `dealloc`'d) leaves the chain reachable to LSan — the same
-        // visibility they had via `concurrent_tasks` before
-        // `drop_concurrent_cpp_tasks` drained it.
-        let mut requeue: Vec<bun_event_loop::Task> = Vec::new();
-        while let Some(task) = self.tasks.read_item() {
-            if task.tag == bun_event_loop::task_tag::ManagedTask {
-                // SAFETY: every ManagedTask is heap_owned (ManagedTask::new -> heap::into_raw).
-                let managed =
-                    unsafe { bun_core::heap::take(task.ptr.cast::<ManagedTask::ManagedTask>()) };
-                if let (Some(cleanup), Some(ctx)) = (managed.cleanup, managed.ctx) {
-                    cleanup(ctx.as_ptr());
-                }
-                drop(managed);
-            } else {
-                requeue.push(task);
-            }
-        }
-        // PORT NOTE: Zig's `tasks.deinit()` / `clearAndFree()` map to dropping
-        // the owned buffers; reassigning a fresh value drops the old in place.
-        self.tasks = Queue::init();
-        for task in requeue {
-            let _ = self.tasks.write_item(task);
-        }
-        let pending = core::mem::take(&mut self.immediate_tasks);
-        let next = core::mem::take(&mut self.next_immediate_tasks);
-        if !pending.is_empty() || !next.is_empty() {
-            let vm = self.vm();
-            for task in pending.into_iter().chain(next) {
-                // SAFETY: `task` came from `enqueue_immediate_task`; `vm` is the live per-thread VM.
-                unsafe { __bun_cancel_pending_immediate(task, vm) };
-            }
-        }
+    pub fn enqueue_immediate_task(&self, task: QueuedImmediate) {
+        // SAFETY: `push` only allocates.
+        unsafe { &mut *self.immediate_tasks.as_ptr() }.push(task);
     }
 
-    /// PORT NOTE (§Dispatch): `task` is an erased
-    /// `*mut bun_runtime::timer::ImmediateObject` — see [`RunImmediateFn`].
-    pub fn enqueue_immediate_task(&mut self, task: *mut ()) {
-        self.immediate_tasks.push(task);
+    /// How many immediates wait for the next [`tick_immediate_tasks`](Self::tick_immediate_tasks).
+    pub fn immediate_task_count(&self) -> usize {
+        self.immediate_tasks.len()
     }
 
-    /// `tickImmediateTasks` — spec event_loop.zig:239-270. Swaps the two
+    /// See [`EventLoop::yield_tasks`].
+    pub fn enqueue_task_after_yield(&self, task: Task) {
+        if self.closed_for_tasks.get() {
+            return self.enqueue_task(task);
+        }
+        // SAFETY: `push` only allocates.
+        unsafe { &mut *self.yield_tasks.as_ptr() }.push(task);
+    }
+
+    pub(crate) fn has_yield_tasks(&self) -> bool {
+        self.yield_tasks.len() > 0 || self.owes_checkpoint.get()
+    }
+
+    /// `auto_tick`, before it polls: last iteration's yielded tasks become
+    /// runnable. Returns whether there are any, so the poll does not block.
+    pub fn promote_yield_tasks(&self) -> bool {
+        if !self.has_yield_tasks() {
+            return false;
+        }
+        // SAFETY: `write_item` only allocates.
+        let tasks = unsafe { &mut *self.tasks.get() };
+        for task in self.yield_tasks.take() {
+            let _ = tasks.write_item(task);
+        }
+        true
+    }
+
+    /// `tickImmediateTasks` — swaps the two
     /// immediate queues, drains the now-current batch, then recycles the
     /// drained Vec as the next-tick buffer.
     ///
-    /// PORT NOTE: the real `ImmediateObject` lives in `bun_runtime` (cycle), so
+    /// Note: the real `ImmediateObject` lives in `bun_runtime` (cycle), so
     /// the per-task body dispatches through `__bun_run_immediate_task` (link-
     /// time, definer in `bun_runtime`). The swap always happens — this is
     /// load-bearing for `auto_tick`'s `has_pending_immediate` read, which must
     /// observe the post-swap `immediate_tasks` (next-tick immediates), not the
-    /// un-drained current batch (busy-spin hazard, spec Timer.zig:251-256).
-    ///
-    /// # Safety
-    /// `virtual_machine` must be the live per-thread VM that owns this `EventLoop`.
-    pub unsafe fn tick_immediate_tasks(&mut self, virtual_machine: *mut VirtualMachine) {
-        // R-2 noalias mitigation (PORT_NOTES_PLAN R-2; precedent
-        // `b818e70e1c57` NodeHTTPResponse::cork): `&mut self` is `noalias`, and
-        // the only thing reaching the `__bun_run_immediate_task` extern call is
-        // `virtual_machine` — a *separate* pointer parameter that LLVM is told
-        // does NOT alias `*self` (even though `EventLoop` is a value field of
-        // `*virtual_machine`). JS re-enters via `setImmediate` →
-        // `enqueue_immediate_task` and pushes onto `self.next_immediate_tasks`.
-        // Without the launder, LLVM may forward the post-`take` empty
-        // `next_immediate_tasks` past the loop into the `.capacity() > 0`
-        // recursion check and the trailing `= to_run_now` store, dropping any
-        // immediates JS queued during this tick. ASM-verified PROVEN_CACHED.
-        let this: *mut Self = core::hint::black_box(core::ptr::from_mut(self));
-        // SAFETY: `this` is the unique live `EventLoop`; each access below is a
-        // short-lived `&mut` that does not overlap re-entry.
-        let mut to_run_now = core::mem::take(unsafe { &mut (*this).immediate_tasks });
-        // SAFETY: as above.
-        unsafe { (*this).immediate_tasks = core::mem::take(&mut (*this).next_immediate_tasks) };
+    /// un-drained current batch (busy-spin hazard).
+    pub fn tick_immediate_tasks(&self) {
+        let virtual_machine = self.vm_ref();
+        let mut to_run_now = self
+            .immediate_tasks
+            .replace(self.next_immediate_tasks.take());
 
         let mut exception_thrown = false;
-        for task in to_run_now.iter() {
-            // SAFETY: ImmediateObject pointers are kept alive by the JS heap
-            // until `runImmediateTask` consumes them; `virtual_machine` is the
-            // live owning VM per caller contract.
-            exception_thrown = unsafe { __bun_run_immediate_task(*task, virtual_machine) };
+        for task in to_run_now.drain(..) {
+            exception_thrown = __bun_run_immediate_task(task, virtual_machine);
         }
-        // Re-escape `this` after the re-entrant loop so nothing about `*this`
-        // is carried across it.
-        let this: *mut Self = core::hint::black_box(this);
 
         // make sure microtasks are drained if the last task had an exception
         if exception_thrown {
-            // SAFETY: as above.
-            unsafe { (*this).maybe_drain_microtasks() };
-        }
-
-        // SAFETY: as above; this read MUST observe pushes JS made during the
-        // loop (the recursion check).
-        if unsafe { (*this).next_immediate_tasks.capacity() } > 0 {
-            // this would only occur if we were recursively running tickImmediateTasks.
-            bun_core::hint::cold();
-            // SAFETY: as above.
-            let r = unsafe { &mut *this };
-            let next = core::mem::take(&mut r.next_immediate_tasks);
-            r.immediate_tasks.extend_from_slice(&next);
+            let _ = self.maybe_drain_microtasks();
         }
 
         if to_run_now.capacity() > 1024 * 128 {
             // once in a while, deinit the array to free up memory
             to_run_now = Vec::new();
-        } else {
-            to_run_now.clear();
         }
 
-        // SAFETY: as above.
-        unsafe { (*this).next_immediate_tasks = to_run_now };
+        self.next_immediate_tasks.set(to_run_now);
     }
 
-    pub fn ensure_waker(&mut self) {
+    pub fn ensure_waker(&self) {
         jsc::mark_binding();
-        if self.vm_ref().event_loop_handle.is_none() {
-            #[cfg(windows)]
-            {
-                self.uws_loop = NonNull::new(uws::Loop::get());
-            }
-            let vm = self.vm();
-            // SAFETY: `vm` is the live owning VM.
-            unsafe { (*vm).event_loop_handle = Some(Async::Loop::get()) };
-            // PORT NOTE: reshaped for borrowck — Zig passes `vm.gc_controller` and
-            // `vm` simultaneously; route through raw addr_of to avoid stacked-borrow
-            // aliasing of the embedded field with its parent.
-            // SAFETY: `vm` is the live owning VM; gc_controller is embedded.
-            unsafe {
-                let gc: *mut GarbageCollectionController =
-                    core::ptr::addr_of_mut!((*vm).gc_controller);
-                (*gc).init(&mut *vm);
-            }
+        if self.uws_loop.get().is_none() {
+            // The VM's embedded loop runs on the thread's loop, the one
+            // `vm.event_loop_handle` names below.
+            self.uws_loop.set(Some(uws::Loop::get()));
         }
-        #[cfg(windows)]
-        {
-            if self.uws_loop.is_none() {
-                self.uws_loop = NonNull::new(uws::Loop::get());
-            }
+        let vm = self.vm_ref();
+        if vm.event_loop_handle.get().is_none() {
+            vm.event_loop_handle.set(Some(uws::Loop::get()));
+            vm.gc_controller.init(vm);
         }
-        // PORT NOTE: `EventLoopHandle` lives in `bun_event_loop` (lower tier),
-        // which cannot name `jsc::EventLoop`, so it stores `*mut ()`. The
-        // typed `set_parent_event_loop` extension trait in `bun_uws` expects
-        // a `ParentEventLoopHandle` impl, but `EventLoopHandle` already
-        // exposes `into_tag_ptr()` — go straight to the sys-level setter.
-        // `self` is the live per-thread `jsc::EventLoop` (mut ref) — non-null.
-        let self_ptr = core::ptr::from_mut(self).cast::<()>();
-        let (tag, ptr) = EventLoopHandle::init(self_ptr).into_tag_ptr();
-        // SAFETY: `uws::Loop::get()` returns the live process-global uws loop.
-        unsafe {
-            (*uws::Loop::get())
-                .internal_loop_data
-                .set_parent_raw(tag, ptr)
-        };
+        self.as_handle().set_as_parent_of(uws::Loop::get());
     }
 
     /// Asynchronously run the garbage collector and track how much memory is now allocated
-    pub fn perform_gc(&mut self) {
-        self.vm_ref().as_mut().gc_controller.perform_gc();
+    pub fn perform_gc(&self) {
+        self.vm_ref().gc_controller.perform_gc(false);
     }
 
     /// `eventLoop().autoTick()` — bounces through `VirtualMachine::auto_tick`,
     /// which dispatches to the `bun_runtime` hook (needs `Timer::All` for the
     /// poll timeout). The body lives in `bun_runtime::jsc_hooks::auto_tick`.
     #[inline]
-    pub fn auto_tick(&mut self) {
-        self.vm_ref().as_mut().auto_tick();
+    pub fn auto_tick(&self) {
+        self.vm_ref().auto_tick();
     }
 
     /// `eventLoop().autoTickActive()` — like [`auto_tick`](Self::auto_tick) but
-    /// only sleeps in the uSockets loop while it has active handles
-    /// (spec event_loop.zig:455-493). Dispatches through
+    /// only sleeps in the uSockets loop while it has active handles.
+    /// Dispatches through
     /// `VirtualMachine::auto_tick_active` → `RuntimeHooks::auto_tick_active`
     /// (body lives in `bun_runtime::jsc_hooks` — needs `Timer::All`).
     #[inline]
-    pub fn auto_tick_active(&mut self) {
-        self.vm_ref().as_mut().auto_tick_active();
+    pub fn auto_tick_active(&self) {
+        self.vm_ref().auto_tick_active();
     }
 
-    /// `eventLoop().waitForPromise(promise)` — spin tick/auto_tick until
-    /// `promise` settles or execution is forbidden (spec event_loop.zig:553-576).
-    pub fn wait_for_promise(&mut self, promise: jsc::AnyPromise) {
+    /// Ticks until `promise` settles. `Err` when it returns with the promise
+    /// still pending because the VM can no longer run the script that would
+    /// settle it (execution forbidden, or a stop was requested: a worker being
+    /// terminated mid-wait). Nothing is thrown for it.
+    /// Only valid with no JS on the stack.
+    pub fn wait_for_promise(&self, promise: jsc::AnyPromise) -> Result<(), jsc::Stopped> {
         let jsc_vm = self.vm_ref().jsc_vm();
-        if promise.status() != PromiseStatus::Pending {
-            return;
-        }
+        debug_assert!(self.is_at_top_level());
         while promise.status() == PromiseStatus::Pending {
-            if jsc_vm.execution_forbidden() {
-                break;
+            if jsc_vm.execution_forbidden() || !self.vm_ref().script_allowed() {
+                return Err(jsc::Stopped);
             }
             self.tick();
             if promise.status() == PromiseStatus::Pending {
                 self.auto_tick();
             }
         }
+        Ok(())
+    }
+
+    /// With nothing keeping the loop alive, `auto_tick` only polls, so a caller that keeps waiting would spin. This sleeps.
+    pub fn auto_tick_asleep(&self) {
+        if self.vm_ref().is_event_loop_alive_despite_errors() {
+            return self.auto_tick();
+        }
+        let _kept_alive = KeptAlive::new(self);
+        self.auto_tick();
+    }
+
+    /// Ticks until `is_done`, and gives up once nothing is left that could run JS again.
+    /// Only valid with no JS on the stack.
+    pub fn wait_at_top_level(
+        &self,
+        mut is_done: impl FnMut() -> bool,
+    ) -> Result<(), TopLevelWaitError> {
+        let jsc_vm = self.vm_ref().jsc_vm();
+        debug_assert!(self.is_at_top_level());
+        while !is_done() {
+            if jsc_vm.execution_forbidden() || !self.vm_ref().script_allowed() {
+                return Err(TopLevelWaitError::Stopped);
+            }
+            self.tick();
+            if is_done() {
+                break;
+            }
+            if !self.vm_ref().has_work_left() {
+                return Err(TopLevelWaitError::NothingLeft);
+            }
+            self.auto_tick_asleep();
+        }
+        Ok(())
     }
 
     pub fn wakeup(&self) {
-        #[cfg(windows)]
-        {
-            if let Some(loop_) = self.uws_loop {
-                // SAFETY: uws_loop is a valid live uws::Loop handle
-                unsafe { (*loop_.as_ptr()).wakeup() };
-            }
-            return;
-        }
-        #[cfg(not(windows))]
-        {
-            // Route through the single audited `platform_loop_opt()` accessor
-            // (set-once `Option<*mut>` deref) instead of open-coding the raw
-            // `(*event_loop_handle).wakeup()` here. Same `&mut Loop` is formed
-            // either way (autoref), so no soundness change vs the prior code.
-            if let Some(loop_) = self.vm_ref().platform_loop_opt() {
-                loop_.wakeup();
-            }
+        if let Some(loop_) = self.uws_loop.get() {
+            loop_.wakeup();
         }
     }
 
-    /// `task` must be a live `ConcurrentTaskItem` that the queue may take
-    /// ownership of via its intrusive `next` link. All callers pass a
-    /// freshly-allocated or struct-embedded task — never null.
-    pub fn enqueue_task_concurrent(&self, task: core::ptr::NonNull<ConcurrentTaskItem>) {
-        if cfg!(debug_assertions) {
-            if self.vm_ref().has_terminated {
-                panic!("EventLoop.enqueueTaskConcurrent: VM has terminated");
-            }
+    /// The ctx whose loop is the one this `EventLoop` runs on.
+    pub fn event_loop_ctx(&self) -> Async::EventLoopCtx {
+        if self.isolated_poster.get().is_some() {
+            // SAFETY: the VM owns the spawnSync loop, which outlives what the call makes on it.
+            return unsafe { Async::EventLoopCtx::of(core::ptr::from_ref(self).cast_mut()) };
         }
-        self.concurrent_tasks.push(task);
-        self.wakeup();
+        self.vm_ref().loop_ctx()
     }
 
-    pub fn ref_concurrently(&self) {
+    /// JS thread: the weak poster other threads use to reach the loop this
+    /// `EventLoop` is — the VM's handle for its embedded loop, or the isolated
+    /// loop's own poster for a spawnSync loop.
+    pub fn js_poster(&self) -> bun_event_loop::JsPoster {
+        match self.isolated_poster.get() {
+            Some(p) => std::sync::Arc::<crate::vm_handle::IsolatedPoster>::clone(p),
+            None => self.vm_ref().js_poster(),
+        }
+    }
+
+    /// JS thread (or with it stopped): count one more thing keeping this loop alive (the same
+    /// counter a `VmHandle::ref_keep_alive` from another thread adjusts).
+    pub fn ref_keep_alive(&self) {
         let _ = self.concurrent_ref.fetch_add(1, Ordering::SeqCst);
-        self.wakeup();
+        // Fold now: JS between the last tick and the poll (an immediate, a
+        // promise reaction) must not leave the loop's active count stale.
+        self.apply_concurrent_ref_delta();
     }
 
-    pub fn unref_concurrently(&self) {
-        // TODO maybe this should be AcquireRelease
+    /// JS thread: balance a [`Self::ref_keep_alive`].
+    pub fn unref_keep_alive(&self) {
         let _ = self.concurrent_ref.fetch_sub(1, Ordering::SeqCst);
-        self.wakeup();
+        self.apply_concurrent_ref_delta();
     }
 
-    // ──────────── private helpers (port-only; not in Zig) ────────────
-    // TODO(port): lifetime — these unwrap NonNull backrefs; replace with
-    // proper borrow plumbing.
-    //
-    // PORT NOTE: returns a raw pointer, NOT `&mut VirtualMachine`. `EventLoop`
-    // is a value field of `VirtualMachine`, so materializing `&mut VM` while a
-    // `&EventLoop`/`&mut EventLoop` is live would alias (PORTING.md §Forbidden).
-    // Callers must dereference per-field at use sites.
+    // ──────────── private helpers ────────────
+    /// The owning VM, the per-thread singleton (see [`VirtualMachine::get`]).
     #[inline(always)]
-    fn vm(&self) -> *mut VirtualMachine {
-        // SAFETY: see `vm_ref` below — set in `VirtualMachine::init()`, never None.
-        unsafe { self.virtual_machine.unwrap_unchecked().as_ptr() }
-    }
-    /// Safe `&'static VirtualMachine` accessor for the owning VM. The VM is the
-    /// per-thread singleton (see [`VirtualMachine::get`]); `EventLoop` is a
-    /// value field of it, so the pointer is non-null and live for the VM
-    /// lifetime. Prefer this over `unsafe { &*self.vm() }` for read-only field
-    /// access; whole-struct mutation goes through [`VirtualMachine::as_mut`].
-    ///
-    /// node:http perf showed the `Option::unwrap` (vs Zig's bare `vm.*` field
-    /// load) was one of ~200 diffuse ~15-insn idiom-tax sites contributing the
-    /// residual +3.3k insn/req. Force-inline so the unwrap collapses to one
-    /// load+test; hot loops that straddle FFI calls hoist it to a local.
-    #[inline(always)]
-    fn vm_ref(&self) -> &'static VirtualMachine {
-        // SAFETY: `virtual_machine` is set in `VirtualMachine::init()` to the
-        // owning per-thread singleton; non-null and outlives `self`.
-        unsafe { self.virtual_machine.unwrap_unchecked().as_ref() }
+    pub fn vm_ref(&self) -> &'static VirtualMachine {
+        // SAFETY: the owning per-thread singleton, which outlives `self`.
+        unsafe { self.virtual_machine.as_ref() }
     }
     #[inline(always)]
     pub fn global_ref(&self) -> &'static JSGlobalObject {
-        // Zig spec reads `this.global` (direct EventLoop field). `self.global`
-        // is always assigned `vm.global` at every write site
-        // (`__bun_spawn_sync_*`, `init_runtime_state`, `reload_global`), so
-        // read it directly instead of the vm→global dependent-load chain.
-        // `'static` so callers can hold it across `&mut self` (see
-        // `drain_microtasks`), matching `vm_ref()`.
-        // SAFETY: set alongside `virtual_machine` in `VirtualMachine::init()`
-        // before any microtask runs; the JSGlobalObject is GC-rooted and
-        // outlives the EventLoop.
-        unsafe { self.global.unwrap_unchecked().as_ref() }
+        // A copy of `vm.global`, which saves the vm→global dependent-load chain.
+        // SAFETY: set before the loop is handed out or given a task (`VirtualMachine::init`,
+        // `EventLoop::with_uws_loop`); live until teardown or an isolation swap.
+        unsafe { self.global.get().unwrap_unchecked().as_ref() }
     }
 }
 
 impl EventLoop {
-    /// # Safety
-    /// `done` must point to a live `bool`; C++ writes `true` through it from a
-    /// callback inside `tick()`, so it cannot be a Rust `&mut` (would alias).
-    pub unsafe fn tick_while_paused(&mut self, done: *const bool) {
-        // SAFETY: see fn contract — `done` is a live FFI bool written by C++.
-        while !unsafe { done.read_volatile() } {
-            self.vm_ref()
-                .platform_loop_opt()
-                .expect("event_loop_handle")
-                .tick();
-        }
-    }
-
     /// Prefer `runCallbackWithResult` unless you really need to make sure that microtasks are drained.
+    /// `context`: as for [`run_callback`](Self::run_callback).
+    /// `after_call` runs after `callback` returns and before microtasks drain.
     pub fn run_callback_with_result_and_forcefully_drain_microtasks(
-        &mut self,
+        &self,
+        context: crate::ContextId,
         callback: JSValue,
         global_object: &JSGlobalObject,
         this_value: JSValue,
         arguments: &[JSValue],
+        after_call: impl FnOnce(),
     ) -> JsResult<JSValue> {
-        let result = callback.call(global_object, this_value, arguments)?;
+        let EnterJs::Entered(_context) = Self::enter_js(context, global_object) else {
+            // An exception is already pending and `callback` never ran, so don't pretend it returned undefined.
+            return Err(crate::JsError::Thrown);
+        };
+        let result = {
+            let _entered = self.enter_scope_without_checkpoint();
+            callback.call(global_object, this_value, arguments)
+        };
+        after_call();
+        let result = result?;
         result.ensure_still_alive();
         let jsc_vm = global_object.bun_vm().jsc_vm();
-        self.drain_microtasks_with_global(global_object, jsc_vm)?;
+        self.drain_microtasks_with_global(global_object, jsc_vm)
+            .map_err(|stopped| stopped.throw(global_object))?;
         Ok(result)
     }
 
-    pub fn tick_possibly_forever(&mut self) {
-        let loop_ptr = self.usockets_loop();
-        // SAFETY: usockets_loop() returns a live uws loop for the VM lifetime.
-        let loop_ = unsafe { &mut *loop_ptr };
+    /// Keep one poll registered with the loop so `us_loop_run_bun_tick` parks
+    /// instead of returning immediately on `num_polls == 0`.
+    fn hold_forever_poll(&self, loop_: &'static uws::Loop) {
+        if !self.holds_forever_poll.get() {
+            // On Windows this also marks the loop active, so unref'd timers and handles keep running.
+            #[cfg(windows)]
+            loop_.ref_();
+            #[cfg(not(windows))]
+            loop_.inc();
+            self.holds_forever_poll.set(true);
+        }
+    }
 
-        #[cfg(unix)]
-        {
-            let pending_unref = self.vm_ref().take_pending_unref();
-            if pending_unref > 0 {
-                loop_.unref_count(pending_unref);
-            }
+    pub fn tick_possibly_forever(&self) {
+        let loop_ = self.usockets_loop();
+        let vm = self.vm_ref();
+
+        let pending_unref = vm.take_pending_unref();
+        if pending_unref > 0 {
+            loop_.unref_count(pending_unref);
         }
 
         if !loop_.is_active() {
-            if self.forever_timer.is_none() {
-                let mut t = uws::Timer::create(
-                    loop_,
-                    std::ptr::from_mut::<EventLoop>(self).cast::<core::ffi::c_void>(),
-                );
-                // SAFETY: t is a fresh non-null timer handle
-                unsafe {
-                    t.as_mut().set(
-                        std::ptr::from_mut::<EventLoop>(self).cast::<core::ffi::c_void>(),
-                        Some(noop_forever_timer),
-                        1000 * 60 * 4,
-                        1000 * 60 * 4,
-                    )
-                };
-                self.forever_timer = Some(t);
-            }
+            self.hold_forever_poll(loop_);
         }
 
-        self.process_gc_timer();
-        self.process_gc_timer();
-        loop_.tick();
+        if cfg!(windows) {
+            // An unhandled error does not stop the timers.
+            self.auto_tick_active();
+        } else {
+            vm.gc_controller.process_gc_timer();
+            // `tick()` below can start work (e.g. a --hot reload) whose only wake
+            // source is a cross-thread `wakeup()`; bound the park, same as the GC
+            // timerfd used to.
+            loop_.tick_with_timeout(
+                Some(&bun_core::Timespec { sec: 1, nsec: 0 }),
+                uws::NOW_NS_UNKNOWN,
+            );
+            vm.on_after_event_loop();
+        }
 
-        self.vm_ref().as_mut().on_after_event_loop();
         self.tick_concurrent();
         self.tick();
     }
 
-    pub fn wait_for_promise_with_termination(&mut self, promise: jsc::AnyPromise) {
-        // BACKREF — `WebWorker` is owned by C++ and outlives this VM (see
-        // [`VirtualMachine::worker_ref`]); route through the safe accessor
-        // instead of open-coding the raw `*const c_void` cast + deref.
-        let worker = self
-            .vm_ref()
-            .worker_ref()
-            .expect("worker is not initialized");
-        match promise.status() {
-            PromiseStatus::Pending => {
-                while !worker.has_requested_terminate()
-                    && promise.status() == PromiseStatus::Pending
-                {
-                    self.tick();
-                    if !worker.has_requested_terminate()
-                        && promise.status() == PromiseStatus::Pending
-                    {
-                        self.auto_tick();
-                    }
-                }
+    /// Drive the loop while a worker's entry module graph is fetched and
+    /// linked, until its evaluation has begun (`entry_evaluation_started`, set
+    /// by the moduleLoaderEvaluate hook once the linked graph starts executing),
+    /// the promise settled, or termination was requested. Parks in `auto_tick`
+    /// while imports are still being read/transpiled off-thread; does not wait
+    /// for a top-level await.
+    pub fn wait_for_worker_entry_evaluation(&self, promise: jsc::AnyPromise) {
+        loop {
+            let vm = self.vm_ref();
+            let terminated = vm.worker_ref().is_some_and(|w| w.has_requested_terminate());
+            if terminated
+                || vm.entry_evaluation_started.get()
+                || promise.status() != PromiseStatus::Pending
+            {
+                break;
             }
-            _ => {}
-        }
-    }
-
-    pub fn enqueue_task_concurrent_batch(
-        &self,
-        batch: bun_threading::unbounded_queue::Batch<ConcurrentTaskItem>,
-    ) {
-        if cfg!(debug_assertions) {
-            if self.vm_ref().has_terminated {
-                panic!("EventLoop.enqueueTaskConcurrent: VM has terminated");
+            self.tick();
+            if crate::compiled_program::compiled_program().is_some() {
+                Bun__noteEntryEvaluation(self.global_ref());
             }
+            let vm = self.vm_ref();
+            let terminated = vm.worker_ref().is_some_and(|w| w.has_requested_terminate());
+            if terminated
+                || vm.entry_evaluation_started.get()
+                || promise.status() != PromiseStatus::Pending
+            {
+                break;
+            }
+            if !vm.is_event_loop_alive() {
+                // Nothing in flight can settle the load; let spin() decide.
+                break;
+            }
+            self.auto_tick();
         }
-        // Spec event_loop.zig:667 unwraps `batch.front.?`/`batch.last.?` —
-        // preserve the panic-on-empty contract; `push_batch`'s first line is
-        // `set_next(last, null)`, so a null `last` would be UB, not a clean fail.
-        assert!(
-            !batch.front.is_null() && !batch.last.is_null(),
-            "enqueue_task_concurrent_batch: empty batch",
-        );
-        // SAFETY: asserted non-null above; `batch` was produced by `pop_batch`,
-        // so `last` is reachable from `front` and every node is live.
-        unsafe {
-            self.concurrent_tasks.push_batch(
-                core::ptr::NonNull::new_unchecked(batch.front),
-                core::ptr::NonNull::new_unchecked(batch.last),
-            )
-        };
-        self.wakeup();
     }
 }
 
 /// Testing API to expose event loop state
-#[bun_jsc::host_fn]
-pub fn get_active_tasks(global_object: &JSGlobalObject, _frame: &CallFrame) -> JsResult<JSValue> {
-    // fields and call &-methods on it for the duration of this host fn.
-    let vm_ref = global_object.bun_vm();
-    let event_loop = vm_ref.event_loop_shared();
-    let result = JSValue::create_empty_object(global_object, 3);
-    result.put(
-        global_object,
-        b"activeTasks",
-        JSValue::js_number(vm_ref.active_tasks as f64),
-    );
-    result.put(
-        global_object,
-        b"concurrentRef",
-        JSValue::js_number(event_loop.concurrent_ref.load(Ordering::SeqCst) as f64),
-    );
-    #[cfg(windows)]
-    // SAFETY: `Loop::get()` returns the live process-global `uv_loop_t`.
-    let num_polls: i32 =
-        i32::try_from(unsafe { (*bun_sys::windows::libuv::Loop::get()).active_handles })
-            .expect("int cast");
-    #[cfg(not(windows))]
-    // SAFETY: uws::Loop::get() returns a live process-global loop.
-    let num_polls: i32 = unsafe { (*uws::Loop::get()).num_polls };
-    result.put(
-        global_object,
-        b"numPolls",
-        JSValue::js_number(num_polls as f64),
-    );
-    Ok(result)
-}
-
-extern "C" fn noop_forever_timer(_: *mut uws::Timer) {
-    // do nothing
-}
-
-// HOST_EXPORT(Bun__EventLoop__runCallback1, c)
-pub fn event_loop_run_callback1(
-    global: &JSGlobalObject,
-    callback: JSValue,
-    this_value: JSValue,
-    arg0: JSValue,
-) {
-    global
-        .bun_vm()
-        .event_loop_mut()
-        .run_callback(callback, global, this_value, &[arg0]);
+pub(crate) fn get_active_tasks(
+    heap: &crate::bindgen::JsHeap<'_>,
+) -> crate::generated_bindgen::event_loop::ActiveTasks {
+    // SAFETY: only the VM is taken from it.
+    let vm_ref = unsafe { heap.global() }.bun_vm();
+    let event_loop = vm_ref.event_loop();
+    crate::generated_bindgen::event_loop::ActiveTasks {
+        active_tasks: vm_ref.active_tasks.get(),
+        tasks: event_loop.queued_task_count(),
+        immediate_tasks: event_loop.immediate_task_count(),
+        loop_active: vm_ref
+            .event_loop_handle
+            .get()
+            .is_some_and(|h| h.is_active()),
+        event_loop_alive: vm_ref.is_event_loop_alive(),
+        concurrent_ref: event_loop.concurrent_ref.load(Ordering::SeqCst),
+        num_polls: uws::Loop::get().poll_count(),
+        iteration: event_loop.usockets_loop().iteration_number(),
+        sweep_timer_count: event_loop
+            .usockets_loop()
+            .internal_loop_data
+            .sweep_timer_count(),
+        sweep_deadline: event_loop
+            .usockets_loop()
+            .internal_loop_data
+            .sweep_next_tick_ns() as f64,
+    }
 }
 
 // HOST_EXPORT(Bun__EventLoop__runCallback2, c)
@@ -1305,207 +1322,69 @@ pub fn event_loop_run_callback2(
     arg0: JSValue,
     arg1: JSValue,
 ) {
-    global
-        .bun_vm()
-        .event_loop_mut()
-        .run_callback(callback, global, this_value, &[arg0, arg1]);
-}
-
-// HOST_EXPORT(Bun__EventLoop__runCallback3, c)
-pub fn event_loop_run_callback3(
-    global: &JSGlobalObject,
-    callback: JSValue,
-    this_value: JSValue,
-    arg0: JSValue,
-    arg1: JSValue,
-    arg2: JSValue,
-) {
-    global.bun_vm().event_loop_mut().run_callback(
+    // The webview backends' callbacks: a WebView has no context of its own.
+    global.bun_vm().event_loop().run_callback(
+        crate::ContextId::NONE,
         callback,
         global,
         this_value,
-        &[arg0, arg1, arg2],
+        &[arg0, arg1],
     );
 }
 
 // HOST_EXPORT(Bun__EventLoop__enter, c)
 pub fn event_loop_enter(global: &JSGlobalObject) {
-    global.bun_vm().event_loop_mut().enter();
+    global.bun_vm().event_loop().enter();
 }
 
 // HOST_EXPORT(Bun__EventLoop__exit, c)
 pub fn event_loop_exit(global: &JSGlobalObject) {
-    global.bun_vm().event_loop_mut().exit();
+    global.bun_vm().event_loop().exit();
 }
 
 // ──────────────────────────────────────────────────────────────────────────
 // `bun_event_loop::any_event_loop::js` extern impls
 //
 // `AnyEventLoop` / `EventLoopHandle` live in the lower-tier `bun_event_loop`
-// crate and cannot name `jsc::EventLoop`. Zig (`src/event_loop/AnyEventLoop.zig`,
-// `src/jsc/EventLoopHandle.zig`) calls these inline because Zig has no crate
-// boundaries. Rather than a runtime-registered vtable, the low tier declares
+// crate and cannot name `jsc::EventLoop`.
+// Rather than a runtime-registered vtable, the low tier declares
 // these as `extern "Rust"` and the bodies live here, resolved at link time —
 // hardcoded, single consumer. Each slot casts the erased `*mut ()` owner back
-// to `*mut EventLoop` and forwards to the real method.
+// to `&EventLoop` and forwards to the real method.
 // ──────────────────────────────────────────────────────────────────────────
 
-/// SAFETY: vtable contract — `owner` was erased from a live `*mut EventLoop`.
-#[inline(always)]
-fn el_ref<'a>(owner: *mut ()) -> &'a mut EventLoop {
-    // SAFETY: vtable contract — `owner` was erased from a live `*mut EventLoop`.
-    unsafe { &mut *owner.cast::<EventLoop>() }
-}
-
-// `this: *mut EventLoop` — owner was erased from a live `*mut EventLoop` in
-// `__bun_js_event_loop_current` / `EventLoopHandle::js`. All calls run on the
-// JS thread.
 bun_event_loop::link_impl_JsEventLoop! {
     Jsc for EventLoop => |this| {
-        // Spec event_loop.zig:359 reads the EventLoop's own `uws_loop` field; on
-        // Windows that and `VM::uws_loop()` (= `uws::Loop::get()`) are different
-        // code paths. Route through `usockets_loop()` to match spec semantics.
-        iteration_number() => (&*(*this).usockets_loop()).iteration_number(),
-        // Return raw to avoid asserting uniqueness — multiple handles may name the
-        // same VM (see `EventLoopHandle::file_polls` doc).
-        file_polls() => core::ptr::from_mut(
-            (*this)
-                .vm_ref()
-                .as_mut()
-                .rare_data()
-                .file_polls_
-                .get_or_insert_with(|| Box::new(Async::file_poll::Store::init()))
-                .as_mut(),
-        ),
-        put_file_poll(poll, was_ever_registered) => {
-            // `Store::put` only needs the VM as an opaque `EventLoopCtx`; reach it
-            // via the JS-ctx hook so we don't form a competing `&mut VirtualMachine`
-            // while holding the store.
-            let store = core::ptr::from_mut(
-                (*this)
-                    .vm_ref()
-                    .as_mut()
-                    .rare_data()
-                    .file_polls_
-                    .get_or_insert_with(|| Box::new(Async::file_poll::Store::init()))
-                    .as_mut(),
-            );
-            let ctx = Async::posix_event_loop::get_vm_ctx(Async::AllocatorType::Js);
-            // `poll` is a live hive-slot pointer (vtable contract) — non-null.
-            (*store).put(core::ptr::NonNull::new_unchecked(poll), ctx, was_ever_registered);
-        },
-        uws_loop() => (*this).usockets_loop(),
-        pipe_read_buffer() => core::ptr::from_mut::<[u8]>((*this).pipe_read_buffer()),
-        tick() => (*this).tick(),
-        auto_tick() => (*this).auto_tick(),
-        auto_tick_active() => (*this).auto_tick_active(),
-        global_object() => (*this).global.map_or(core::ptr::null_mut(), |p| p.as_ptr().cast()),
-        bun_vm() => (*this).virtual_machine.map_or(core::ptr::null_mut(), |p| p.as_ptr().cast()),
-        stdout() => (*this).vm_ref().as_mut().rare_data().stdout().cast(),
-        stderr() => (*this).vm_ref().as_mut().rare_data().stderr().cast(),
-        enter() => (*this).enter(),
-        exit() => (*this).exit(),
-        enqueue_task(task) => (*this).enqueue_task(task),
-        enqueue_task_concurrent(task) => (*this).enqueue_task_concurrent(task),
-        env() => (*this).vm_ref().transpiler.env,
-        top_level_dir() => core::ptr::from_ref::<[u8]>((*this).vm_ref().top_level_dir()),
-        create_null_delimited_env_map() =>
-            (*(*this).vm_ref().transpiler.env).map.create_null_delimited_env_map(),
+        iteration_number() => this.usockets_loop().iteration_number()
+            + this.task_drains.load(Ordering::Relaxed),
+        uws_loop() => this.usockets_loop(),
+        event_loop_ctx() => this.event_loop_ctx(),
+        tick() => this.tick(),
+        auto_tick() => this.auto_tick(),
+        global_object() => this.global.get().map_or(core::ptr::null_mut(), |p| p.as_ptr().cast()),
+        bun_vm() => this.virtual_machine.as_ptr().cast(),
+        enter() => this.enter(),
+        exit() => this.exit(),
+        enqueue_task(task) => this.enqueue_task(task),
+        enqueue_task_after_yield(task) => this.enqueue_task_after_yield(task),
+        js_poster() => this.js_poster(),
+        env() => this.vm_ref().transpiler.get().env,
     }
 }
 
-#[unsafe(no_mangle)]
+// A spawnSync loop differs from its VM's in the loop alone.
+bun_io::link_impl_EventLoopCtx! {
+    SpawnSync for EventLoop => |this| {
+        loop_() => this.usockets_loop(),
+        file_polls() => this.vm_ref().rare_data().file_polls(),
+        // The VM takes what it counts off its own loop, and nothing a spawnSync call makes asks for this.
+        increment_pending_unref_counter() => unreachable!(),
+        free_file_polls_after_tick() => this.vm_ref().loop_ctx().free_file_polls_after_tick(),
+        pipe_read_scratch() => &this.vm_ref().rare_data().pipe_read_scratch,
+    }
+}
+
+#[bun_core::define_linked(bun_event_loop)]
 pub(crate) fn __bun_js_event_loop_current() -> *mut () {
-    // SAFETY: `VirtualMachine::get()` panics if no VM on this thread;
-    // `event_loop()` returns the live `*mut EventLoop` self-pointer.
-    VirtualMachine::get().as_mut().event_loop().cast()
+    VirtualMachine::get().event_loop_ptr()
 }
-
-// ──────────────────────────────────────────────────────────────────────────
-// `bun_event_loop::SpawnSyncEventLoop` extern impls
-//
-// `SpawnSyncEventLoop` lives in the lower-tier `bun_event_loop` crate and
-// cannot name `jsc::EventLoop` / `jsc::VirtualMachine`. Zig
-// (`SpawnSyncEventLoop.zig`) did inline field access. The bodies live here as
-// `#[no_mangle]` Rust-ABI fns, declared `extern "Rust"` on the low-tier side
-// and resolved at link time. Each erased `*mut ()` is a `*mut VirtualMachine`
-// or `*mut EventLoop`; cast back and forward to the real method/field.
-// ──────────────────────────────────────────────────────────────────────────
-
-/// Recover `&mut VirtualMachine` from the erased SpawnSync vtable `vm`.
-/// Private — every caller is a `#[no_mangle]` trampoline whose contract
-/// guarantees `vm` is the live per-thread `*mut VirtualMachine`.
-#[inline(always)]
-fn vm_from_ptr<'a>(vm: *mut ()) -> &'a mut VirtualMachine {
-    // SAFETY: SpawnSync vtable contract — `vm` is the live per-thread VM.
-    unsafe { &mut *vm.cast::<VirtualMachine>() }
-}
-
-/// Heap-allocate a fresh `EventLoop` bound to `vm`; on Windows, store
-/// `uws_loop` in `event_loop.uws_loop`. Spec SpawnSyncEventLoop.zig:62-68.
-#[unsafe(no_mangle)]
-pub(crate) fn __bun_spawn_sync_create_event_loop(vm: *mut (), uws_loop: *mut uws::Loop) -> *mut () {
-    let vm = vm_from_ptr(vm);
-    let mut el = Box::new(EventLoop::default());
-    el.global = NonNull::new(vm.global);
-    el.virtual_machine = NonNull::new(std::ptr::from_mut(vm));
-    #[cfg(windows)]
-    {
-        el.uws_loop = NonNull::new(uws_loop);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = uws_loop;
-    }
-    bun_core::heap::into_raw(el).cast()
-}
-
-#[unsafe(no_mangle)]
-pub(crate) fn __bun_spawn_sync_destroy_event_loop(el: *mut ()) {
-    // SAFETY: paired with `heap::alloc` in `__bun_spawn_sync_create_event_loop`.
-    drop(unsafe { bun_core::heap::take(el.cast::<EventLoop>()) });
-}
-
-/// Re-bind `event_loop.{global, virtual_machine}` to `vm` (prepare path).
-/// Spec SpawnSyncEventLoop.zig:93-95.
-#[unsafe(no_mangle)]
-pub(crate) fn __bun_spawn_sync_event_loop_set_vm(el: *mut (), vm: *mut ()) {
-    let el = el_ref(el);
-    let vm = vm_from_ptr(vm);
-    el.global = NonNull::new(vm.global);
-    el.virtual_machine = NonNull::new(std::ptr::from_mut(vm));
-}
-
-#[unsafe(no_mangle)]
-pub(crate) fn __bun_spawn_sync_event_loop_tick_tasks_only(el: *mut ()) {
-    el_ref(el).tick_tasks_only();
-}
-
-#[unsafe(no_mangle)]
-pub(crate) fn __bun_spawn_sync_vm_get_event_loop_handle(
-    vm: *mut (),
-) -> bun_event_loop::SpawnSyncEventLoop::VmEventLoopHandle {
-    vm_from_ptr(vm).event_loop_handle.and_then(NonNull::new)
-}
-
-#[unsafe(no_mangle)]
-pub(crate) fn __bun_spawn_sync_vm_set_event_loop_handle(
-    vm: *mut (),
-    h: bun_event_loop::SpawnSyncEventLoop::VmEventLoopHandle,
-) {
-    vm_from_ptr(vm).event_loop_handle = h.map(NonNull::as_ptr);
-}
-
-#[unsafe(no_mangle)]
-pub(crate) fn __bun_spawn_sync_vm_set_event_loop(vm: *mut (), el: *mut ()) {
-    // `el` is its previous `event_loop` pointer (a `*mut EventLoop` into
-    // `regular_event_loop`/`macro_event_loop`).
-    vm_from_ptr(vm).event_loop = el.cast::<EventLoop>();
-}
-
-#[unsafe(no_mangle)]
-pub(crate) fn __bun_spawn_sync_vm_swap_suppress_microtask_drain(vm: *mut (), v: bool) -> bool {
-    vm_from_ptr(vm).suppress_microtask_drain.replace(v)
-}
-
-// ported from: src/jsc/event_loop.zig

@@ -1,7 +1,7 @@
 #include "root.h"
 #include "BunInjectedScriptHost.h"
 
-#include "ZigGeneratedClasses.h"
+#include "GeneratedResolveMessage.h"
 #include "DOMException.h"
 
 #include "JSDOMException.h"
@@ -27,7 +27,7 @@ JSValue BunInjectedScriptHost::subtype(JSGlobalObject* exec, JSValue value)
     VM& vm = exec->vm();
 
     if (
-        value.inherits<JSDOMException>() || value.inherits<JSResolveMessage>() || value.inherits<JSBuildMessage>())
+        value.inherits<JSDOMException>() || value.inherits<Bindgen::Generated::JSResolveMessage>() || value.inherits<Bindgen::Generated::JSBuildMessage>())
         return jsNontrivialString(vm, "error"_s);
 
     return jsUndefined();
@@ -37,7 +37,7 @@ static JSObject* constructInternalProperty(VM& vm, JSGlobalObject* exec, const S
 {
     auto* object = constructEmptyObject(exec);
     object->putDirect(vm, vm.propertyNames->name, jsString(vm, name));
-    object->putDirect(vm, Identifier::fromString(vm, "value"_s), value);
+    Bun::putDirectNamed(vm, object, "value"_s, value);
     return object;
 }
 
@@ -45,7 +45,7 @@ static JSObject* constructInternalProperty(VM& vm, JSGlobalObject* exec, const I
 {
     auto* object = constructEmptyObject(exec);
     object->putDirect(vm, vm.propertyNames->name, JSC::identifierToJSValue(vm, name));
-    object->putDirect(vm, Identifier::fromString(vm, "value"_s), value);
+    Bun::putDirectNamed(vm, object, "value"_s, value);
     return object;
 }
 
@@ -77,11 +77,12 @@ static JSObject* objectForEventTargetListeners(VM& vm, JSGlobalObject* exec, Eve
 
             auto* propertiesForListener = constructEmptyObject(exec);
             RETURN_IF_EXCEPTION(scope, {});
-            propertiesForListener->putDirect(vm, Identifier::fromString(vm, "callback"_s), jsFunction);
-            propertiesForListener->putDirect(vm, Identifier::fromString(vm, "capture"_s), jsBoolean(eventListener->useCapture()));
-            propertiesForListener->putDirect(vm, Identifier::fromString(vm, "passive"_s), jsBoolean(eventListener->isPassive()));
-            propertiesForListener->putDirect(vm, Identifier::fromString(vm, "once"_s), jsBoolean(eventListener->isOnce()));
+            Bun::putDirectNamed(vm, propertiesForListener, "callback"_s, jsFunction);
+            Bun::putDirectNamed(vm, propertiesForListener, "capture"_s, jsBoolean(eventListener->useCapture()));
+            Bun::putDirectNamed(vm, propertiesForListener, "passive"_s, jsBoolean(eventListener->isPassive()));
+            Bun::putDirectNamed(vm, propertiesForListener, "once"_s, jsBoolean(eventListener->isOnce()));
             listenersForEvent->putDirectIndex(exec, listenersForEventIndex++, propertiesForListener);
+            RETURN_IF_EXCEPTION(scope, {});
         }
 
         if (listenersForEventIndex) {
@@ -105,12 +106,15 @@ static JSValue constructDataProperties(VM& vm, JSGlobalObject* exec, JSArray* ar
 
     auto* object = asObject(value);
     PropertyNameArrayBuilder propertyNames(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
-    object->getPropertyNames(exec, propertyNames, DontEnumPropertiesMode::Exclude);
+    // Own names: the snapshot has the program's Object.prototype, whose enumerable names are not its entries.
+    object->methodTable()->getOwnPropertyNames(object, exec, propertyNames, DontEnumPropertiesMode::Exclude);
     RETURN_IF_EXCEPTION(scope, {});
     unsigned i = 0;
 
     for (auto& propertyName : propertyNames) {
-        auto propertyValue = object->getDirect(vm, propertyName);
+        // Not getDirect(): it is empty for an index-like name such as the header "0", which is in indexed storage.
+        JSValue propertyValue = object->get(exec, propertyName);
+        RETURN_IF_EXCEPTION(scope, {});
 
         array->putDirectIndex(exec, i++, constructInternalProperty(vm, exec, propertyName, propertyValue));
         RETURN_IF_EXCEPTION(scope, {});
@@ -129,12 +133,17 @@ JSValue BunInjectedScriptHost::getInternalProperties(VM& vm, JSGlobalObject* exe
         RETURN_IF_EXCEPTION(scope, {});
 
         String name = worker->name();
-        if (!name.isEmpty())
+        if (!name.isEmpty()) {
             array->putDirectIndex(exec, index++, constructInternalProperty(vm, exec, "name"_s, jsString(vm, WTF::move(name))));
+            RETURN_IF_EXCEPTION(scope, {});
+        }
 
         array->putDirectIndex(exec, index++, constructInternalProperty(vm, exec, "terminated"_s, jsBoolean(worker->wasTerminated())));
+        RETURN_IF_EXCEPTION(scope, {});
 
-        if (auto* listeners = objectForEventTargetListeners(vm, exec, worker))
+        auto* listeners = objectForEventTargetListeners(vm, exec, worker);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (listeners)
             array->putDirectIndex(exec, index++, constructInternalProperty(vm, exec, "listeners"_s, listeners));
 
         RETURN_IF_EXCEPTION(scope, {});
@@ -149,7 +158,9 @@ JSValue BunInjectedScriptHost::getInternalProperties(VM& vm, JSGlobalObject* exe
             if (auto* headers = dynamicDowncast<JSFetchHeaders>(value)) {
                 auto* array = constructEmptyArray(exec, nullptr);
                 RETURN_IF_EXCEPTION(scope, {});
-                constructDataProperties(vm, exec, array, WebCore::getInternalProperties(vm, exec, headers));
+                JSValue internalProperties = WebCore::getInternalProperties(vm, exec, headers);
+                RETURN_IF_EXCEPTION(scope, {});
+                constructDataProperties(vm, exec, array, internalProperties);
                 RETURN_IF_EXCEPTION(scope, {});
                 return array;
             }
@@ -157,7 +168,9 @@ JSValue BunInjectedScriptHost::getInternalProperties(VM& vm, JSGlobalObject* exe
             if (auto* formData = dynamicDowncast<JSDOMFormData>(value)) {
                 auto* array = constructEmptyArray(exec, nullptr);
                 RETURN_IF_EXCEPTION(scope, {});
-                constructDataProperties(vm, exec, array, WebCore::getInternalProperties(vm, exec, formData));
+                JSValue internalProperties = WebCore::getInternalProperties(vm, exec, formData);
+                RETURN_IF_EXCEPTION(scope, {});
+                constructDataProperties(vm, exec, array, internalProperties);
                 RETURN_IF_EXCEPTION(scope, {});
                 return array;
             }
@@ -166,7 +179,9 @@ JSValue BunInjectedScriptHost::getInternalProperties(VM& vm, JSGlobalObject* exe
             if (auto* params = dynamicDowncast<JSURLSearchParams>(value)) {
                 auto* array = constructEmptyArray(exec, nullptr);
                 RETURN_IF_EXCEPTION(scope, {});
-                constructDataProperties(vm, exec, array, WebCore::getInternalProperties(vm, exec, params));
+                JSValue internalProperties = WebCore::getInternalProperties(vm, exec, params);
+                RETURN_IF_EXCEPTION(scope, {});
+                constructDataProperties(vm, exec, array, internalProperties);
                 RETURN_IF_EXCEPTION(scope, {});
                 return array;
             }
@@ -174,7 +189,9 @@ JSValue BunInjectedScriptHost::getInternalProperties(VM& vm, JSGlobalObject* exe
             if (auto* cookie = dynamicDowncast<JSCookie>(value)) {
                 auto* array = constructEmptyArray(exec, nullptr);
                 RETURN_IF_EXCEPTION(scope, {});
-                constructDataProperties(vm, exec, array, WebCore::getInternalProperties(vm, exec, cookie));
+                JSValue internalProperties = WebCore::getInternalProperties(vm, exec, cookie);
+                RETURN_IF_EXCEPTION(scope, {});
+                constructDataProperties(vm, exec, array, internalProperties);
                 RETURN_IF_EXCEPTION(scope, {});
                 return array;
             }
@@ -182,7 +199,9 @@ JSValue BunInjectedScriptHost::getInternalProperties(VM& vm, JSGlobalObject* exe
             if (auto* cookieMap = dynamicDowncast<JSCookieMap>(value)) {
                 auto* array = constructEmptyArray(exec, nullptr);
                 RETURN_IF_EXCEPTION(scope, {});
-                constructDataProperties(vm, exec, array, WebCore::getInternalProperties(vm, exec, cookieMap));
+                JSValue internalProperties = WebCore::getInternalProperties(vm, exec, cookieMap);
+                RETURN_IF_EXCEPTION(scope, {});
+                constructDataProperties(vm, exec, array, internalProperties);
                 RETURN_IF_EXCEPTION(scope, {});
                 return array;
             }
@@ -194,7 +213,9 @@ JSValue BunInjectedScriptHost::getInternalProperties(VM& vm, JSGlobalObject* exe
         auto* array = constructEmptyArray(exec, nullptr);
         RETURN_IF_EXCEPTION(scope, {});
 
-        if (auto* listeners = objectForEventTargetListeners(vm, exec, eventTarget)) {
+        auto* listeners = objectForEventTargetListeners(vm, exec, eventTarget);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (listeners) {
             array->putDirectIndex(exec, index++, constructInternalProperty(vm, exec, "listeners"_s, listeners));
             RETURN_IF_EXCEPTION(scope, {});
         }

@@ -55,7 +55,7 @@ describe("MessagePort pipe", () => {
     port2.close();
   });
 
-  test("close() inside onmessage handler stops further deliveries", async () => {
+  test("close() inside onmessage handler still delivers already-queued messages", async () => {
     const { port1, port2 } = new MessageChannel();
     const got: number[] = [];
     const { promise, resolve } = Promise.withResolvers<void>();
@@ -69,7 +69,7 @@ describe("MessagePort pipe", () => {
     for (let i = 1; i <= 5; i++) port1.postMessage(i);
     await promise;
     await Bun.sleep(0);
-    expect(got).toEqual([1, 2]);
+    expect(got).toEqual([1, 2, 3, 4, 5]);
     port1.close();
   });
 
@@ -478,4 +478,27 @@ describe("Worker postMessage inbox", () => {
     expect(stdout.trim()).toBe("OK");
     expect(exitCode).toBe(0);
   });
+});
+
+test("a listening port that is collected before it hears of its peer's close lets the process exit", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `(() => {
+        for (let i = 0; i < 20; i++) {
+          const { port1, port2 } = new MessageChannel();
+          port1.addEventListener("message", () => {});
+          port2.close();
+        }
+      })();
+      Bun.gc(true);
+      if (require("bun:jsc").heapStats().objectTypeCounts.MessagePort >= 40) console.log("nothing was collected");`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: "", exitCode: 0 });
 });

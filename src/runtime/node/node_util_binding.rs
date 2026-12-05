@@ -1,45 +1,65 @@
 use bun_core::strings::EncodingNonAscii;
-use bun_core::{self as bstr, OwnedString, String as BunString, ZigString, strings};
-use bun_jsc::{CallFrame, JSGlobalObject, JSValue, JsResult, StringJsc as _, bun_string_jsc};
+use bun_core::{String as BunString, StringView, strings};
+use bun_jsc::bindgen::{self, JsHeap, JsLocal};
+use bun_jsc::{JSValue, bun_string_jsc};
 use bun_sys::UV_E;
 
+use crate::generated_bindgen::node_util_binding::UVError;
 use crate::node::types::Encoding;
-use crate::node::util::validators;
 use bun_dotenv::env_loader as envloader;
 
-#[bun_jsc::host_fn]
-pub(crate) fn internal_error_name(global: &JSGlobalObject, frame: &CallFrame) -> JsResult<JSValue> {
-    let arguments = frame.arguments_old::<1>();
-    let arguments = arguments.slice();
-    if arguments.is_empty() {
-        return Err(global.throw_not_enough_arguments("internalErrorName", 1, arguments.len()));
+pub(crate) fn internal_error_name(err: f64) -> BunString {
+    let err_int = err as i32;
+    if f64::from(err_int) == err
+        && let Some(name) = UV_E::name(err_int)
+    {
+        return BunString::static_(name);
     }
+    BunString::create_format(format_args!("Unknown system error {err}"))
+}
 
-    let err_int = arguments[0].to_int32();
-    if let Some(name) = UV_E::name(err_int) {
-        return BunString::static_(name).to_js(global);
+/// libuv's full error table for this target. Consumed by node:util's getSystemErrorMap().
+pub(crate) fn internal_error_entries() -> impl Iterator<Item = UVError> {
+    UV_E::ENTRIES.iter().map(|&(code, name)| UVError {
+        code,
+        name: BunString::static_(name),
+    })
+}
+
+pub(crate) fn etimedout_error_code() -> i32 {
+    -UV_E::TIMEDOUT
+}
+
+pub(crate) fn enobufs_error_code() -> i32 {
+    -UV_E::NOBUFS
+}
+
+pub(crate) fn uv_translate_sys_error(errno: f64) -> i32 {
+    let n = errno as i32;
+    if n <= 0 {
+        return n;
     }
-    let mut fmtstring = BunString::create_format(format_args!("Unknown system error {}", err_int));
-    fmtstring.transfer_to_js(global)
+    #[cfg(windows)]
+    {
+        bun_errno::uv_translate_sys_error(n)
+    }
+    #[cfg(not(windows))]
+    {
+        -n
+    }
 }
 
-#[bun_jsc::host_fn]
-pub(crate) fn etimedout_error_code(
-    _global: &JSGlobalObject,
-    _frame: &CallFrame,
-) -> JsResult<JSValue> {
-    Ok(JSValue::js_number_from_int32(-UV_E::TIMEDOUT))
+/// libuv's ECANCELED code (`uv_udp_send` requests cancelled by close). Not a
+/// JS-side literal (unlike EBADF/EINVAL, ECANCELED's number differs across the
+/// POSIX platforms: Linux 125, Darwin 89, FreeBSD 85; synthetic -4081 on
+/// Windows), and NOT `process.binding("uv")` either: that binding negates the
+/// compiling host's <errno.h> value, which on Windows is the CRT's 105, not
+/// libuv's -4081. `UV_E` is the one table that is libuv-correct everywhere.
+pub(crate) fn ecanceled_error_code() -> i32 {
+    -UV_E::CANCELED
 }
 
-#[bun_jsc::host_fn]
-pub(crate) fn enobufs_error_code(
-    _global: &JSGlobalObject,
-    _frame: &CallFrame,
-) -> JsResult<JSValue> {
-    Ok(JSValue::js_number_from_int32(-UV_E::NOBUFS))
-}
-
-/// `extractedSplitNewLines` for ASCII/Latin1 strings. Panics if passed a non-string.
+/// `extractedSplitNewLines` for ASCII/Latin1 strings.
 /// Returns `undefined` if param is utf8 or utf16 and not fully ascii.
 ///
 /// ```js
@@ -47,96 +67,58 @@ pub(crate) fn enobufs_error_code(
 /// const extractedNewLineRe = new RegExp("(?<=\\n)");
 /// extractedSplitNewLines = value => RegExpPrototypeSymbolSplit(extractedNewLineRe, value);
 /// ```
-#[bun_jsc::host_fn]
 pub(crate) fn extracted_split_new_lines_fast_path_strings_only(
-    global: &JSGlobalObject,
-    frame: &CallFrame,
-) -> JsResult<JSValue> {
-    debug_assert!(frame.arguments_count() == 1);
-    let value = frame.argument(0);
-    debug_assert!(value.is_string());
-
-    // `defer str.deref()` — `to_bun_string` returns +1; `OwnedString`'s Drop
-    // releases it on every exit path (bun_core::String itself is Copy, no Drop).
-    let str = OwnedString::new(value.to_bun_string(global)?);
-
-    match str.encoding() {
-        // `inline .utf16, .latin1 => |encoding| split(encoding, ...)` — runtime → comptime dispatch
-        EncodingNonAscii::Utf16 => split(EncodingNonAscii::Utf16, global, &str),
-        EncodingNonAscii::Latin1 => split(EncodingNonAscii::Latin1, global, &str),
-        EncodingNonAscii::Utf8 => {
-            if strings::is_all_ascii(str.byte_slice()) {
-                split(EncodingNonAscii::Utf8, global, &str)
-            } else {
-                Ok(JSValue::UNDEFINED)
-            }
-        }
+    value: &BunString,
+) -> Option<Vec<BunString>> {
+    match value.encoding() {
+        EncodingNonAscii::Utf16 => Some(split(value.utf16(), BunString::clone_utf16)),
+        EncodingNonAscii::Latin1 => Some(split(value.byte_slice(), BunString::clone_latin1)),
+        EncodingNonAscii::Utf8 => strings::is_all_ascii(value.byte_slice())
+            .then(|| split(value.byte_slice(), BunString::clone_utf8)),
     }
 }
 
-// PERF(port): `encoding` was a comptime parameter (Zig); demoted to runtime
-// because `EncodingNonAscii` doesn't derive `ConstParamTy` (would need nightly
-// `adt_const_params`). The hot u8/u16 split is still type-dispatched below.
-fn split(
-    encoding: EncodingNonAscii,
-    global: &JSGlobalObject,
-    str: &BunString,
-) -> JsResult<JSValue> {
-    // PERF(port): was stack-fallback (std.heap.stackFallback(1024)).
-    // Allocator param dropped (non-AST crate uses global mimalloc).
-
-    // `defer { for (lines.items) |out| out.deref(); lines.deinit(alloc); }`
-    // — `Vec<OwnedString>`'s Drop runs `deref()` on every element (covers both
-    // the success path after `to_js_array` and any `?` early-return). Raw
-    // `bun_core::String` is `Copy` and has NO Drop, so a `Vec<BunString>` would
-    // leak; `OwnedString` is the RAII wrapper that mirrors Zig's defer loop.
-    let mut lines: Vec<OwnedString> = Vec::new();
-
-    // Zig: `const Char = switch (encoding) { .utf8, .latin1 => u8, .utf16 => u16 };`
-    // PORT NOTE: reshaped — comptime enum cannot select an associated type in
-    // stable Rust; split into two arms over the buffer's element type.
-    match encoding {
-        EncodingNonAscii::Utf16 => {
-            let buffer: &[u16] = str.utf16();
-            let mut it = SplitNewlineIterator {
-                buffer,
-                index: Some(0),
-            };
-            while let Some(line) = it.next() {
-                // errdefer encoded_line.deref() — folded into OwnedString Drop
-                lines.push(OwnedString::new(BunString::borrow_utf16(line)));
-            }
-        }
-        EncodingNonAscii::Utf8 | EncodingNonAscii::Latin1 => {
-            let buffer: &[u8] = str.byte_slice();
-            let mut it = SplitNewlineIterator {
-                buffer,
-                index: Some(0),
-            };
-            while let Some(line) = it.next() {
-                let encoded_line = if encoding == EncodingNonAscii::Utf8 {
-                    BunString::borrow_utf8(line)
-                } else {
-                    BunString::clone_latin1(line)
-                };
-                // errdefer encoded_line.deref() — folded into OwnedString Drop
-                lines.push(OwnedString::new(encoded_line));
-            }
-        }
-    }
-
-    bun_string_jsc::to_js_array(global, OwnedString::as_raw_slice(&lines))
+/// The numbers count from 0 without gaps.
+pub(crate) fn diff_numbers(actual: &[u8], expected: &[u8]) -> Vec<i32> {
+    let [a, b] =
+        [actual, expected].map(|it| bun_core::vec_from_bytes::<u32>(it).unwrap_or_default());
+    let distinct = a.iter().chain(&b).max().map_or(0, |&max| max as usize + 1);
+    let hunks = bun_text_diff::tokens::diff_ids(&a, &b, distinct, usize::MAX).unwrap_or_default();
+    let ends = |h: bun_text_diff::Hunk| [h.a_lo, h.a_hi, h.b_lo, h.b_hi].map(|end| end as i32);
+    hunks.into_iter().flat_map(ends).collect()
 }
 
-pub(crate) struct SplitNewlineIterator<'a, T> {
+fn split<T: Copy + PartialEq + From<u8>>(
+    buffer: &[T],
+    clone: impl Fn(&[T]) -> BunString,
+) -> Vec<BunString> {
+    let mut lines = Vec::new();
+    let mut it = SplitNewlineIterator {
+        buffer,
+        index: Some(0),
+    };
+    while let Some(line) = it.next() {
+        lines.push(clone(line));
+    }
+    lines
+}
+
+struct SplitNewlineIterator<'a, T> {
     buffer: &'a [T],
     index: Option<usize>,
 }
 
 impl<'a, T: Copy + PartialEq + From<u8>> SplitNewlineIterator<'a, T> {
     /// Returns a slice of the next field, or null if splitting is complete.
-    pub(crate) fn next(&mut self) -> Option<&'a [T]> {
+    fn next(&mut self) -> Option<&'a [T]> {
         let start = self.index?;
+
+        // A lookbehind split emits no trailing empty field when the input ends
+        // with '\n' (but "" still splits to [""]).
+        if start == self.buffer.len() && start != 0 {
+            self.index = None;
+            return None;
+        }
 
         if let Some(delim_start) = self.buffer[start..]
             .iter()
@@ -154,48 +136,29 @@ impl<'a, T: Copy + PartialEq + From<u8>> SplitNewlineIterator<'a, T> {
     }
 }
 
-#[bun_jsc::host_fn]
-pub(crate) fn normalize_encoding(global: &JSGlobalObject, frame: &CallFrame) -> JsResult<JSValue> {
-    let input = frame.argument(0);
-    // `defer str.deref()` — `from_js` returns +1; OwnedString releases on Drop.
-    let str = OwnedString::new(BunString::from_js(input, global)?);
-    debug_assert!(str.tag() != bstr::Tag::Dead);
-    if str.length() == 0 {
-        return Ok(Encoding::Utf8.to_js(global));
-    }
-    if let Some(enc) = Encoding::from_bun_string(&str) {
-        return Ok(enc.to_js(global));
-    }
-    Ok(JSValue::UNDEFINED)
+pub(crate) fn normalize_encoding<'a>(heap: &JsHeap<'a>, encoding: &BunString) -> JsLocal<'a> {
+    let found = if encoding.length() == 0 {
+        Some(Encoding::Utf8)
+    } else {
+        Encoding::from_bun_string(encoding)
+    };
+    found.map_or(JsLocal::UNDEFINED, |found| found.to_js(heap))
 }
 
-#[bun_jsc::host_fn]
-pub fn parse_env(global: &JSGlobalObject, frame: &CallFrame) -> JsResult<JSValue> {
-    let content = frame.argument(0);
-    validators::validate_string(global, content, "content")?;
+pub(crate) fn parse_env<'a>(heap: &JsHeap<'a>, content: &[u8]) -> bindgen::Result<'a, JsLocal<'a>> {
+    let mut p = envloader::Loader::init();
+    p.load_from_string::<true, false>(content)?;
 
-    // PERF(port): was arena bulk-free (std.heap.ArenaAllocator).
-    // Non-AST crate: arena dropped; Map/Loader use global allocator and Drop.
-
-    // `validate_string` above guarantees `content.is_string()`, so
-    // `as_string()` returns a non-null live JSString*. `JSString` is an
-    // `opaque_ffi!` ZST handle; `opaque_ref` is the centralised deref proof.
-    let str = bun_jsc::JSString::opaque_ref(content.as_string()).to_slice(global);
-
-    let mut map = envloader::Map::init();
-    let mut p = envloader::Loader::init(&mut map);
-    p.load_from_string::<true, false>(str.slice())?;
-    drop(p);
-
-    let obj = JSValue::create_empty_object(global, map.count());
-    for (k, v) in map.iter() {
-        obj.put(
+    // SAFETY: the object is new and plain, and its properties are defined and not set.
+    let global = unsafe { heap.global() };
+    let obj = JSValue::create_empty_object(global, p.map.map.count());
+    for (k, v) in p.map.map.iter() {
+        // A key like `0=` or `2023=` is an array index. `put` asserts on those.
+        obj.put_may_be_index(
             global,
-            ZigString::init_utf8(k),
+            &StringView::from_bytes(k),
             bun_string_jsc::create_utf8_for_js(global, &v.value)?,
-        );
+        )?;
     }
-    Ok(obj)
+    Ok(JsLocal::new(heap, obj))
 }
-
-// ported from: src/runtime/node/node_util_binding.zig

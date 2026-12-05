@@ -1,47 +1,33 @@
-#[cfg(debug_assertions)]
-use core::cell::Cell;
 use core::fmt;
 
 use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVec as BumpVec;
+use bun_alloc::AstAlloc;
 use bun_ast::ImportRecord;
+use bun_core::strings;
 
 use crate::css_parser as css;
-use crate::sourcemap;
 use crate::values as css_values;
 
 use crate::{Location, PrintErr, PrintResult};
-use css_values::ident::DashedIdent;
+use css_values::ident::{DashedIdent, IdentOrRef};
 
-pub use css::Error;
-
-// TODO(port): move to <area>_sys / clarify which Write trait. Zig used *std.Io.Writer
-// (byte-oriented: writeAll/writeByte/print/splatByteAll). Using a local dyn trait alias.
+// Byte-oriented writer (writeAll/writeByte/print equivalents).
 use bun_io::Write;
 
 /// Options that control how CSS is serialized to a string.
 pub struct PrinterOptions<'a> {
     /// Whether to minify the CSS, i.e. remove white space.
     pub minify: bool,
-    /// An optional reference to a source map to write mappings into.
-    /// (Available when the `sourcemap` feature is enabled.)
-    pub source_map: Option<&'a mut sourcemap::SourceMap>,
     /// An optional project root path, used to generate relative paths for sources used in CSS module hashes.
     pub project_root: Option<&'a [u8]>,
     /// Targets to output the CSS for.
     pub targets: Targets,
-    /// Whether to analyze dependencies (i.e. `@import` and `url()`).
-    /// If true, the dependencies are returned as part of the
-    /// [ToCssResult](super::stylesheet::ToCssResult).
-    ///
-    /// When enabled, `@import` and `url()` dependencies
-    /// are replaced with hashed placeholders that can be replaced with the final
-    /// urls later (after bundling).
-    pub analyze_dependencies: Option<css::dependencies::DependencyOptions>,
     /// A mapping of pseudo classes to replace with class names that can be applied
     /// from JavaScript. Useful for polyfills, for example.
     pub pseudo_classes: Option<PseudoClasses<'a>>,
-    pub public_path: &'a [u8],
+    /// The indent of the output, for text that goes inside a block.
+    pub indent: u32,
 }
 
 impl<'a> PrinterOptions<'a> {
@@ -49,18 +35,16 @@ impl<'a> PrinterOptions<'a> {
         Self::default_with_minify(false)
     }
 
-    pub fn default_with_minify(minify: bool) -> PrinterOptions<'a> {
+    pub(crate) fn default_with_minify(minify: bool) -> PrinterOptions<'a> {
         PrinterOptions {
             minify,
-            source_map: None,
             project_root: None,
             targets: Targets {
                 browsers: None,
                 ..Targets::default()
             },
-            analyze_dependencies: None,
             pseudo_classes: None,
-            public_path: b"",
+            indent: 0,
         }
     }
 }
@@ -77,15 +61,15 @@ impl<'a> Default for PrinterOptions<'a> {
 #[derive(Default, Clone, Copy)]
 pub struct PseudoClasses<'a> {
     /// The class name to replace `:hover` with.
-    pub hover: Option<&'a [u8]>,
+    pub(crate) hover: Option<&'a [u8]>,
     /// The class name to replace `:active` with.
-    pub active: Option<&'a [u8]>,
+    pub(crate) active: Option<&'a [u8]>,
     /// The class name to replace `:focus` with.
-    pub focus: Option<&'a [u8]>,
+    pub(crate) focus: Option<&'a [u8]>,
     /// The class name to replace `:focus-visible` with.
-    pub focus_visible: Option<&'a [u8]>,
+    pub(crate) focus_visible: Option<&'a [u8]>,
     /// The class name to replace `:focus-within` with.
-    pub focus_within: Option<&'a [u8]>,
+    pub(crate) focus_within: Option<&'a [u8]>,
 }
 
 pub use css::targets::Targets;
@@ -94,17 +78,17 @@ pub use css::targets::Features;
 
 #[derive(Clone, Copy)]
 pub struct ImportInfo<'a> {
-    pub import_records: &'a [ImportRecord],
+    pub import_records: &'a [ImportRecord<'a>],
     /// bundle_v2.graph.ast.items(.url_for_css)
     pub ast_urls_for_css: &'a [&'a [u8]],
     /// bundle_v2.graph.input_files.items(.unique_key_for_additional_file)
-    pub ast_unique_key_for_additional_file: &'a [&'a [u8]],
+    pub ast_unique_key_for_additional_file: &'a [Box<[u8], AstAlloc>],
 }
 
 impl<'a> ImportInfo<'a> {
     /// Only safe to use when outside the bundler. As in, the import records
     /// were not resolved to source indices. This will out-of-bounds otherwise.
-    pub fn init_outside_of_bundler(records: &'a [ImportRecord]) -> ImportInfo<'a> {
+    pub fn init_outside_of_bundler(records: &'a [ImportRecord<'a>]) -> ImportInfo<'a> {
         ImportInfo {
             import_records: records,
             ast_urls_for_css: &[],
@@ -123,41 +107,37 @@ impl<'a> ImportInfo<'a> {
 /// `Printer` also includes helper functions that assist with writing output
 /// that respects options such as `minify`, and `css_modules`.
 pub struct Printer<'a> {
-    // #[cfg(feature = "sourcemap")]
-    pub sources: Option<&'a Vec<Box<[u8]>>>,
     pub dest: &'a mut dyn Write,
-    pub loc: Location,
-    pub indent_amt: u8,
-    pub line: u32,
-    pub col: u32,
-    pub minify: bool,
-    pub targets: Targets,
-    pub vendor_prefix: css::VendorPrefix,
+    pub(crate) loc: Location,
+    pub(crate) indent_amt: u32,
+    pub(crate) line: u32,
+    pub(crate) col: u32,
+    pub(crate) minify: bool,
+    pub(crate) targets: Targets,
+    pub(crate) vendor_prefix: css::VendorPrefix,
     /// True while nested rules are being re-serialized for a non-final vendor
     /// prefix pass of an ancestor style rule (when nesting is compiled away).
     /// Nested style rules that carry their own vendor prefixes override
     /// `vendor_prefix`, so their output is identical in every ancestor pass;
     /// they are skipped while this is set and emitted once in the final pass,
     /// keeping the output linear in nesting depth instead of exponential.
-    pub skip_prefixed_nested_rules: bool,
-    pub in_calc: bool,
-    pub css_module: Option<css::CssModule<'a>>,
-    pub dependencies: Option<BumpVec<'a, css::Dependency>>,
-    pub remove_imports: bool,
+    pub(crate) skip_prefixed_nested_rules: bool,
+    /// The last thing printed is a nested declaration with no `;` yet.
+    pub(crate) pending_semicolon: bool,
+    pub(crate) in_calc: bool,
+    pub(crate) css_module: Option<css::CssModule<'a>>,
     /// A mapping of pseudo classes to replace with class names that can be applied
     /// from JavaScript. Useful for polyfills, for example.
-    pub pseudo_classes: Option<PseudoClasses<'a>>,
-    pub indentation_buf: BumpVec<'a, u8>,
-    // TODO(port): lifetime — ctx is set to a stack-local during with_context() and restored
-    // after; `&'a StyleContext<'a>` will not borrow-check there. May need raw `*const StyleContext`.
-    pub ctx: Option<&'a css::StyleContext<'a>>,
+    pub(crate) pseudo_classes: Option<PseudoClasses<'a>>,
     /// Number of parent-selector substitutions performed for `&` while
     /// serializing the current rule prelude with compiled nesting (targets
     /// without CSS nesting support). Reset per prelude (in
     /// `StyleRule::to_css_base` and `ScopeRule::to_css`) and bounded in
     /// `serialize::serialize_nesting` so deeply nested rules with multiple
     /// `&` references per level cannot expand exponentially.
-    pub nesting_expansions: u32,
+    pub(crate) nesting_expansions: u32,
+    /// In the `<scope-end>` or the block of an `@scope` rule.
+    pub(crate) in_scope_rule: bool,
     /// Running total of bytes emitted by duplicate vendor-prefix passes. A rule
     /// whose selector list carries more than one vendor prefix (e.g. a list
     /// mixing `:-webkit-autofill` with an unprefixed pseudo-class, or a single
@@ -174,25 +154,18 @@ pub struct Printer<'a> {
     /// has no passes after the first), emit nothing here. A flat multi-prefix
     /// rule's later passes do count, but without nesting to compound them that
     /// stays linear in the input.
-    pub prefix_expansion_bytes: usize,
-    pub scratchbuf: BumpVec<'a, u8>,
-    pub error_kind: Option<css::PrinterError>,
-    pub import_info: Option<ImportInfo<'a>>,
-    pub public_path: &'a [u8],
-    pub symbols: &'a SymbolMap,
-    pub local_names: Option<&'a css::LocalsResultsMap>,
+    pub(crate) prefix_expansion_bytes: usize,
+    pub(crate) scratchbuf: BumpVec<'a, u8>,
+    pub(crate) error_kind: Option<css::PrinterError>,
+    pub(crate) import_info: Option<ImportInfo<'a>>,
+    pub(crate) symbols: &'a SymbolMap,
+    pub(crate) local_names: Option<&'a css::LocalsResultsMap>,
     /// NOTE This should be the same mimalloc heap arena arena
-    pub arena: &'a Bump,
-    // TODO: finish the fields
-}
-
-#[cfg(debug_assertions)]
-thread_local! {
-    pub(crate) static IN_DEBUG_FMT: Cell<bool> = const { Cell::new(false) };
+    pub(crate) arena: &'a Bump,
 }
 
 impl<'a> Printer<'a> {
-    pub fn lookup_symbol(&self, ref_: bun_ast::Ref) -> &'a [u8] {
+    pub(crate) fn lookup_symbol(&self, ref_: bun_ast::Ref) -> &'a [u8] {
         let symbols = self.symbols;
 
         let final_ref = symbols.follow(ref_);
@@ -207,24 +180,8 @@ impl<'a> Printer<'a> {
         symbols.get_const(final_ref).unwrap().original_name.slice()
     }
 
-    pub fn lookup_ident_or_ref(&self, ident: css_values::ident::IdentOrRef) -> &'a [u8] {
-        #[cfg(debug_assertions)]
-        {
-            if IN_DEBUG_FMT.with(|f| f.get()) {
-                return ident.debug_ident();
-            }
-        }
-        if ident.is_ident() {
-            // SAFETY: Ident.v is an arena-owned slice packed by IdentOrRef::from_ident.
-            return unsafe { crate::arena_str(ident.as_ident().unwrap().v) };
-        }
-        self.lookup_symbol(ident.as_ref().unwrap())
-    }
-
-    // Zig checked vtable identity against std.Io.Writer.Allocating and recovered the
-    // backing buffer length via `container_of`; in Rust the trait exposes `written_len()`
-    // directly (Vec<u8> / MutableString / counting sinks override it, others panic — same
-    // contract as Zig's `@panic("css: got bad writer type")` fallthrough).
+    // The `Write` trait exposes `written_len()` directly
+    // (Vec<u8> / MutableString / counting sinks override it, others panic).
     #[inline]
     fn get_written_amt(writer: &dyn Write) -> usize {
         writer.written_len()
@@ -238,23 +195,8 @@ impl<'a> Printer<'a> {
         Self::get_written_amt(self.dest)
     }
 
-    /// Returns the current source filename that is being printed.
-    pub fn filename(&self) -> &[u8] {
-        if let Some(sources) = self.sources {
-            if (self.loc.source_index as usize) < sources.len() {
-                return sources[self.loc.source_index as usize].as_ref();
-            }
-        }
-        b"unknown.css"
-    }
-
-    /// Returns whether the indent level is greater than one.
-    pub fn is_nested(&self) -> bool {
-        self.indent_amt > 2
-    }
-
     /// Add an error related to std lib fmt errors
-    pub fn add_fmt_error(&mut self) -> PrintErr {
+    pub(crate) fn add_fmt_error(&mut self) -> PrintErr {
         self.error_kind = Some(css::PrinterError {
             kind: css::PrinterErrorKind::fmt_error,
             loc: None,
@@ -262,7 +204,7 @@ impl<'a> Printer<'a> {
         PrintErr::CSSPrintError
     }
 
-    pub fn add_no_import_record_error(&mut self) -> PrintErr {
+    pub(crate) fn add_no_import_record_error(&mut self) -> PrintErr {
         self.error_kind = Some(css::PrinterError {
             kind: css::PrinterErrorKind::no_import_records,
             loc: None,
@@ -270,38 +212,12 @@ impl<'a> Printer<'a> {
         PrintErr::CSSPrintError
     }
 
-    pub fn add_invalid_css_modules_pattern_in_grid_error(&mut self) -> PrintErr {
-        self.error_kind = Some(css::PrinterError {
-            kind: css::PrinterErrorKind::invalid_css_modules_pattern_in_grid,
-            loc: Some(css::ErrorLocation {
-                filename: std::ptr::from_ref::<[u8]>(self.filename()),
-                line: self.loc.line,
-                column: self.loc.column,
-            }),
-        });
-        PrintErr::CSSPrintError
-    }
-
-    /// Returns an error of the given kind at the provided location in the current source file.
-    pub fn new_error(
-        &mut self,
-        kind: css::PrinterErrorKind,
-        maybe_loc: Option<css::dependencies::Location>,
-    ) -> PrintResult<()> {
+    /// Returns an error of the given kind.
+    pub(crate) fn new_error(&mut self, kind: css::PrinterErrorKind) -> PrintResult<()> {
         debug_assert!(self.error_kind.is_none());
-        self.error_kind = Some(css::PrinterError {
-            kind,
-            loc: maybe_loc.map(|loc| css::ErrorLocation {
-                filename: std::ptr::from_ref::<[u8]>(self.filename()),
-                line: loc.line - 1,
-                column: loc.column,
-            }),
-        });
+        self.error_kind = Some(css::PrinterError { kind, loc: None });
         Err(PrintErr::CSSPrintError)
     }
-
-    // PORT NOTE: deinit() dropped — scratchbuf/indentation_buf/dependencies are arena-backed
-    // BumpVec<'a, _>; freed in bulk by `arena.reset()`. No explicit Drop impl needed.
 
     /// If `import_records` is null, then the printer will error when it encounters code that relies on import records (urls())
     pub fn new(
@@ -314,26 +230,13 @@ impl<'a> Printer<'a> {
         symbols: &'a SymbolMap,
     ) -> Self {
         Printer {
-            sources: None,
             dest,
             minify: options.minify,
             targets: options.targets,
-            dependencies: if options.analyze_dependencies.is_some() {
-                Some(BumpVec::new_in(arena))
-            } else {
-                None
-            },
-            remove_imports: options
-                .analyze_dependencies
-                .as_ref()
-                .map(|d| d.remove_imports)
-                .unwrap_or(false),
             pseudo_classes: options.pseudo_classes,
-            indentation_buf: BumpVec::new_in(arena),
             import_info,
             scratchbuf,
             arena,
-            public_path: options.public_path,
             local_names,
             loc: Location {
                 source_index: 0,
@@ -341,108 +244,84 @@ impl<'a> Printer<'a> {
                 column: 1,
             },
             symbols,
-            // defaults for fields not set by Zig's `.{}` initializer
-            indent_amt: 0,
+            indent_amt: options.indent,
             line: 0,
             col: 0,
             vendor_prefix: css::VendorPrefix::default(),
             skip_prefixed_nested_rules: false,
+            pending_semicolon: false,
             in_calc: false,
             css_module: None,
-            ctx: None,
             nesting_expansions: 0,
+            in_scope_rule: false,
             prefix_expansion_bytes: 0,
             error_kind: None,
         }
     }
 
-    /// Construct a `Printer` that writes into an in-memory `Vec<u8>` buffer
-    /// using default `PrinterOptions`. Mirrors the Zig pattern of pairing
-    /// `std.Io.Writer.Allocating` with `Printer.new(..., PrinterOptions.default(), ...)`
-    /// for sub-serialization (e.g. `PseudoClass::toCss`, `Selector` debug fmt).
-    pub fn new_buffered(
-        arena: &'a Bump,
-        dest: &'a mut Vec<u8>,
-        import_info: Option<ImportInfo<'a>>,
-        local_names: Option<&'a css::LocalsResultsMap>,
-        symbols: &'a SymbolMap,
-    ) -> Self {
-        Printer::new(
-            arena,
-            BumpVec::new_in(arena),
-            dest,
-            &PrinterOptions::default(),
-            import_info,
-            local_names,
-            symbols,
-        )
-    }
-
     #[inline]
-    pub fn get_import_records(&mut self) -> PrintResult<&'a [ImportRecord]> {
-        if let Some(info) = &self.import_info {
-            return Ok(info.import_records);
-        }
-        Err(self.add_no_import_record_error())
-    }
-
-    pub fn print_import_record(&mut self, import_record_idx: u32) -> PrintResult<()> {
-        if let Some(info) = &self.import_info {
-            let import_record = &info.import_records[import_record_idx as usize];
-            let [a, b] =
-                bun_core::cheap_prefix_normalizer(self.public_path, import_record.path.text);
-            // PORT NOTE: reshaped for borrowck — copied (a, b) out before re-borrowing &mut self
-            let a = a.to_vec();
-            let b = b.to_vec();
-            // PERF(port): two small heap copies above; Zig borrowed directly. Profile if it shows up on a hot path.
-            self.write_str(&a)?;
-            self.write_str(&b)?;
-            return Ok(());
-        }
-        Err(self.add_no_import_record_error())
-    }
-
-    #[inline]
-    pub fn import_record(&mut self, import_record_idx: u32) -> PrintResult<&ImportRecord> {
+    pub(crate) fn import_record(
+        &mut self,
+        import_record_idx: u32,
+    ) -> PrintResult<&'a ImportRecord<'a>> {
         if let Some(info) = &self.import_info {
             return Ok(&info.import_records[import_record_idx as usize]);
         }
         Err(self.add_no_import_record_error())
     }
 
+    /// The second value tells whether the URL is a placeholder, which the bundler replaces with
+    /// the path of the copied file after printing.
     #[inline]
-    pub fn get_import_record_url(&mut self, import_record_idx: u32) -> PrintResult<&[u8]> {
+    pub(crate) fn get_import_record_url(
+        &mut self,
+        import_record_idx: u32,
+    ) -> PrintResult<(&'a [u8], bool)> {
         let Some(import_info) = &self.import_info else {
             return Err(self.add_no_import_record_error());
         };
         let record = &import_info.import_records[import_record_idx as usize];
         if record.source_index.is_valid() {
-            // It has an inlined url for CSS
+            // A `url()`'s `?query`/`#fragment` (e.g. `url(sprites.svg#icon)`) is
+            // stripped by the resolver to find the file; re-append it to the
+            // rewritten reference so the fragment still addresses the element.
+            let suffix: &[u8] = if record.kind == bun_ast::ImportKind::Url {
+                match bun_core::strings::index_of_any(record.original_path, b"?#") {
+                    Some(i) => &record.original_path[i..],
+                    None => b"",
+                }
+            } else {
+                b""
+            };
+            let arena = self.arena;
+            let with_suffix = |url: &'a [u8], suffix: &[u8]| -> &'a [u8] {
+                if suffix.is_empty() {
+                    return url;
+                }
+                let buf = arena.alloc_slice_fill_copy(url.len() + suffix.len(), 0u8);
+                buf[..url.len()].copy_from_slice(url);
+                buf[url.len()..].copy_from_slice(suffix);
+                buf
+            };
+            // It has an inlined data: URL for CSS. A `?query` here lands in the
+            // base64 body and fails decoding, so keep only the `#fragment`.
             let urls_for_css = import_info.ast_urls_for_css[record.source_index.get() as usize];
             if !urls_for_css.is_empty() {
-                return Ok(urls_for_css);
+                let fragment: &[u8] = match bun_core::strings::index_of_char(suffix, b'#') {
+                    Some(i) => &suffix[i as usize..],
+                    None => b"",
+                };
+                return Ok((with_suffix(urls_for_css, fragment), false));
             }
-            // It is a chunk URL
-            let unique_key_for_additional_file =
-                import_info.ast_unique_key_for_additional_file[record.source_index.get() as usize];
+            // It is a chunk URL (copied asset): keep the full `?query#fragment`.
+            let unique_key_for_additional_file: &'a [u8] =
+                &import_info.ast_unique_key_for_additional_file[record.source_index.get() as usize];
             if !unique_key_for_additional_file.is_empty() {
-                return Ok(unique_key_for_additional_file);
+                return Ok((with_suffix(unique_key_for_additional_file, suffix), true));
             }
         }
         // External URL stays as-is
-        Ok(record.path.text)
-    }
-
-    pub fn context(&self) -> Option<&css::StyleContext<'a>> {
-        self.ctx
-    }
-
-    /// To satisfy io.Writer interface
-    ///
-    /// NOTE: Same constraints as `write_str`, the `str` param is assumed to not
-    /// contain any newline characters
-    pub fn write_all(&mut self, str_: &[u8]) -> Result<(), bun_alloc::AllocError> {
-        self.write_str(str_).map_err(|_| bun_alloc::AllocError)
+        Ok((record.path.text, false))
     }
 }
 
@@ -451,11 +330,11 @@ impl<'a> Printer<'a> {
 impl<'a> bun_io::Write for Printer<'a> {
     #[inline]
     fn write_all(&mut self, buf: &[u8]) -> bun_io::Result<()> {
-        Printer::write_str(self, buf).map_err(|_| bun_core::err!("CSSPrintError"))
+        Printer::write_str(self, buf).map_err(|_| bun_core::Error::WriteFailed)
     }
     #[inline]
     fn write_byte(&mut self, b: u8) -> bun_io::Result<()> {
-        Printer::write_char(self, b).map_err(|_| bun_core::err!("CSSPrintError"))
+        Printer::write_char(self, b).map_err(|_| bun_core::Error::WriteFailed)
     }
 }
 
@@ -467,36 +346,33 @@ impl<'a> Printer<'a> {
     /// already recorded `add_fmt_error()` on failure, so the error payload is
     /// just remapped to `PrintErr::CSSPrintError`.
     #[inline]
-    pub fn serialize_identifier(&mut self, v: &[u8]) -> PrintResult<()> {
+    pub(crate) fn serialize_identifier(&mut self, v: &[u8]) -> PrintResult<()> {
         css::serializer::serialize_identifier(v, self).map_err(|_| PrintErr::CSSPrintError)
     }
 
     /// Serialize a quoted CSS string through this printer. See
     /// [`Printer::serialize_identifier`] for the error-mapping rationale.
     #[inline]
-    pub fn serialize_string(&mut self, v: &[u8]) -> PrintResult<()> {
+    pub(crate) fn serialize_string(&mut self, v: &[u8]) -> PrintResult<()> {
         css::serializer::serialize_string(v, self).map_err(|_| PrintErr::CSSPrintError)
     }
 
     /// Serialize a CSS name (identifier-tail escaping) through this printer.
     /// See [`Printer::serialize_identifier`] for the error-mapping rationale.
     #[inline]
-    pub fn serialize_name(&mut self, v: &[u8]) -> PrintResult<()> {
+    pub(crate) fn serialize_name(&mut self, v: &[u8]) -> PrintResult<()> {
         css::serializer::serialize_name(v, self).map_err(|_| PrintErr::CSSPrintError)
     }
 
-    pub fn write_comment(&mut self, comment: &[u8]) -> PrintResult<()> {
+    pub(crate) fn write_comment(&mut self, comment: &[u8]) -> PrintResult<()> {
         if self.dest.write_all(comment).is_err() {
             return Err(self.add_fmt_error());
         }
-        let new_lines = comment.iter().filter(|&&b| b == b'\n').count();
+        let new_lines = strings::count_char(comment, b'\n');
         self.line += u32::try_from(new_lines).expect("int cast");
         self.col = 0;
-        let last_line_start = comment.len()
-            - comment
-                .iter()
-                .rposition(|&b| b == b'\n')
-                .unwrap_or(comment.len());
+        let last_line_start =
+            comment.len() - strings::last_index_of_char(comment, b'\n').unwrap_or(comment.len());
         self.col += u32::try_from(last_line_start).expect("int cast");
         Ok(())
     }
@@ -505,11 +381,11 @@ impl<'a> Printer<'a> {
     ///
     /// NOTE: Is is assumed that the string does not contain any newline characters.
     /// If such a string is written, it will break source maps.
-    pub fn write_str(&mut self, s: impl AsRef<[u8]>) -> PrintResult<()> {
+    pub(crate) fn write_str(&mut self, s: impl AsRef<[u8]>) -> PrintResult<()> {
         let s = s.as_ref();
         #[cfg(debug_assertions)]
         {
-            debug_assert!(!s.contains(&b'\n'));
+            debug_assert!(!strings::contains_char(s, b'\n'));
         }
         self.col += u32::try_from(s.len()).expect("int cast");
         if self.dest.write_all(s).is_err() {
@@ -518,13 +394,37 @@ impl<'a> Printer<'a> {
         Ok(())
     }
 
-    /// Alias of `write_str` for callers that want to be explicit about
-    /// possibly-newline-containing byte content (Zig: `writeBytes`).
-    #[inline]
-    pub fn write_bytes(&mut self, s: &[u8]) -> PrintResult<()> {
-        // TODO(port): Zig writeBytes did not assert no-newline; tracked
-        // line/col separately. For now route through write_str.
+    /// `write_str(&self.scratchbuf[range])` with the field borrows split so
+    /// callers can fill `scratchbuf` and flush it through the same `&mut self`.
+    pub(crate) fn write_scratchbuf(&mut self, range: core::ops::Range<usize>) -> PrintResult<()> {
+        let s = &self.scratchbuf[range];
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(!strings::contains_char(s, b'\n'));
+        }
         self.col += u32::try_from(s.len()).expect("int cast");
+        if self.dest.write_all(s).is_err() {
+            return Err(self.add_fmt_error());
+        }
+        Ok(())
+    }
+
+    /// Like `write_str`, but newline-containing byte content is permitted:
+    /// `line`/`col` are tracked across newlines (matching `write_char` applied
+    /// byte-by-byte), whereas `write_str` debug-asserts that no newlines are
+    /// present. Used for raw token round-trip content (whitespace tokens,
+    /// comments, unparsed contents).
+    #[inline]
+    pub(crate) fn write_bytes(&mut self, s: &[u8]) -> PrintResult<()> {
+        // Unlike `write_str`, newlines are allowed here; track line/col across them
+        // (matching `write_char` applied byte-by-byte) so source maps stay correct.
+        if let Some(last_newline) = strings::last_index_of_char(s, b'\n') {
+            let new_lines = strings::count_char(s, b'\n');
+            self.line += u32::try_from(new_lines).expect("int cast");
+            self.col = u32::try_from(s.len() - last_newline - 1).expect("int cast");
+        } else {
+            self.col += u32::try_from(s.len()).expect("int cast");
+        }
         if self.dest.write_all(s).is_err() {
             return Err(self.add_fmt_error());
         }
@@ -535,7 +435,7 @@ impl<'a> Printer<'a> {
     ///
     /// NOTE: Is is assumed that the formatted string does not contain any newline characters.
     /// If such a string is written, it will break source maps.
-    pub fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> PrintResult<()> {
+    pub(crate) fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> PrintResult<()> {
         // assuming the writer comes from an ArrayList
         let start: usize = Self::get_written_amt(self.dest);
         if self.dest.write_fmt(args).is_err() {
@@ -556,42 +456,33 @@ impl<'a> Printer<'a> {
         str_
     }
 
-    pub fn write_ident_or_ref(
-        &mut self,
-        ident: css_values::ident::IdentOrRef,
-        handle_css_module: bool,
-    ) -> PrintResult<()> {
-        if !handle_css_module {
-            if let Some(identifier) = ident.as_ident() {
-                return self.serialize_identifier(identifier.v());
-            } else {
-                let ref_ = ident.as_ref().unwrap();
-                let Some(symbol) = self.symbols.get_const(ref_) else {
-                    return Err(self.add_fmt_error());
-                };
-                // PORT NOTE: copy out the arena slice before re-borrowing &mut self.
-                let name = symbol.original_name.slice();
-                return self.serialize_identifier(name);
-            }
+    /// An `Ident` prints as written. A `Ref` is a local name of a CSS module and prints hashed.
+    pub(crate) fn write_ident_or_ref(&mut self, ident: IdentOrRef) -> PrintResult<()> {
+        let ref_ = match ident {
+            IdentOrRef::Ident(identifier) => return self.serialize_identifier(identifier.v),
+            IdentOrRef::Ref(ref_) => ref_,
+        };
+
+        if self.local_names.is_none() {
+            let ref_ = self.symbols.follow(ref_);
+            let Some(symbol) = self.symbols.get_const(ref_) else {
+                return Err(self.add_fmt_error());
+            };
+            return self.write_ident(symbol.original_name.slice(), true);
         }
 
-        // `lookup_ident_or_ref` returns an `'a`-lifetime slice (arena/symbol-table),
-        // independent of the `&self` borrow, so no clone is needed before re-borrowing
-        // `&mut self` for the writer.
-        let str_: &'a [u8] = self.lookup_ident_or_ref(ident);
-        self.serialize_identifier(str_)
+        let name: &'a [u8] = self.lookup_symbol(ref_);
+        self.serialize_identifier(name)
     }
 
     /// Writes a CSS identifier to the underlying destination, escaping it
     /// as appropriate. If the `css_modules` option was enabled, then a hash
-    /// is added, and the mapping is added to the CSS module.
-    pub fn write_ident(&mut self, ident: &'a [u8], handle_css_module: bool) -> PrintResult<()> {
+    /// is added.
+    pub(crate) fn write_ident(&mut self, ident: &[u8], handle_css_module: bool) -> PrintResult<()> {
         if handle_css_module {
             if self.css_module.is_some() {
-                // PORT NOTE: borrowck reshape — Zig captured `&mut self` inside the closure
-                // while `css_module` (a field of self) was simultaneously borrowed. We instead
-                // copy the `'a`-lifetime references out of `css_module` up front so the
-                // closure can hold the sole `&mut self`.
+                // Copy the `'a`-lifetime references out of `css_module` up front so
+                // the closure can hold the sole `&mut self`.
                 let source_index = self.loc.source_index as usize;
                 let arena = self.arena;
                 let (config, hash, source): (&'a css::css_modules::Config, &'a [u8], &'a [u8]) = {
@@ -629,40 +520,24 @@ impl<'a> Printer<'a> {
                             err = Some(PrintErr::CSSPrintError);
                         }
                     });
-                if let Some(e) = err {
-                    return Err(e);
-                }
-
-                let src_idx = self.loc.source_index;
-                self.css_module
-                    .as_mut()
-                    .unwrap()
-                    .add_local(arena, ident, ident, src_idx);
-                return Ok(());
+                return err.map_or(Ok(()), Err);
             }
         }
 
         self.serialize_identifier(ident)
     }
 
-    pub fn write_dashed_ident(
-        &mut self,
-        ident: &DashedIdent,
-        is_declaration: bool,
-    ) -> PrintResult<()> {
+    pub(crate) fn write_dashed_ident(&mut self, ident: &DashedIdent) -> PrintResult<()> {
         self.write_str(b"--")?;
 
-        // NOTE: cannot use `ident.v()` here — `add_dashed` requires `&'a [u8]`
-        // (arena lifetime), but the safe accessor ties the borrow to `&ident`.
-        // SAFETY: DashedIdent.v is an arena-owned slice valid for `'a`.
-        let ident_v: &'a [u8] = unsafe { crate::arena_str(ident.v) };
+        let ident_v = ident.v;
 
         let dashed_idents = match &self.css_module {
             Some(m) => m.config.dashed_idents,
             None => false,
         };
         if dashed_idents {
-            // PORT NOTE: same borrowck reshape as `write_ident`.
+            // Same borrowck reshape as `write_ident`.
             let source_index = self.loc.source_index as usize;
             let arena = self.arena;
             let (config, hash, source): (&'a css::css_modules::Config, &'a [u8], &'a [u8]) = {
@@ -698,25 +573,13 @@ impl<'a> Printer<'a> {
             if let Some(e) = err {
                 return Err(e);
             }
-
-            if is_declaration {
-                let src_idx = self.loc.source_index;
-                self.css_module
-                    .as_mut()
-                    .unwrap()
-                    .add_dashed(arena, ident_v, src_idx);
-            }
         }
 
         self.serialize_name(&ident_v[2..])
     }
 
-    pub fn write_byte(&mut self, char_: u8) -> Result<(), bun_alloc::AllocError> {
-        self.write_char(char_).map_err(|_| bun_alloc::AllocError)
-    }
-
     /// Write a single character to the underlying destination.
-    pub fn write_char(&mut self, char_: u8) -> PrintResult<()> {
+    pub(crate) fn write_char(&mut self, char_: u8) -> PrintResult<()> {
         if char_ == b'\n' {
             self.line += 1;
             self.col = 0;
@@ -731,7 +594,7 @@ impl<'a> Printer<'a> {
 
     /// Writes a newline character followed by indentation.
     /// If the `minify` option is enabled, then nothing is printed.
-    pub fn newline(&mut self) -> PrintResult<()> {
+    pub(crate) fn newline(&mut self) -> PrintResult<()> {
         if self.minify {
             return Ok(());
         }
@@ -742,7 +605,7 @@ impl<'a> Printer<'a> {
 
     /// Writes a delimiter character, followed by whitespace (depending on the `minify` option).
     /// If `ws_before` is true, then whitespace is also written before the delimiter.
-    pub fn delim(&mut self, delim_: u8, ws_before: bool) -> PrintResult<()> {
+    pub(crate) fn delim(&mut self, delim_: u8, ws_before: bool) -> PrintResult<()> {
         if ws_before {
             self.whitespace()?;
         }
@@ -754,11 +617,19 @@ impl<'a> Printer<'a> {
     ///
     /// Use `write_char` instead if you wish to force a space character to be written,
     /// regardless of the `minify` option.
-    pub fn whitespace(&mut self) -> PrintResult<()> {
+    pub(crate) fn whitespace(&mut self) -> PrintResult<()> {
         if self.minify {
             return Ok(());
         }
         self.write_char(b' ')
+    }
+
+    /// Ends the output with `newline()`; returns the recorded error if printing failed.
+    pub fn finish(mut self, printed: PrintResult<()>) -> Result<(), css::PrinterError> {
+        match printed.and_then(|()| self.newline()) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(self.error_kind.unwrap()),
+        }
     }
 
     /// Writes a `{ ... }` block envelope: optional leading whitespace, `{`,
@@ -769,11 +640,15 @@ impl<'a> Printer<'a> {
     /// `@-moz-document`, unknown at-rules). The body closure is responsible
     /// for its own leading `newline()` if it wants one — per-item printers
     /// (e.g. `@font-face`, `@keyframes`) interleave newlines differently.
-    pub fn block(&mut self, f: impl FnOnce(&mut Self) -> PrintResult<()>) -> PrintResult<()> {
+    pub(crate) fn block(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> PrintResult<()>,
+    ) -> PrintResult<()> {
         self.whitespace()?;
         self.write_char(b'{')?;
         self.indent();
         f(self)?;
+        self.pending_semicolon = false;
         self.dedent();
         self.newline()?;
         self.write_char(b'}')
@@ -789,7 +664,12 @@ impl<'a> Printer<'a> {
     /// `sep` is a closure — not a `u8` — because the dominant separator in CSS
     /// printing is [`delim`](Self::delim) (minify-aware whitespace around a byte),
     /// and several sites need a multi-statement or `minify`-conditional separator.
-    pub fn write_separated<I, S, F>(&mut self, iter: I, mut sep: S, mut f: F) -> PrintResult<()>
+    pub(crate) fn write_separated<I, S, F>(
+        &mut self,
+        iter: I,
+        mut sep: S,
+        mut f: F,
+    ) -> PrintResult<()>
     where
         I: IntoIterator,
         S: FnMut(&mut Self) -> PrintResult<()>,
@@ -810,7 +690,7 @@ impl<'a> Printer<'a> {
     /// [`write_separated`](Self::write_separated) with the most common separator,
     /// [`delim(b',', false)`](Self::delim).
     #[inline]
-    pub fn write_comma_separated<I, F>(&mut self, iter: I, f: F) -> PrintResult<()>
+    pub(crate) fn write_comma_separated<I, F>(&mut self, iter: I, f: F) -> PrintResult<()>
     where
         I: IntoIterator,
         F: FnMut(&mut Self, I::Item) -> PrintResult<()>,
@@ -818,60 +698,14 @@ impl<'a> Printer<'a> {
         self.write_separated(iter, |d| d.delim(b',', false), f)
     }
 
-    pub fn with_context<C, F>(
-        &mut self,
-        selectors: &css::SelectorList,
-        closure: C,
-        func: F,
-    ) -> PrintResult<()>
-    where
-        F: FnOnce(C, &mut Self) -> PrintResult<()>,
-    {
-        let parent = if let Some(ctx) = self.ctx {
-            self.ctx = None;
-            Some(ctx)
-        } else {
-            None
-        };
-
-        let ctx = css::StyleContext { selectors, parent };
-
-        // TODO(port): lifetime — `&ctx` is stack-local but field type is `&'a StyleContext<'a>`.
-        // Zig relied on restoring `parent` before return. Consider changing the field to raw
-        // `*const StyleContext` or restructuring StyleContext as an explicit stack.
-        // SAFETY: ctx outlives the call to func; self.ctx is restored to `parent` before return.
-        // Inner-lifetime variance cast via raw pointer (`StyleContext<'x>` and
-        // `StyleContext<'a>` share layout; only the borrow-checker tag differs).
-        self.ctx = Some(unsafe { &*core::ptr::from_ref(&ctx).cast::<css::StyleContext<'a>>() });
-        let res = func(closure, self);
-        self.ctx = parent;
-
-        res
-    }
-
-    pub fn with_cleared_context<C, F>(&mut self, closure: C, func: F) -> PrintResult<()>
-    where
-        F: FnOnce(C, &mut Self) -> PrintResult<()>,
-    {
-        let parent = if let Some(ctx) = self.ctx {
-            self.ctx = None;
-            Some(ctx)
-        } else {
-            None
-        };
-        let res = func(closure, self);
-        self.ctx = parent;
-        res
-    }
-
     /// Increases the current indent level.
-    pub fn indent(&mut self) {
-        self.indent_amt += 2;
+    pub(crate) fn indent(&mut self) {
+        self.indent_amt = self.indent_amt.saturating_add(2);
     }
 
     /// Decreases the current indent level.
-    pub fn dedent(&mut self) {
-        self.indent_amt -= 2;
+    pub(crate) fn dedent(&mut self) {
+        self.indent_amt = self.indent_amt.saturating_sub(2);
     }
 
     fn write_indent(&mut self) -> PrintResult<()> {
@@ -892,5 +726,3 @@ impl<'a> Printer<'a> {
 
 // bun.ast.Symbol.Map — lives in bun_logger.
 type SymbolMap = bun_ast::symbol::Map;
-
-// ported from: src/css/printer.zig

@@ -1,15 +1,15 @@
 //! Bun's filesystem watcher implementation for windows using kernel32
 
-use core::mem::size_of;
 use core::ptr;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::sync::Arc;
 
-use crate::watcher_impl::{Op, WatchEvent, WatchItemColumns, WatchItemIndex, Watcher};
-use bun_core::strings;
-use bun_paths::resolve_path::{ParentEqual, is_parent_or_equal};
-use bun_paths::{PathBuffer, WPathBuffer};
-use bun_ptr::{BackRef, RawSlice};
-use bun_threading::Mutex;
+use crate::watcher_impl::{
+    Op, WatchEvent, WatchItemColumns, WatchItemIndex, Watcher, WatcherThread,
+};
+use bun_paths::{ParentEqual, Path, is_parent_or_equal};
 
+use bun_collections::index_sort;
 use bun_sys::windows as w;
 use bun_sys::windows::HANDLE;
 
@@ -18,37 +18,22 @@ bun_core::declare_scope!(watcher, visible);
 pub(crate) type Platform = WindowsWatcher;
 
 pub struct WindowsWatcher {
-    pub mutex: Mutex,
-    pub iocp: HANDLE,
-    pub watcher: DirWatcher,
-    pub buf: PathBuffer,
-    pub base_idx: usize,
+    pub(crate) port: Arc<OwnedHandle>,
+    pub(crate) watcher: DirWatcher,
+    /// The watched directory, with a trailing separator.
+    pub(crate) root: Path,
 }
 
-impl Default for WindowsWatcher {
-    fn default() -> Self {
-        Self {
-            mutex: Mutex::default(),
-            iocp: w::INVALID_HANDLE_VALUE,
-            watcher: DirWatcher {
-                overlapped: bun_core::ffi::zeroed(),
-                buf: [0u8; 64 * 1024],
-                dir_handle: w::INVALID_HANDLE_VALUE,
-            },
-            buf: PathBuffer::uninit(),
-            base_idx: 0,
-        }
-    }
-}
+// SAFETY: `overlapped` points at nothing, and a read on a handle bound to a completion port is not tied to a thread.
+unsafe impl Send for WindowsWatcher {}
 
-#[derive(Debug, strum::IntoStaticStr)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, thiserror::Error)]
 pub enum Error {
+    #[error("IocpFailed")]
     IocpFailed,
-    ReadDirectoryChangesFailed,
+    #[error("CreateFileFailed")]
     CreateFileFailed,
-    InvalidPath,
 }
-bun_core::named_error_set!(Error);
 
 #[repr(u32)]
 #[derive(Copy, Clone, Eq, PartialEq, strum::IntoStaticStr)]
@@ -60,36 +45,33 @@ pub enum Action {
     RenamedNew = w::FILE_ACTION_RENAMED_NEW_NAME,
 }
 
-pub(crate) struct FileEvent {
+struct FileEvent<'a> {
     pub action: Action,
-    // BACKREF: Zig `[]u16` borrows `DirWatcher.buf`. [`RawSlice`] (not a
-    // lifetime-carrying `&'a [u16]`) so `FileEvent` carries no lifetime param;
-    // the buffer is live until the next `prepare()` — encapsulated by the
-    // `RawSlice` outlives-holder invariant so callers read via safe `.slice()`.
-    pub filename: RawSlice<u16>,
+    pub filename: &'a [u16],
 }
 
 #[repr(C)]
 pub struct DirWatcher {
     /// must be initialized to zero (even though it's never read or written in our code),
     /// otherwise ReadDirectoryChangesW will fail with INVALID_HANDLE
-    pub overlapped: w::OVERLAPPED,
-    /// Zig had `align(@alignOf(w.FILE_NOTIFY_INFORMATION))` on this field.
+    pub(crate) overlapped: w::OVERLAPPED,
     /// `FILE_NOTIFY_INFORMATION` is DWORD-aligned (4); the preceding
     /// `OVERLAPPED` (32 bytes, align 8) guarantees `buf` lands at offset 32,
     /// which the `assert_ffi_layout!` below locks in (and `32 % 4 == 0` is the
-    /// alignment proof for the `FILE_NOTIFY_INFORMATION` cast in
+    /// alignment proof for the cast of the name in
     /// `EventIterator::next`).
-    pub buf: [u8; 64 * 1024],
-    pub dir_handle: HANDLE,
+    pub(crate) buf: [u8; 64 * 1024],
+    pub(crate) dir_handle: OwnedHandle,
+    /// True while a read is in flight. The kernel owns `buf` and `overlapped` until it completes.
+    read_pending: bool,
 }
 
 // `OVERLAPPED` = 32 bytes / align 8 on Win64; `buf` must be ≥ 4-aligned for
-// the `*FILE_NOTIFY_INFORMATION` cast. Asserting the offset (not just the
-// total size) is what discharges the dropped Zig `align(...)` annotation.
+// `ReadDirectoryChangesW`. Asserting the offset (not just the
+// total size) is what proves that alignment requirement.
 bun_core::assert_ffi_layout!(
     DirWatcher,
-    32 + 64 * 1024 + ::core::mem::size_of::<HANDLE>(),
+    32 + 64 * 1024 + ::core::mem::size_of::<HANDLE>() + ::core::mem::align_of::<w::OVERLAPPED>(),
     ::core::mem::align_of::<w::OVERLAPPED>();
     overlapped @ 0, buf @ 32, dir_handle @ 32 + 64 * 1024,
 );
@@ -101,8 +83,12 @@ const _: () = assert!(
 );
 
 impl DirWatcher {
-    /// invalidates any EventIterators
-    fn prepare(&mut self) -> bun_sys::Result<()> {
+    /// invalidates any EventIterators. No-op if the previous read is still pending, which happens
+    /// after a poll times out.
+    pub(crate) fn prepare(&mut self) -> bun_sys::Result<()> {
+        if self.read_pending {
+            return Ok(());
+        }
         let filter = w::FileNotifyChangeFilter::FILE_NAME
             | w::FileNotifyChangeFilter::DIR_NAME
             | w::FileNotifyChangeFilter::LAST_WRITE
@@ -111,7 +97,7 @@ impl DirWatcher {
         // buf and overlapped are valid for the duration of the async operation (self-owned).
         if unsafe {
             w::kernel32::ReadDirectoryChangesW(
-                self.dir_handle,
+                self.dir_handle.as_raw_handle(),
                 self.buf.as_mut_ptr().cast(),
                 self.buf.len() as u32,
                 1,
@@ -124,74 +110,35 @@ impl DirWatcher {
         {
             let err = w::Win32Error::get();
             bun_core::scoped_log!(watcher, "failed to start watching directory: {}", err.0);
-            // TODO(port): bun_sys::Tag::watch — full syscall enum not yet in subset.
-            return Err(bun_sys::Error {
-                // Route the raw code through the `u32` `SystemErrnoInit` impl
-                // (same Win32→errno table as `Win32ErrorExt::to_system_errno`).
-                errno: bun_sys::SystemErrno::init(err.0 as u32)
-                    .unwrap_or(bun_sys::SystemErrno::EINVAL) as _,
-                syscall: bun_sys::Tag::TODO,
-                ..Default::default()
-            });
+            return Err(bun_sys::Error::from_win32(err, bun_sys::Tag::watch));
         }
         bun_core::scoped_log!(watcher, "read directory changes!");
+        self.read_pending = true;
         Ok(())
     }
 }
 
 /// Iterates `FILE_NOTIFY_INFORMATION` records out of a `DirWatcher`'s buffer.
-///
-/// PORT NOTE: holds a [`BackRef<DirWatcher>`] instead of a lifetime-carrying
-/// `&'a DirWatcher` so `WindowsWatcher::next` does not keep `&mut Watcher.platform`
-/// borrowed across `watch_loop_cycle`'s inner loop (which mutates sibling
-/// fields). The `BackRef` invariant — pointee outlives holder — is upheld
-/// because the iterator is only advanced while the owning `DirWatcher` is
-/// alive and `prepare()` has not been re-called; safe `Deref` replaces the
-/// previously open-coded raw `(*self.watcher).buf` projection.
-pub(crate) struct EventIterator {
-    pub watcher: BackRef<DirWatcher>,
+struct EventIterator {
     pub offset: usize,
     pub has_next: bool,
 }
 
 impl EventIterator {
-    pub(crate) fn next(&mut self) -> Option<FileEvent> {
+    fn next<'a>(&mut self, buf: &'a [u8]) -> Option<FileEvent<'a>> {
         if !self.has_next {
             return None;
         }
-        // PORT NOTE: Zig std's FILE_NOTIFY_INFORMATION omits the flexible FileName member
-        // (so `@sizeOf` == 12 == offset of FileName); the Rust binding includes
-        // `FileName: [WCHAR; 1]`, so `size_of` == 16. Use the field offset, not the struct
-        // size, to locate the variable-length filename.
-        let name_offset = core::mem::offset_of!(w::FILE_NOTIFY_INFORMATION, FileName);
-        // `self.watcher` is a `BackRef<DirWatcher>` — pointee live until the
-        // next `prepare()` (see struct PORT NOTE) — so reading `buf` is safe.
-        let buf_ptr = self.watcher.buf.as_ptr();
-        // SAFETY: `buf` was filled by ReadDirectoryChangesW with a sequence of
-        // FILE_NOTIFY_INFORMATION records; `offset` is advanced only by
-        // NextEntryOffset values returned by the kernel, so each cast targets a
-        // properly-aligned record header.
-        let info: &w::FILE_NOTIFY_INFORMATION = unsafe {
-            &*(buf_ptr
-                .add(self.offset)
-                .cast::<w::FILE_NOTIFY_INFORMATION>())
-        };
-        // The variable-length filename begins at the `FileName` field of the
-        // record; `FileNameLength` (kernel-set) bounds the trailing UTF-16
-        // bytes which lie wholly inside `buf`. Safe bounds-checked sub-slice of
-        // the owned `[u8; 64K]` buffer, then a `bytemuck`-checked u8→u16 view
-        // (alignment holds: `buf` is DWORD-aligned per the static assert above,
-        // `self.offset` advances by kernel `NextEntryOffset` which is DWORD-
-        // aligned, and `name_offset` == 12). Wrap in `RawSlice` so callers
-        // re-borrow without an open-coded raw deref.
-        let name_start = self.offset + name_offset;
-        let name_bytes = &self.watcher.buf[name_start..name_start + info.FileNameLength as usize];
-        let filename: RawSlice<u16> = RawSlice::new(bun_core::cast_slice::<u8, u16>(name_bytes));
+        const NAME_OFFSET: usize = core::mem::offset_of!(w::FILE_NOTIFY_INFORMATION, FileName);
+        let record = &buf[self.offset..];
+        let [next_entry_offset, action, name_len]: [u32; 3] = bun_core::read_prefix(record)?;
+        let filename = bun_core::cast_slice(&record[NAME_OFFSET..][..name_len as usize]);
+        self.has_next = next_entry_offset != 0;
+        self.offset += next_entry_offset as usize;
 
-        // PORT NOTE: Zig `@enumFromInt` is safety-checked in debug; Rust `transmute`
-        // into an exhaustive #[repr(u32)] enum is immediate UB on an unlisted
+        // `transmute` into an exhaustive #[repr(u32)] enum is immediate UB on an unlisted
         // discriminant. Use a checked match — kernel docs guarantee 1..=5 today.
-        let action: Action = match info.Action {
+        let action: Action = match action {
             w::FILE_ACTION_ADDED => Action::Added,
             w::FILE_ACTION_REMOVED => Action::Removed,
             w::FILE_ACTION_MODIFIED => Action::Modified,
@@ -199,111 +146,57 @@ impl EventIterator {
             w::FILE_ACTION_RENAMED_NEW_NAME => Action::RenamedNew,
             other => {
                 debug_assert!(false, "unexpected FILE_NOTIFY_INFORMATION.Action = {other}");
-                // Skip unknown action and advance to next record.
-                if info.NextEntryOffset == 0 {
-                    self.has_next = false;
-                } else {
-                    self.offset += info.NextEntryOffset as usize;
-                }
-                return self.next();
+                return self.next(buf);
             }
         };
-
-        if info.NextEntryOffset == 0 {
-            self.has_next = false;
-        } else {
-            self.offset += info.NextEntryOffset as usize;
-        }
 
         Some(FileEvent { action, filename })
     }
 }
 
 impl WindowsWatcher {
-    // `self` is the pre-allocated `platform` slot inside crate::Watcher
-    // (64KB+ buffers; avoid moving).
-    pub(crate) fn init(&mut self, root: &[u8]) -> Result<(), bun_core::Error> {
-        use bun_paths::string_paths as paths;
-        let mut pathbuf = WPathBuffer::uninit();
-        let wpath = paths::to_nt_path(&mut pathbuf, root);
-        let path_len_bytes: u16 = (wpath.len() * 2) as u16;
-        let mut nt_name = w::UNICODE_STRING {
-            Length: path_len_bytes,
-            MaximumLength: path_len_bytes,
-            Buffer: wpath.as_ptr().cast_mut().cast::<u16>(),
-        };
-        let mut attr = w::OBJECT_ATTRIBUTES {
-            Length: size_of::<w::OBJECT_ATTRIBUTES>() as u32,
-            RootDirectory: ptr::null_mut(),
-            Attributes: 0, // Note we do not use OBJ_CASE_INSENSITIVE here.
-            ObjectName: &mut nt_name,
-            SecurityDescriptor: ptr::null_mut(),
-            SecurityQualityOfService: ptr::null_mut(),
-        };
-        let mut handle: HANDLE = w::INVALID_HANDLE_VALUE;
-        let mut io: w::IO_STATUS_BLOCK = bun_core::ffi::zeroed();
-        // SAFETY: all pointer params point to valid stack locals for the duration of the call.
-        let rc = unsafe {
-            w::ntdll::NtCreateFile(
-                &mut handle,
-                w::FILE_LIST_DIRECTORY,
-                &mut attr,
-                &mut io,
-                ptr::null_mut(),
-                0,
-                w::FILE_SHARE_READ | w::FILE_SHARE_WRITE | w::FILE_SHARE_DELETE,
-                w::FILE_OPEN,
-                w::FILE_DIRECTORY_FILE | w::FILE_OPEN_FOR_BACKUP_INTENT,
-                ptr::null_mut(),
-                0,
-            )
-        };
-
-        if rc != w::NTSTATUS::SUCCESS {
+    // `Self` carries the 64 KiB `DirWatcher` buffer inline; it is moved once
+    // into `Box::new(WatcherThread { .. })` in `Watcher::init`.
+    #[allow(clippy::large_unopt_stack_frames)]
+    pub(crate) fn new(root: &[u8]) -> crate::Result<Self> {
+        let wpath =
+            bun_sys::nt_path(root, bun_sys::Tag::watch).map_err(|_| Error::CreateFileFailed)?;
+        let dir_handle = w::NtCreateFile(
+            None,
+            &wpath,
+            bun_sys::NtCreateFileOptions {
+                access_mask: w::FILE_LIST_DIRECTORY,
+                disposition: w::FILE_OPEN,
+                options: w::FILE_DIRECTORY_FILE | w::FILE_OPEN_FOR_BACKUP_INTENT,
+                attributes: 0,
+                sharing_mode: w::FILE_SHARE_READ | w::FILE_SHARE_WRITE | w::FILE_SHARE_DELETE,
+            },
+        )
+        .map_err(|rc| {
             let err = w::Win32Error::from_nt_status(rc);
             bun_core::scoped_log!(watcher, "failed to open directory for watching: {}", err.0);
-            return Err(Error::CreateFileFailed.into());
-        }
-        let handle_guard = scopeguard::guard(handle, |h| unsafe {
-            // SAFETY: handle was successfully opened by NtCreateFile above.
-            let _ = w::CloseHandle(h);
-        });
+            Error::CreateFileFailed
+        })?;
 
-        self.iocp = w::CreateIoCompletionPort(*handle_guard, ptr::null_mut(), 0, 1)
-            .map_err(|_| bun_core::Error::from(Error::IocpFailed))?;
-        let iocp_guard = scopeguard::guard(self.iocp, |h| unsafe {
-            // SAFETY: iocp handle was successfully created above.
-            let _ = w::CloseHandle(h);
-        });
+        let port = w::CreateIoCompletionPort(dir_handle.as_raw_handle(), 0, 1)
+            .map_err(|_| crate::Error::from(Error::IocpFailed))?;
 
-        // PORT NOTE: Zig's `this.watcher = .{ .dirHandle = handle }` writes via result-location
-        // semantics with `buf: ... = undefined` (well-defined "unspecified bytes" in Zig). In Rust,
-        // materializing an uninit `[u8; N]` by value is immediate UB, and constructing a 64KiB
-        // `DirWatcher` temporary on the stack defeats the in-place-init intent. Assign fields in
-        // place instead — `buf` was already zero-initialised by `Default` and is an output buffer
-        // filled by ReadDirectoryChangesW before any read.
-        self.watcher.overlapped = bun_core::ffi::zeroed::<w::OVERLAPPED>();
-        self.watcher.dir_handle = *handle_guard;
-
-        self.buf[..root.len()].copy_from_slice(root);
-        let needs_slash = root.is_empty() || !paths::char_is_any_slash(root[root.len() - 1]);
-        if needs_slash {
-            self.buf[root.len()] = b'\\';
-        }
-        self.base_idx = if needs_slash {
-            root.len() + 1
-        } else {
-            root.len()
-        };
-
-        // disarm errdefer guards on success
-        scopeguard::ScopeGuard::into_inner(iocp_guard);
-        scopeguard::ScopeGuard::into_inner(handle_guard);
-        Ok(())
+        let mut root = Path::from(root);
+        root.push_trailing_sep();
+        Ok(Self {
+            port: Arc::new(port),
+            watcher: DirWatcher {
+                overlapped: bun_core::ffi::zeroed(),
+                buf: [0u8; 64 * 1024],
+                dir_handle,
+                read_pending: false,
+            },
+            root,
+        })
     }
 
     /// wait until new events are available
-    pub(crate) fn next(&mut self, timeout: Timeout) -> bun_sys::Result<Option<EventIterator>> {
+    fn next(&mut self, timeout: Timeout) -> bun_sys::Result<Option<EventIterator>> {
         if let Err(err) = self.watcher.prepare() {
             bun_core::scoped_log!(watcher, "prepare() returned error");
             return Err(err);
@@ -313,16 +206,20 @@ impl WindowsWatcher {
         let mut key: w::ULONG_PTR = 0;
         let mut overlapped: *mut w::OVERLAPPED = ptr::null_mut();
         loop {
-            // SAFETY: iocp is a valid IOCP handle; out-params are valid stack locals.
+            // SAFETY: port is a valid IOCP handle; out-params are valid stack locals.
             let rc = unsafe {
                 w::kernel32::GetQueuedCompletionStatus(
-                    self.iocp,
+                    self.port.as_raw_handle(),
                     &mut nbytes,
                     &mut key,
                     &mut overlapped,
                     timeout as w::DWORD,
                 )
             };
+            // A failed read still dequeues its completion.
+            if overlapped == &raw mut self.watcher.overlapped {
+                self.watcher.read_pending = false;
+            }
             if rc == 0 {
                 let err = w::Win32Error::get();
                 // `WAIT_TIMEOUT` (258) — not yet a named const on `bun_sys::windows::Win32Error`.
@@ -330,14 +227,7 @@ impl WindowsWatcher {
                     return Ok(None);
                 } else {
                     bun_core::scoped_log!(watcher, "GetQueuedCompletionStatus failed: {}", err.0);
-                    // TODO(port): bun_sys::Tag::watch
-                    return Err(bun_sys::Error {
-                        errno: bun_sys::SystemErrno::init(err.0 as u32)
-                            .unwrap_or(bun_sys::SystemErrno::EINVAL)
-                            as _,
-                        syscall: bun_sys::Tag::TODO,
-                        ..Default::default()
-                    });
+                    return Err(bun_sys::Error::from_win32(err, bun_sys::Tag::watch));
                 }
             }
 
@@ -349,7 +239,7 @@ impl WindowsWatcher {
                 if nbytes == 0 {
                     // ReadDirectoryChangesW internal change-buffer overflow — too many
                     // events arrived between drain and re-arm. This is NOT a shutdown
-                    // signal: stop() closes the dir handle, which surfaces as rc==0 /
+                    // signal: a closed dir handle surfaces as rc==0 /
                     // ERROR_OPERATION_ABORTED above, never as rc!=0 && nbytes==0. Per
                     // MSDN, the function returns zero bytes when its internal buffer
                     // overflows. Drop the lost events, re-arm, and keep watching so
@@ -366,7 +256,6 @@ impl WindowsWatcher {
                     continue;
                 }
                 return Ok(Some(EventIterator {
-                    watcher: BackRef::new(&self.watcher),
                     offset: 0,
                     has_next: true,
                 }));
@@ -377,19 +266,45 @@ impl WindowsWatcher {
                 );
                 return Err(bun_sys::Error {
                     errno: bun_sys::SystemErrno::EINVAL as _,
-                    syscall: bun_sys::Tag::TODO,
+                    syscall: bun_sys::Tag::watch,
                     ..Default::default()
                 });
             }
         }
     }
+}
 
-    pub(crate) fn stop(&mut self) {
-        // SAFETY: handles were opened in init() and are valid until stop() is called once.
-        unsafe {
-            w::CloseHandle(self.watcher.dir_handle);
-            w::CloseHandle(self.iocp);
+/// The kernel may write to `buf` until the read has completed.
+impl Drop for WindowsWatcher {
+    fn drop(&mut self) {
+        if !self.watcher.read_pending {
+            return;
         }
+        let read = &raw mut self.watcher.overlapped;
+        let (mut nbytes, mut key, mut dequeued) = (0, 0, ptr::null_mut());
+        // SAFETY: `read` was started on `dir_handle`, and the out-params are locals.
+        unsafe {
+            w::kernel32::CancelIoEx(self.watcher.dir_handle.as_raw_handle(), read);
+            // The packet of `wake` can be ahead of it.
+            while dequeued != read {
+                let rc = w::kernel32::GetQueuedCompletionStatus(
+                    self.port.as_raw_handle(),
+                    &mut nbytes,
+                    &mut key,
+                    &mut dequeued,
+                    w::INFINITE,
+                );
+                assert!(rc != 0 || !dequeued.is_null());
+            }
+        }
+    }
+}
+
+impl Watcher {
+    pub(crate) fn wake(&self) {
+        let port = self.port.as_raw_handle();
+        // SAFETY: only `WindowsWatcher` dequeues, and `next` fails on a null `OVERLAPPED`.
+        unsafe { w::kernel32::PostQueuedCompletionStatus(port, 0, 0, ptr::null_mut()) };
     }
 }
 
@@ -400,17 +315,16 @@ pub(crate) enum Timeout {
     None = 0,
 }
 
-pub(crate) fn watch_loop_cycle(this: &mut Watcher) -> bun_sys::Result<()> {
-    // PORT NOTE: reshaped for borrowck — Zig held `&this.platform.buf` across the loop while
-    // also calling `this.platform.next()`. We re-borrow buf inside the inner loop instead.
-    let base_idx = this.platform.base_idx;
+pub(crate) fn watch_loop_cycle(this: &Watcher, thread: &mut WatcherThread) -> bun_sys::Result<()> {
+    let mut eventpath = Path::from(&thread.platform.root);
+    let root_len = eventpath.len();
 
     let mut event_id: usize = 0;
 
     // first wait has infinite timeout - we're waiting for the next event and don't want to spin
     let mut timeout = Timeout::Infinite;
     loop {
-        let mut iter = match this.platform.next(timeout)? {
+        let mut iter = match thread.platform.next(timeout)? {
             Some(it) => it,
             None => break,
         };
@@ -418,25 +332,15 @@ pub(crate) fn watch_loop_cycle(this: &mut Watcher) -> bun_sys::Result<()> {
         // NOTE: using a 1ms timeout would be ideal, but that actually makes the thread wait for at least 10ms more than it should
         // Instead we use a 0ms timeout, which may not do as much coalescing but is more responsive.
         timeout = Timeout::None;
-        bun_core::scoped_log!(
-            watcher,
-            "number of watched items: {}",
-            this.watchlist.items_file_path().len()
-        );
-        while let Some(event) = iter.next() {
-            // `event.filename` is a `RawSlice<u16>` into `this.platform.watcher.buf`,
-            // live for the duration of this iteration (no `prepare()` until the
-            // outer loop reiterates) — encapsulated by the `RawSlice` invariant.
-            let filename: &[u16] = event.filename.slice();
-            let convert_res =
-                strings::copy_utf16_into_utf8(&mut this.platform.buf[base_idx..], filename);
-            let eventpath_len = base_idx + convert_res.written as usize;
+        while let Some(FileEvent { action, filename }) = iter.next(&thread.platform.watcher.buf) {
+            eventpath.truncate(root_len);
+            eventpath.extend_from_slice(filename);
 
             bun_core::scoped_log!(
                 watcher,
                 "watcher update event: (filename: {}, action: {}",
-                bstr::BStr::new(&this.platform.buf[..eventpath_len]),
-                <&'static str>::from(event.action)
+                bstr::BStr::new(eventpath.as_bytes()),
+                <&'static str>::from(action)
             );
 
             // TODO this probably needs a more sophisticated search algorithm in the future
@@ -447,132 +351,102 @@ pub(crate) fn watch_loop_cycle(this: &mut Watcher) -> bun_sys::Result<()> {
             //   to implement and maintain.
             // - others that i'm not thinking of
 
-            let n_items = this.watchlist.items_file_path().len();
-            for item_idx in 0..n_items {
-                // PORT NOTE: reshaped for borrowck — `rel` is computed in a scoped
-                // block so the borrows of `this.watchlist` / `this.platform.buf`
-                // are released before we touch `this.watch_events` or hand the
-                // whole `&mut Watcher` to `process_watch_event_batch`.
-                let rel = {
-                    let eventpath = &this.platform.buf[..eventpath_len];
-                    let path = &this.watchlist.items_file_path()[item_idx];
-                    let rel = is_parent_or_equal(path.as_ref(), eventpath);
-                    bun_core::scoped_log!(
-                        watcher,
-                        "checking path: {} = .{}",
-                        bstr::BStr::new(path.as_ref()),
-                        match rel {
-                            ParentEqual::Parent => "parent",
-                            ParentEqual::Equal => "equal",
-                            ParentEqual::Unrelated => "unrelated",
+            let mut item_idx = usize::MAX;
+            loop {
+                {
+                    // Other threads append to the watchlist under this mutex, which can reallocate it.
+                    let watchlist = &this.state.lock().watchlist;
+                    // Eviction is a swap-remove, so walk from the end to avoid skipping items.
+                    item_idx = item_idx.min(watchlist.len());
+                    while item_idx > 0 && event_id < thread.watch_events.len() {
+                        item_idx -= 1;
+                        let path = &watchlist.items_file_path()[item_idx];
+                        let rel = is_parent_or_equal(path.as_ref(), &eventpath);
+                        bun_core::scoped_log!(
+                            watcher,
+                            "checking path: {} = .{}",
+                            bstr::BStr::new(path.as_ref()),
+                            match rel {
+                                ParentEqual::Parent => "parent",
+                                ParentEqual::Equal => "equal",
+                                ParentEqual::Unrelated => "unrelated",
+                            }
+                        );
+                        if rel == ParentEqual::Unrelated {
+                            continue;
                         }
-                    );
-                    rel
-                };
-                // skip unrelated items
-                if rel == ParentEqual::Unrelated {
-                    continue;
+                        thread.watch_events[event_id] =
+                            create_watch_event(action, item_idx as WatchItemIndex);
+                        event_id += 1;
+                    }
                 }
-                // if the event is for a parent dir of the item, only emit it if it's a delete or rename
-
-                // Check if we're about to exceed the watch_events array capacity
-                if event_id >= this.watch_events.len() {
-                    // Process current batch of events
-                    process_watch_event_batch(this, event_id)?;
-                    // PORT NOTE: passing `this: &mut Watcher` above materialises a fresh Unique
-                    // borrow over the whole `Watcher`, which under Stacked Borrows pops the
-                    // SharedReadOnly tag that `iter.watcher` (a `*const DirWatcher` derived from
-                    // an earlier `&this.platform.watcher`) carries. The next `iter.next()` would
-                    // then dereference a pointer with invalidated provenance — UB that MIRI flags.
-                    // The callee never touches `platform.watcher`, so re-deriving the pointer
-                    // here from the now-current `&mut Watcher` restores valid provenance. (Zig
-                    // has no aliasing model so the spec at WindowsWatcher.zig:245 is sound.)
-                    iter.watcher = BackRef::new(&this.platform.watcher);
-                    // Reset event_id to start a new batch
-                    event_id = 0;
+                if item_idx == 0 {
+                    break;
                 }
-
-                this.watch_events[event_id] =
-                    create_watch_event(&event, item_idx as WatchItemIndex);
-                event_id += 1;
+                process_watch_event_batch(this, thread, event_id)?;
+                event_id = 0;
             }
         }
     }
 
     // Process any remaining events in the final batch
     if event_id > 0 {
-        process_watch_event_batch(this, event_id)?;
+        process_watch_event_batch(this, thread, event_id)?;
     }
 
     Ok(())
 }
 
-fn process_watch_event_batch(this: &mut Watcher, event_count: usize) -> bun_sys::Result<()> {
+fn process_watch_event_batch(
+    this: &Watcher,
+    thread: &mut WatcherThread,
+    event_count: usize,
+) -> bun_sys::Result<()> {
     if event_count == 0 {
         return Ok(());
     }
 
     // log("event_count: {d}\n", .{event_count});
 
-    let all_events = &mut this.watch_events[0..event_count];
-    all_events.sort_unstable_by(|a, b| WatchEvent::sort_by_index(*a, *b));
+    let all_events = &mut thread.watch_events[0..event_count];
+    index_sort::sort_slice_unstable_by(all_events, |a, b| WatchEvent::sort_by_index(*a, *b));
 
     let mut last_event_index: usize = 0;
-    // Zig: `var last_event_id: u32 = std.math.maxInt(u32);` — sentinel must be wider than
-    // WatchItemIndex (u16) so it can never collide with a real index (incl. no_watch_item=65535).
-    let mut last_event_id: u32 = u32::MAX;
+    let mut last_event_id: WatchItemIndex = WatchItemIndex::MAX;
 
     for i in 0..all_events.len() {
-        if all_events[i].index as u32 == last_event_id {
-            // PORT NOTE: reshaped for borrowck — copy then merge to avoid two &mut into all_events.
+        if all_events[i].index == last_event_id {
+            // reshaped for borrowck — copy then merge to avoid two &mut into all_events.
             let ev = all_events[i];
             all_events[last_event_index].merge(ev);
             continue;
         }
         last_event_index = i;
-        last_event_id = all_events[i].index as u32;
+        last_event_id = all_events[i].index;
     }
     if all_events.is_empty() {
         return Ok(());
     }
-    // PORT NOTE: reshaped for borrowck — copy the (small) deduped slice into a
-    // local so `this` is no longer mutably borrowed via `watch_events` when we
-    // call `write_trace_events` / `on_file_update`. Mirrors INotifyWatcher.
-    let mut deduped: Vec<WatchEvent> = all_events[..last_event_index + 1].to_vec();
 
     bun_core::scoped_log!(
         watcher,
         "calling onFileUpdate (all_events.len = {})",
-        deduped.len()
+        last_event_index + 1
     );
 
-    // Hold `this.mutex` for the on_file_update dispatch — mirrors
-    // KEventWatcher.rs:138 / INotifyWatcher.rs:555. `on_file_update` impls
-    // defer `flush_evictions()`, which assumes the lock is held to serialize
-    // its close+swap_remove against the JS thread's
-    // `snapshot_fd_and_package_json` / `append_file_maybe_lock<true>`.
-    // Intentionally diverges from Zig spec (`WindowsWatcher.zig` does not
-    // lock here); same EBADF race exists there.
-    let _guard = this.mutex.lock_guard();
-    if !this.running.load() {
-        return Ok(());
-    }
-    let changed = &this.changed_filepaths[0..last_event_index + 1];
-    this.write_trace_events(&deduped, changed);
-    (this.on_file_update)(this.ctx, &mut deduped, changed, &this.watchlist);
-
+    this.dispatch_file_updates(thread, last_event_index + 1, &[]);
     Ok(())
 }
 
-pub(crate) fn create_watch_event(event: &FileEvent, index: WatchItemIndex) -> WatchEvent {
+fn create_watch_event(action: Action, index: WatchItemIndex) -> WatchEvent {
     let mut op = Op::empty();
-    if event.action == Action::Removed {
+    if action == Action::Removed {
         op |= Op::DELETE;
     }
-    if event.action == Action::RenamedOld {
+    if action == Action::RenamedOld {
         op |= Op::RENAME;
     }
-    if event.action == Action::Modified {
+    if action == Action::Modified {
         op |= Op::WRITE;
     }
     WatchEvent {
@@ -581,5 +455,3 @@ pub(crate) fn create_watch_event(event: &FileEvent, index: WatchItemIndex) -> Wa
         ..Default::default()
     }
 }
-
-// ported from: src/watcher/WindowsWatcher.zig

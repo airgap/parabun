@@ -1,15 +1,18 @@
-use core::cell::{Cell, UnsafeCell};
-use core::mem;
+use core::cell::Cell;
 
 use bun_collections::VecExt;
-#[cfg(unix)]
-use bun_io as aio;
-use bun_io::{BufferedReader, FileType, ReadState};
+#[cfg(not(windows))]
+use bun_io::FileType;
+use bun_io::pipe_reader::ReaderFlags;
+use bun_io::{BufferedReader, Chunk, IoEvent, Owner, PollTag, ReadResult, ReadState};
 use bun_jsc::JsCell;
-use bun_ptr::AsCtxPtr;
-use bun_sys::{self as sys, Fd, FdExt};
+use bun_ptr::{OptionCellExt as _, RefPtr};
+use bun_sys::{self as sys, Fd};
 
+use crate::node::types::PathLikeExt as _;
+use crate::webcore::SinkHandle;
 use crate::webcore::blob;
+use crate::webcore::jsc::bindgen::{JsLocal, JsScope};
 use crate::webcore::jsc::{self as jsc, EventLoopHandle, JSValue};
 use crate::webcore::jsc::{EnsureStillAlive, strong::Optional as Strong};
 use crate::webcore::node_types::PathOrFileDescriptor;
@@ -18,145 +21,82 @@ use crate::webcore::streams;
 
 bun_core::declare_scope!(FileReader, visible);
 
-// TODO(port): `pending_view` and the `Js`/`Temporary` variants below borrow into a
-// JS-owned typed-array buffer kept alive by `pending_value: Strong` / `ensure_still_alive`.
-// Represented as unbounded `&mut [u8]` / `&[u8]` here to keep function bodies
-// readable; TODO(refactor): replace with a proper raw-slice wrapper (BACKREF lifetime).
-
-// R-2 (host-fn re-entrancy): every JS-exposed / vtable-reachable method takes
-// `&self`; per-field interior mutability via `Cell` (Copy) / `JsCell` (non-
-// Copy). The `SourceContext` trait and `BufferedReaderParent` shims still
-// hand in `&mut Self` / `*mut Self` until those layers are migrated — `&mut T`
-// auto-derefs to `&T` so the impls below compile against either. `Cell<T>` and
-// `JsCell<T>` are both `#[repr(transparent)]`, so the embedded layout (offset
-// 0 of `NewSource<FileReader>`) is unchanged.
+// Every method takes `&self`; per-field interior mutability via `Cell` (Copy) / `JsCell` (non-Copy).
 pub struct FileReader {
-    /// Wrapped in `UnsafeCell` so that the back-ref `*mut FileReader` (vtable
-    /// `parent`) and the reader's own `&mut self` both derive from a
-    /// SharedReadWrite root — see `BufferedReaderParent` aliasing contract
-    /// (PipeReader.rs). The vtable callbacks fire while a `&mut BufferedReader`
-    /// is live on the caller's stack and re-enter `self.reader` (close/buffer/
-    /// is_done); without `UnsafeCell` materializing `&mut FileReader` there is
-    /// Stacked-Borrows UB. Matches sibling `IOReader` (shell) port.
-    pub reader: UnsafeCell<IOReader>,
-    pub done: Cell<bool>,
-    pub pending: JsCell<streams::Pending>,
-    pub pending_value: JsCell<Strong>, // Strong.Optional
-    // TODO(port): `&'static mut [u8]` forge — borrows a JS typed-array buffer
-    // that GC can move/collect, and `&'static mut` asserts uniqueness the GC
-    // does not honour. `bun_ptr::Interned` is read-only by construction so
-    // does NOT cover this; tracked under the sibling `static-widen-mut`
-    // pattern (field should become `*mut [u8]` / `RawSliceMut<u8>`).
-    pub pending_view: JsCell<&'static mut [u8]>,
-    pub fd: Cell<Fd>,
+    pub(crate) reader: BufferedReader,
+    pub(crate) done: Cell<bool>,
+    pub(crate) pending: streams::Pending,
+    pub(crate) pending_value: JsCell<Strong>, // Strong.Optional
     /// Read-only after construction (set via struct literal in `from_blob_*`).
-    pub start_offset: Option<usize>,
+    pub(crate) start_offset: Option<usize>,
+    /// Length of the slice window at `start_offset`; the reader is limited to it when it is started and ends the stream there. Read-only after init.
+    pub(crate) max_size: Option<usize>,
+    pub(crate) started: Cell<bool>,
+    /// Held while a read can complete from the event loop, until the reader is done.
+    pub(crate) io_ref: Cell<Option<RefPtr<Source>>>,
+    pub(crate) event_loop: Cell<EventLoopHandle>,
+    pub(crate) lazy: JsCell<Lazy>,
+    pub(crate) buffered: JsCell<Vec<u8>>,
+    /// A read error that arrived with no pending pull. The next `on_pull` returns it.
+    pub(crate) read_error: JsCell<Option<sys::Error>>,
     /// Read-only after construction.
-    pub max_size: Option<usize>,
-    pub total_readed: Cell<usize>,
-    pub started: Cell<bool>,
-    pub waiting_for_on_reader_done: Cell<bool>,
-    pub event_loop: Cell<EventLoopHandle>,
-    pub lazy: JsCell<Lazy>,
-    pub buffered: JsCell<Vec<u8>>,
-    pub read_inside_on_pull: JsCell<ReadDuringJSOnPullResult>,
-    /// Read-only after construction.
-    pub highwater_mark: usize,
-    pub flowing: Cell<bool>,
+    pub(crate) highwater_mark: usize,
+    pub(crate) flowing: Cell<bool>,
+    /// Native sink attached by a hookup site (e.g. fetch request body). When
+    /// set, `on_read_chunk` writes directly to it instead of the JS `pending`
+    /// path; `pull_into_sink` is the drain-ack resume.
+    pub(crate) sink: JsCell<SinkHandle>,
+    pub(crate) sink_paused: Cell<bool>,
 }
 
 impl Default for FileReader {
     fn default() -> Self {
         Self {
-            reader: UnsafeCell::new(IOReader::init::<FileReader>()),
+            reader: BufferedReader::init(),
             done: Cell::new(false),
-            pending: JsCell::new(streams::Pending::default()),
+            pending: streams::Pending::default(),
             pending_value: JsCell::new(Strong::empty()),
-            pending_view: JsCell::new(&mut []),
-            fd: Cell::new(Fd::INVALID),
             start_offset: None,
             max_size: None,
-            total_readed: Cell::new(0),
             started: Cell::new(false),
-            waiting_for_on_reader_done: Cell::new(false),
-            // TODO(port): event_loop has no Zig default; callers must overwrite before use
-            // sentinel only; never dispatched (overwritten before use).
+            io_ref: Cell::new(None),
+            // Sentinel only; never dispatched (callers must overwrite before use).
             event_loop: Cell::new(EventLoopHandle::init(core::ptr::null_mut())),
             lazy: JsCell::new(Lazy::None),
             buffered: JsCell::new(Vec::new()),
-            read_inside_on_pull: JsCell::new(ReadDuringJSOnPullResult::None),
+            read_error: JsCell::new(None),
             highwater_mark: 16384,
             flowing: Cell::new(true),
+            sink: JsCell::new(SinkHandle::None),
+            sink_paused: Cell::new(false),
         }
     }
 }
 
-pub type IOReader = BufferedReader;
-pub type Poll = IOReader;
-pub const TAG: readable_stream::Tag = readable_stream::Tag::File;
-
-#[derive(strum::IntoStaticStr)]
-pub enum ReadDuringJSOnPullResult {
+pub(crate) enum Lazy {
     None,
-    // TODO(port): `&'static mut` forge — sibling `static-widen-mut` pattern;
-    // see note on `FileReader::pending_view`.
-    Js(&'static mut [u8]),
-    AmountRead(usize),
-    /// Borrows the reader/JS buffer for the duration of one `on_pull` call
-    /// only. Holder-lifetime, not process-lifetime — `RawSlice<u8>` per
-    /// `bun_ptr::Interned` Population-B triage.
-    Temporary(bun_ptr::RawSlice<u8>),
-    UseBuffered(usize),
+    Blob(RefPtr<blob::Store>),
 }
 
-impl ReadDuringJSOnPullResult {
-    fn is_none(&self) -> bool {
-        matches!(self, Self::None)
-    }
+pub(crate) struct OpenedFileBlob {
+    pub(crate) file: sys::File,
+    pub(crate) pollable: bool,
+    pub(crate) nonblocking: bool,
+    #[cfg(not(windows))]
+    pub(crate) file_type: FileType,
 }
 
-pub enum Lazy {
-    None,
-    /// Intrusively-refcounted `*Blob.Store`. Uses `StoreRef` (not `Arc`) so the
-    /// raw pointer carries mutable provenance from `heap::alloc`, matching
-    /// Zig's `*Blob.Store` direct-field-write usage in `openFileBlob`.
-    Blob(blob::StoreRef),
-}
-
-pub struct OpenedFileBlob {
-    pub fd: Fd,
-    pub pollable: bool,
-    pub nonblocking: bool,
-    pub file_type: FileType,
-}
-
-impl Default for OpenedFileBlob {
-    fn default() -> Self {
-        Self {
-            fd: Fd::INVALID,
-            pollable: false,
-            nonblocking: true,
-            file_type: FileType::File,
-        }
-    }
-}
-
-// TODO(port): move to <area>_sys
 unsafe extern "C" {
-    pub safe fn open_as_nonblocking_tty(fd: i32, flags: i32) -> i32;
+    #[cfg(not(windows))]
+    pub(crate) safe fn open_as_nonblocking_tty(fd: i32, flags: i32) -> i32;
 }
 
 impl Lazy {
-    pub fn open_file_blob(file: &mut blob::store::File) -> sys::Result<OpenedFileBlob> {
-        let mut this = OpenedFileBlob {
-            fd: Fd::INVALID,
-            ..Default::default()
-        };
-        let mut file_buf = bun_paths::PathBuffer::uninit();
+    pub(crate) fn open_file_blob(file: &mut blob::store::File) -> sys::Result<OpenedFileBlob> {
         #[cfg(unix)]
         let mut is_nonblocking = false;
 
-        let fd: Fd = match &file.pathlike {
+        let opened: sys::File = match &file.pathlike {
             PathOrFileDescriptor::Fd(pl_fd) => {
                 if pl_fd.stdio_tag().is_some() {
                     'brk: {
@@ -166,13 +106,14 @@ impl Lazy {
                             if rc > -1 {
                                 is_nonblocking = true;
                                 file.is_atty = Some(true);
-                                break 'brk Fd::from_native(rc);
+                                break 'brk sys::File::from_fd(Fd::from_native(rc));
                             }
                         }
-                        break 'brk *pl_fd;
+                        // `File` leaves a standard stream open.
+                        break 'brk sys::File::from_fd(*pl_fd);
                     }
                 } else {
-                    let duped = sys::dup_with_flags(*pl_fd, 0);
+                    let duped = sys::dup(*pl_fd);
 
                     let fd: Fd = match duped {
                         Ok(fd) => fd,
@@ -189,54 +130,55 @@ impl Lazy {
                         }
                     }
 
-                    fd.make_lib_uv_owned_for_syscall(sys::Tag::dup, sys::ErrorCase::CloseOnFail)?
+                    sys::File::from_fd(fd)
                 }
             }
             PathOrFileDescriptor::Path(path) => {
-                match sys::open(
-                    bun_paths::resolve_path::z(path.slice(), &mut file_buf),
+                match sys::File::open(
+                    path.slice_z(&mut bun_paths::Path::new()),
                     sys::O::RDONLY | sys::O::NONBLOCK | sys::O::CLOEXEC,
                     0,
                 ) {
-                    Ok(fd) => {
+                    Ok(opened) => {
                         #[cfg(unix)]
                         {
                             is_nonblocking = true;
                         }
-                        fd
+                        opened
                     }
                     Err(err) => {
-                        return Err(err.with_path(path.slice()));
+                        return Err(crate::node::fs::error_for_caller(
+                            [Some(path), None],
+                            err.with_path(path.slice()),
+                        ));
                     }
                 }
             }
         };
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut this = OpenedFileBlob {
+            file: opened,
+            pollable: false,
+            nonblocking: true,
+            #[cfg(not(windows))]
+            file_type: FileType::File,
+        };
 
         #[cfg(unix)]
         {
+            let fd = this.file.fd();
             if file.is_atty.unwrap_or(false)
                 || (fd.stdio_tag().is_some() && sys::isatty(fd))
                 || (matches!(&file.pathlike, PathOrFileDescriptor::Fd(pl_fd)
                         if pl_fd.stdio_tag().is_some() && sys::isatty(*pl_fd)))
             {
-                // var termios = std.mem.zeroes(std.posix.termios);
-                // _ = std.c.tcgetattr(fd.cast(), &termios);
-                // bun.C.cfmakeraw(&termios);
-                // _ = std.c.tcsetattr(fd.cast(), std.posix.TCSA.NOW, &termios);
                 file.is_atty = Some(true);
             }
 
-            let stat: sys::Stat = match sys::fstat(fd) {
-                Ok(result) => result,
-                Err(err) => {
-                    fd.close();
-                    return Err(err);
-                }
-            };
+            let stat = sys::fstat(fd)?;
 
             let mode = stat.st_mode as _;
             if sys::S::ISDIR(mode) {
-                aio::Closer::close(fd, ());
                 return Err(sys::Error::from_code(sys::Errno::EISDIR, sys::Tag::fstat));
             }
 
@@ -244,7 +186,7 @@ impl Lazy {
                 is_nonblocking = false;
             }
 
-            // sys.zig:isPollable — `S.ISFIFO(mode) or S.ISSOCK(mode)`
+            // pollable: `S.ISFIFO(mode) or S.ISSOCK(mode)`
             this.pollable = (sys::S::ISFIFO(mode) || sys::S::ISSOCK(mode))
                 || is_nonblocking
                 || file.is_atty.unwrap_or(false);
@@ -271,140 +213,79 @@ impl Lazy {
             }
         }
 
-        this.fd = fd;
-
         Ok(this)
     }
 }
 
-// `bun.io.BufferedReader.init(@This())` — vtable parent. Maps the Zig
-// `onReadChunk`/`onReaderDone`/`onReaderError`/`loop`/`eventLoop` decls.
-//
-// R-2: every mutated field on `FileReader` is `Cell`/`JsCell`/`UnsafeCell`-
-// backed, so materializing `&FileReader` via `(&*this)` does not assert Unique
-// over any byte the caller may have borrowed (SharedReadWrite root); the
-// inherent impls re-derive any reader access through `reader()`
-// (`UnsafeCell::get`).
-bun_io::impl_buffered_reader_parent! {
-    FileReader for FileReader;
-    has_on_read_chunk = true;
-    on_read_chunk   = |this, chunk, state| (&*this).on_read_chunk(chunk, state);
-    on_reader_done  = |this| (&*this).on_reader_done();
-    on_reader_error = |this, err| (&*this).on_reader_error(err);
-    loop_ = |this| {
-        let ev = (&*this).event_loop.get();
-        // Spec FileReader.zig:163: `this.eventLoop().loop()` → libuv
-        // `uv_loop_t*` on Windows. `.cast()` reconciles the impl-declared
-        // `bun_uws_sys::Loop` nominal with `bun_io::Loop` (= `uv::Loop`).
-        #[cfg(windows)] { ev.uv_loop().cast() }
-        #[cfg(not(windows))] { ev.r#loop() }
-    };
-    event_loop = |this| (&*this).event_loop.get().as_event_loop_ctx();
-}
-
 impl FileReader {
-    /// SharedReadWrite accessor for the embedded `BufferedReader`. See the
-    /// `UnsafeCell` note on the field declaration — this is the single point
-    /// through which all `self.reader` access flows so vtable-callback
-    /// re-entrancy and outer `&mut FileReader` borrows both root at the cell.
-    /// SAFETY: single-threaded; matches Zig `*FileReader` aliasing model.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub fn reader(&self) -> &mut IOReader {
-        // SAFETY: `FileReader` is single-threaded (JS event loop) and every
-        // `self.reader` access flows through this accessor, so the `UnsafeCell`
-        // is the sole SharedReadWrite root — no `&mut IOReader` is held live
-        // across a vtable-callback re-entry point (see field doc comment).
-        unsafe { &mut *self.reader.get() }
+    pub(crate) fn ref_guard(&self) -> RefPtr<Source> {
+        // SAFETY: see `parent()`.
+        unsafe { RefPtr::init_ref(self.parent()) }
     }
 
-    pub fn event_loop(&self) -> EventLoopHandle {
-        self.event_loop.get()
+    pub(crate) fn set_reader_owner(&self) {
+        let owner = Owner::new(PollTag::FileReader, self.parent().cast());
+        // SAFETY: see `parent()`. The reader is a field of `self`.
+        unsafe { self.reader.set_owner(owner) };
     }
 
-    /// Returns the platform's `bun.Async.Loop` (`uv_loop_t*` on Windows,
-    /// `us_loop_t*` on POSIX). See `aio/{posix,windows}_event_loop.rs`.
-    pub fn loop_(&self) -> *mut bun_io::Loop {
-        self.event_loop().native_loop()
+    fn event_loop_ctx(&self) -> bun_io::EventLoopCtx {
+        self.event_loop.get().as_event_loop_ctx()
     }
 
-    // TODO(port): in-place init — `self` is the `context` field of an already-allocated
-    // `Source`; the Zig writes `this.* = FileReader{...}` then reads `parent()`. Note the
-    // Zig struct literal omits `event_loop` (no default) — likely dead code or relies on
-    // a quirk; preserved as-is.
-    // R-2: kept `&mut self` — init-time constructor that runs before any
-    // host-fn could re-enter; `*self =` requires unique access.
-    pub fn setup(&mut self, fd: Fd) {
-        *self = FileReader {
-            reader: UnsafeCell::new(IOReader::init::<FileReader>()),
-            done: Cell::new(false),
-            fd: Cell::new(fd),
-            ..Default::default()
-        };
-
-        // `bun_vm()` returns a raw `*mut VirtualMachine` (never null for a Bun
-        // global); deref to call `event_loop()`.
-        let global = self.parent_global();
-        // `bun_vm()` is the live thread-local VM; `event_loop()` is its
-        // per-thread `jsc::EventLoop`.
-        self.event_loop.set(EventLoopHandle::init(
-            global.bun_vm().as_mut().event_loop().cast::<()>(),
-        ));
+    /// `this` pins the JS wrapper too: a consumer (JS, or a native sink such as HTMLRewriter) can drop the stream's last GC root.
+    pub(crate) fn read(this: &RefPtr<Source>, event: Option<IoEvent>) {
+        let this = &this.context;
+        let result = this
+            .reader
+            .read_chunks(this.event_loop_ctx(), event, |chunk, state| {
+                this.on_read_chunk(chunk, state)
+            });
+        this.on_read_result(result);
     }
 
-    pub fn on_start(&self) -> streams::Start {
-        self.reader().set_parent(self.as_ctx_ptr().cast());
+    fn on_read_result(&self, result: ReadResult) {
+        match result {
+            ReadResult::Pending => {}
+            ReadResult::Done => self.on_reader_done(),
+            ReadResult::Err(err) => self.on_reader_error(err),
+        }
+    }
+
+    pub(crate) fn on_start(&self) -> streams::Start {
+        self.set_reader_owner();
+        #[cfg(unix)]
         let was_lazy = !matches!(self.lazy.get(), Lazy::None);
+        let mut lazy_file = None;
         let mut pollable = false;
         #[cfg(unix)]
         let mut file_type = FileType::File;
         // R-2: move the `Lazy` out of the cell up-front (it's reset to `None`
-        // on every path through the original `if let` body) so the `StoreRef`
+        // on every path through the original `if let` body) so the `RefPtr<Store>`
         // is owned locally and the cell borrow is released immediately.
         if let Lazy::Blob(store) = self.lazy.replace(Lazy::None) {
-            // `StoreRef::data_mut` encapsulates the raw-pointer deref under the
-            // `StoreRef` liveness invariant (single-threaded JS event loop; we
-            // hold the only mutating handle). Matches Zig's `*Blob.Store`
-            // direct field access.
-            match store.data_mut() {
+            // Single-threaded JS event loop; we hold the only mutating handle.
+            match blob::Store::data_mut(&store) {
                 blob::store::Data::S3(_) | blob::store::Data::Bytes(_) => {
                     panic!("Invalid state in FileReader: expected file ")
                 }
                 blob::store::Data::File(file) => {
-                    // PORT NOTE: reshaped for borrowck — Zig `defer { deref; lazy = none }`
-                    // is hoisted after the match below since both arms fall through.
                     let open_result = Lazy::open_file_blob(file);
-                    // drop the StoreRef (Zig: this.lazy.blob.deref()); `lazy` was already cleared above
+                    // drop the RefPtr<Store>; `lazy` was already cleared above
                     drop(store);
                     match open_result {
-                        Err(err) => {
-                            self.fd.set(Fd::INVALID);
-                            return streams::Start::Err(err);
-                        }
+                        Err(err) => return streams::Start::Err(err),
                         Ok(opened) => {
-                            debug_assert!(opened.fd.is_valid());
-                            self.fd.set(opened.fd);
+                            lazy_file = Some(opened.file);
                             pollable = opened.pollable;
                             #[cfg(unix)]
                             {
                                 file_type = opened.file_type;
                             }
-                            #[cfg(unix)]
-                            {
-                                use bun_io::pipe_reader::PosixFlags;
-                                self.reader()
-                                    .flags
-                                    .set(PosixFlags::NONBLOCKING, opened.nonblocking);
-                                self.reader().flags.set(PosixFlags::POLLABLE, pollable);
-                            }
-                            #[cfg(windows)]
-                            {
-                                use bun_io::pipe_reader::WindowsFlags;
-                                self.reader()
-                                    .flags
-                                    .set(WindowsFlags::NONBLOCKING, opened.nonblocking);
-                                self.reader().flags.set(WindowsFlags::POLLABLE, pollable);
-                            }
+                            self.reader.update_flags(|f| {
+                                f.set(ReaderFlags::NONBLOCKING, opened.nonblocking);
+                                f.set(ReaderFlags::POLLABLE, pollable);
+                            });
                         }
                     }
                 }
@@ -412,96 +293,90 @@ impl FileReader {
         }
 
         {
-            let reader_fd = self.reader().get_fd();
-            if reader_fd != Fd::INVALID && self.fd.get() == Fd::INVALID {
-                self.fd.set(reader_fd);
-            }
-        }
-
-        // `bun_vm()` returns a raw `*mut VirtualMachine` (never null for a Bun
-        // global); deref to call `event_loop()`.
-        {
-            let global = self.parent_global();
+            let global = self.parent_const().global_this();
             // `bun_vm()` is the live thread-local VM; `event_loop()` is its
             // per-thread `jsc::EventLoop`.
-            self.event_loop.set(EventLoopHandle::init(
-                global.bun_vm().as_mut().event_loop().cast::<()>(),
-            ));
+            self.event_loop
+                .set(EventLoopHandle::init(global.bun_vm().event_loop_ptr()));
         }
 
-        if was_lazy {
-            // SAFETY: see `parent()`.
-            unsafe { (*self.parent()).increment_count() };
-            self.waiting_for_on_reader_done.set(true);
+        if let Some(file) = lazy_file {
+            // The across-read ref roots the JS wrapper (`increment_count`
+            // upgrades `this_jsvalue` to Strong) so an event-loop callback
+            // firing with no JS on the stack never lands on a freed box. For a
+            // non-pollable regular file every read is synchronous
+            // (`read_file` → `sys::pread`), so there is no such callback —
+            // holding the Strong there would root an abandoned reader forever
+            // and leak its fd.
+            if pollable {
+                self.io_ref.set(Some(self.ref_guard()));
+            }
+            self.reader.set_limit(self.max_size);
+            let (event_loop, fd) = (self.event_loop_ctx(), file.into());
             let start_result = if let Some(offset) = self.start_offset {
-                self.reader()
-                    .start_file_offset(self.fd.get(), pollable, offset)
+                self.reader
+                    .start_file_offset(event_loop, fd, pollable, offset)
             } else {
-                self.reader().start(self.fd.get(), pollable)
+                self.reader.start(event_loop, fd, pollable)
             };
-            if let Err(e) = start_result {
-                self.waiting_for_on_reader_done.set(false);
-                let parent = self.parent();
-                // SAFETY: see `parent()`; JS finalizer still holds a ref so this cannot free it.
-                let _ = unsafe { Source::decrement_count(parent) };
-                return streams::Start::Err(e);
+            match start_result {
+                Ok(result) => {
+                    #[cfg(windows)]
+                    if !self.reader.has_flag(ReaderFlags::DISK_FILE) {
+                        self.io_ref.set(Some(self.ref_guard()));
+                    }
+                    self.on_read_result(result);
+                }
+                Err(e) => {
+                    self.io_ref.set(None);
+                    return streams::Start::Err(e);
+                }
             }
         } else {
             #[cfg(unix)]
             {
-                use bun_io::pipe_reader::PosixFlags;
                 if !self.started.get()
-                    && self.reader().flags.contains(PosixFlags::POLLABLE)
-                    && !self.reader().is_done()
+                    && self.io_ref.is_none()
+                    && self.reader.has_flag(ReaderFlags::POLLABLE)
+                    && !self.reader.is_done()
                 {
-                    self.waiting_for_on_reader_done.set(true);
-                    // SAFETY: see `parent()`.
-                    unsafe { (*self.parent()).increment_count() };
+                    self.io_ref.set(Some(self.ref_guard()));
+                }
+            }
+            #[cfg(windows)]
+            {
+                // Non-lazy fromPipe path (Bun.spawn stdout/stderr): hold a
+                // ref so the source is not finalized while it is read.
+                if !self.started.get()
+                    && self.io_ref.is_none()
+                    && self.reader.has_source()
+                    && !self.reader.is_done()
+                {
+                    self.io_ref.set(Some(self.ref_guard()));
                 }
             }
         }
 
         #[cfg(unix)]
-        {
-            use bun_io::pipe_reader::PosixFlags;
-            if file_type == FileType::Socket {
-                self.reader().flags.insert(PosixFlags::SOCKET);
-            }
-
-            let r = self.reader();
-            if let Some(poll) = r.handle.get_poll() {
-                // `bun_io::FilePoll` is an opaque vtable wrapper; flag
-                // mutation goes through `set_flag(FilePollFlag)` instead of the
-                // direct `aio::FilePoll.flags.insert(...)` field write in Zig.
-                if file_type == FileType::Socket || r.flags.contains(PosixFlags::SOCKET) {
-                    poll.set_flag(bun_io::FilePollFlag::Socket);
-                } else {
-                    // if it's a TTY, we report it as a fifo
-                    // we want the behavior to be as though it were a blocking pipe.
-                    poll.set_flag(bun_io::FilePollFlag::Fifo);
-                }
-
-                if r.flags.contains(PosixFlags::NONBLOCKING) {
-                    poll.set_flag(bun_io::FilePollFlag::Nonblocking);
-                }
-            }
+        if file_type == FileType::Socket {
+            self.reader.update_flags(|f| f.insert(ReaderFlags::SOCKET));
         }
 
         self.started.set(true);
 
-        if self.reader().is_done() {
+        if self.reader.is_done() {
             self.consume_reader_buffer();
             if !self.buffered.get().is_empty() {
-                return streams::Start::OwnedAndDone(Vec::<u8>::move_from_list(
-                    self.buffered.replace(Vec::new()),
-                ));
+                return streams::Start::OwnedAndDone(self.buffered.replace(Vec::new()));
             }
         } else {
             #[cfg(unix)]
             {
-                use bun_io::pipe_reader::PosixFlags;
-                if !was_lazy && self.reader().flags.contains(PosixFlags::POLLABLE) {
-                    self.reader().read();
+                if !was_lazy && self.reader.has_flag(ReaderFlags::POLLABLE) {
+                    // A from_pipe() reader may arrive with IS_PAUSED set (lazy
+                    // subprocess stdio); clear it so read() does not no-op.
+                    self.on_read_result(self.reader.unpause());
+                    Self::read(&self.ref_guard(), None);
                 }
             }
         }
@@ -509,309 +384,411 @@ impl FileReader {
         streams::Start::Ready
     }
 
-    /// Safe accessor for the parent `NewSource.global_this` back-reference.
-    ///
-    /// One unsafe (`from_field_ptr` raw-place projection of a `Copy` field —
-    /// no `&Source` is materialized so no aliasing with `&self`); callers
-    /// then `Deref` the returned `BackRef` with no unsafe.
-    #[inline]
-    fn parent_global(&self) -> bun_ptr::BackRef<jsc::JSGlobalObject> {
-        // SAFETY: see `parent()` — `self` is the `context` field of a live
-        // heap-allocated `Source`. Reading the `Copy` `global_this` via
-        // `(*ptr).field` is a raw-place read, not a `&Source` borrow.
-        unsafe { (*self.parent()).global_this }.expect("NewSource.global_this set before use")
+    /// Lazily start the reader for a native-sink hookup. Bun's file-backed
+    /// streams defer `start()` to the first JS `pull()`, so the hookup site
+    /// must drive it itself. Returns `None` if the reader was already started
+    /// (or nothing to do); otherwise the `on_start` result the caller must
+    /// handle (`Err` / `OwnedAndDone`).
+    pub(crate) fn start_for_sink(&self, global: &jsc::JSGlobalObject) -> Option<streams::Start> {
+        if self.started.get() {
+            return None;
+        }
+        self.parent_const().global_this.set(Some(global.into()));
+        match self.on_start() {
+            streams::Start::Ready | streams::Start::Empty | streams::Start::ChunkSize(_) => None,
+            other => Some(other),
+        }
     }
 
-    pub fn on_cancel(&self) {
+    /// Drop the native sink and end the stream locked to it: errored with the reader's `err`, else closed.
+    fn detach_sink(&self, err: Option<&streams::StreamError>) {
+        self.sink_paused.set(false);
+        if self.sink.replace(SinkHandle::None).is_some() {
+            self.parent_const().end_locked_stream(err);
+        }
+    }
+
+    /// Detach the native sink without running the cancel path. Called by the
+    /// sink's `SourceHandle::close` when the sink closes first.
+    pub(crate) fn unpipe_without_deref(&self) {
+        self.detach_sink(None);
+    }
+
+    /// Sink's drain ack: unpause, push any buffered bytes, then resume reading.
+    pub(crate) fn pull_into_sink(&self) {
+        if !self.sink_paused.replace(false) {
+            return;
+        }
+        let sink = *self.sink.get();
+        if sink.is_none() {
+            return;
+        }
+        let reader_done = self.reader_finished();
+        let buffered = self.drain();
+        if !buffered.is_empty() {
+            let chunk = if reader_done {
+                streams::Result::OwnedAndDone(buffered)
+            } else {
+                streams::Result::Owned(buffered)
+            };
+            match sink.write(&chunk) {
+                streams::Writable::Backpressure(_) => {
+                    self.sink_paused.set(true);
+                    self.reader.pause();
+                    return;
+                }
+                streams::Writable::Err(e) => {
+                    self.detach_sink(None);
+                    sink.end(Some(streams::StreamError::Error(e)));
+                    return;
+                }
+                streams::Writable::Done => {
+                    self.detach_sink(None);
+                    sink.end(None);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if reader_done || self.done.get() {
+            // A read error from before the sink was attached ends it here.
+            let err = self
+                .read_error
+                .replace(None)
+                .map(streams::StreamError::Error);
+            self.detach_sink(err.as_ref());
+            sink.end(err);
+            return;
+        }
+        if !self.reader.has_pending_read() {
+            let this = self.ref_guard();
+            self.on_read_result(self.reader.unpause());
+            Self::read(&this, None);
+        }
+    }
+
+    /// The JS stream was errored with `reason`. A native reader that waits now fails with it.
+    pub(crate) fn error_native_consumer(&self, reason: jsc::JSValue) {
+        let _pin = self.ref_guard();
+        let global = &*self.parent_const().global_this();
+        let err = streams::StreamError::JSValue(jsc::strong::Optional::create(reason, global));
+        let sink = *self.sink.get();
+        if sink.is_some() {
+            self.detach_sink(Some(&err));
+            sink.end(Some(err));
+        } else {
+            self.pending.run(streams::Result::Err(err));
+        }
+    }
+
+    pub(crate) fn on_cancel(&self) {
+        // A sink still wired here must fail, not see an EOF and commit a truncated body.
+        let sink = *self.sink.get();
+        self.unpipe_without_deref();
+        if sink.is_some() {
+            sink.end(Some(streams::StreamError::AbortReason(
+                jsc::CommonAbortReason::UserAbort,
+            )));
+        }
         if self.done.get() {
             return;
         }
         self.done.set(true);
-        self.reader().update_ref(false);
-        if !self.reader().is_done() {
-            self.reader().close();
+        // Nothing is read into the buffer of a pull that was waiting.
+        self.pending_value
+            .with_mut(|p| p.clear_without_deallocation());
+        self.reader.update_ref(false);
+        if !self.reader.is_done() {
+            self.on_read_result(self.reader.close());
         }
     }
 
-    // NOTE: not `impl Drop` — FileReader is embedded as `Source.context` and this is
-    // invoked from the Source's JS finalizer path via `SourceContext::deinit_fn`.
-    // Not `pub`: reached only via the `SourceContext` trait impl below.
-    //
-    // Only side-effect teardown lives here. Owned fields (buffered: Vec, reader:
-    // BufferedReader, pending_value: Strong, lazy: Arc) drop when the caller
-    // (`NewSource::decrement_count`) reclaims the `Box<Source>` *after* this
-    // returns. Freeing the parent here (Zig: `this.parent().deinit()`) would
-    // deallocate the storage backing `&self` while the borrow is still live
-    // — a dangling-reference UAF — so ownership release stays with the caller.
-    fn deinit(&self) {
-        self.reader().update_ref(false);
-    }
-
-    fn finalize_detach(&self) -> bool {
-        debug_assert!(!(self.done.get() && self.waiting_for_on_reader_done.get()));
-        if self.done.get() || !self.waiting_for_on_reader_done.get() {
-            return false;
-        }
-        self.waiting_for_on_reader_done.set(false);
-        self.done.set(true);
-        true
-    }
-
-    #[inline]
-    fn reader_is_pollable(&self) -> bool {
-        #[cfg(unix)]
-        {
-            self.reader()
-                .flags
-                .contains(bun_io::pipe_reader::PosixFlags::POLLABLE)
-        }
-        #[cfg(windows)]
-        {
-            self.reader()
-                .flags
-                .contains(bun_io::pipe_reader::WindowsFlags::POLLABLE)
-        }
-    }
-
-    pub fn on_read_chunk(&self, init_buf: &[u8], state: ReadState) -> bool {
-        let mut buf = init_buf;
+    fn on_read_chunk(&self, chunk: Chunk<'_>, state: ReadState) -> bool {
         bun_core::scoped_log!(
             FileReader,
-            "onReadChunk() = {} ({}) - read_inside_on_pull: {}",
-            buf.len(),
-            read_state_tag(state),
-            <&'static str>::from(self.read_inside_on_pull.get())
+            "onReadChunk() = {} ({})",
+            chunk.len(),
+            read_state_tag(state)
         );
 
         if self.done.get() {
-            self.reader().close();
+            self.on_read_result(self.reader.close());
             return false;
         }
-        let mut close = false;
-        // PORT NOTE: Zig `defer if (close) this.reader.close();` — handled at each return
-        // site below via `close_if_needed`. Reshaped for borrowck (scopeguard would alias &mut self).
-        macro_rules! close_if_needed {
-            () => {
-                if close {
-                    self.reader().close();
-                }
-            };
-        }
-        let mut has_more = state != ReadState::Eof;
+        let has_more = state != ReadState::Eof;
 
-        if !buf.is_empty() {
-            if let Some(max_size) = self.max_size {
-                let total_readed = self.total_readed.get();
-                if total_readed >= max_size {
+        let sink = *self.sink.get();
+        if sink.is_some() {
+            self.write_chunk_to_sink(sink, &chunk, has_more)
+        } else if self.pending.is_pending() {
+            // Pipes may return 0-byte reads short of EOF; keep reading.
+            if chunk.is_empty() && state == ReadState::Drained {
+                true
+            } else {
+                self.resolve_pending_read(chunk, has_more)
+            }
+        } else {
+            if self.buffered.get().is_empty() && chunk.is_owned() {
+                self.buffered.set(chunk.take());
+            } else {
+                self.buffered.with_mut(|b| b.extend_from_slice(&chunk));
+            }
+            // No JS read is waiting; stop at the highwater mark and let onPull restart. `started` gates it: a non-lazy `Bun.spawn` pipe is already reading before any consumer attaches, and throttling then deadlocks a child alternating stdout/stderr writes.
+            let keep_going = !self.started.get()
+                || (self.flowing.get() && self.buffered.get().len() < self.highwater_mark);
+            // `false` only ends this read loop; `pause()` stops the reader and releases its hold on the event loop until `on_pull`.
+            if !keep_going {
+                self.reader.pause();
+            }
+            keep_going
+        }
+    }
+
+    fn write_chunk_to_sink(&self, sink: SinkHandle, chunk: &[u8], has_more: bool) -> bool {
+        if !chunk.is_empty() {
+            let wrote = sink.write(&if has_more {
+                streams::Result::Temporary(chunk)
+            } else {
+                streams::Result::TemporaryAndDone(chunk)
+            });
+            match wrote {
+                streams::Writable::Backpressure(_) => {
+                    // Returning `false` ends a synchronous read loop; an event-driven reader (pollable fds) has to be paused or its next completion piles into the sink. `pull_into_sink` unpauses.
+                    self.sink_paused.set(true);
+                    self.reader.pause();
                     return false;
                 }
-                let len = (max_size - total_readed).min(buf.len());
-                if buf.len() > len {
-                    buf = &buf[0..len];
+                streams::Writable::Err(e) => {
+                    self.detach_sink(None);
+                    sink.end(Some(streams::StreamError::Error(e)));
+                    return false;
                 }
-                self.total_readed.set(total_readed + len);
-
-                if buf.is_empty() {
-                    close = true;
-                    has_more = false;
+                streams::Writable::Done => {
+                    self.detach_sink(None);
+                    sink.end(None);
+                    return false;
                 }
+                _ => {}
             }
         }
+        if !has_more && self.sink.get().is_some() {
+            self.detach_sink(None);
+            sink.end(None);
+        }
+        has_more
+    }
 
-        // Kept as a RAW `*mut Vec<u8>` for the lifetime of this fn — never bound to a
-        // long-lived `&mut Vec<u8>`. `reader_buffer` points inside `self.reader` while
-        // we still hold `&self` and mutate `self.buffered`/`self.pending` etc.
-        // interleaved with reads/clears of `*reader_buffer`. Holding a `&mut Vec` here
-        // would be the aliased-&mut forbidden pattern (PORTING.md §Forbidden patterns).
-        // Spec FileReader.zig:337 `const reader_buffer = this.reader.buffer();` is a Zig
-        // raw `*std.ArrayList(u8)` with no aliasing rules; we mirror that with a raw ptr
-        // and deref only at the exact use sites below.
-        let reader_buffer: *mut Vec<u8> = self.reader().buffer();
-
-        if !self.read_inside_on_pull.get().is_none() {
-            // R-2: `with_mut` projects `&mut ReadDuringJSOnPullResult` from
-            // `&self`; `self.buffered` is a disjoint `JsCell` so nested access
-            // inside the closure is sound.
-            self.read_inside_on_pull.with_mut(|riop| match riop {
-                ReadDuringJSOnPullResult::Js(in_progress) => {
-                    if in_progress.len() >= buf.len() && !has_more {
-                        in_progress[0..buf.len()].copy_from_slice(buf);
-                        let remaining: *mut [u8] = &raw mut in_progress[buf.len()..];
-                        // SAFETY: lifetime laundering matches the field's TODO(port) note.
-                        let remaining = unsafe { &mut *remaining };
-                        *riop = ReadDuringJSOnPullResult::Js(remaining);
-                    } else if !in_progress.is_empty() && !has_more {
-                        // `buf` outlives the `on_pull` call that consumes this
-                        // variant; holder-lifetime, encoded as `RawSlice<u8>`.
-                        *riop = ReadDuringJSOnPullResult::Temporary(bun_ptr::RawSlice::new(buf));
-                    } else if has_more && !is_slice_in_vec_capacity(buf, self.buffered.get()) {
-                        self.buffered.with_mut(|b| b.extend_from_slice(buf));
-                        *riop = ReadDuringJSOnPullResult::UseBuffered(buf.len());
-                    }
-                }
-                ReadDuringJSOnPullResult::UseBuffered(original) => {
-                    let original = *original;
-                    self.buffered.with_mut(|b| b.extend_from_slice(buf));
-                    *riop = ReadDuringJSOnPullResult::UseBuffered(buf.len() + original);
-                }
-                ReadDuringJSOnPullResult::None => unreachable!(),
-                _ => panic!("Invalid state"),
-            });
-        } else if self.pending.get().state == streams::PendingState::Pending {
-            // Certain readers (such as pipes) may return 0-byte reads even when
-            // not at EOF. Consequently, we need to check whether the reader is
-            // actually done or not.
-            if buf.is_empty() && state == ReadState::Drained {
-                // If the reader is not done, we still want to keep reading.
-                close_if_needed!();
-                return true;
-            }
-
-            // PORT NOTE: reshaped for borrowck — Zig `defer { clear; run() }` becomes a
-            // labeled block computing `ret`, then cleanup + run + return.
-            let ret: bool = 'pending: {
-                let global = self.parent_global();
-                let mut pending_array_buffer = self
-                    .pending_value
-                    .get()
-                    .get()
-                    .and_then(|view| view.as_array_buffer(&global))
-                    .unwrap_or_default();
-                let pending_buf = pending_array_buffer.slice_mut();
-                if buf.is_empty() {
-                    if self.buffered.get().is_empty() {
-                        self.buffered.set(Vec::new()); // clearAndFree
-                        // SAFETY: see `reader_buffer` decl — tight deref, no &mut held across.
-                        self.buffered.set(unsafe { mem::take(&mut *reader_buffer) }); // moveToUnmanaged
-                    }
-
-                    // PORT NOTE: nested `defer buffer.clearAndFree` folded into the arms.
-                    let buffer = self.buffered.replace(Vec::new());
-                    if !buffer.is_empty() {
-                        if pending_buf.len() >= buffer.len() {
-                            pending_buf[0..buffer.len()].copy_from_slice(&buffer);
-                            self.pending.with_mut(|p| {
-                                p.result = streams::Result::IntoArrayAndDone(streams::IntoArray {
-                                    value: self.pending_value.get().get().unwrap_or(JSValue::ZERO),
-                                    len: buffer.len() as u64, // @truncate
-                                })
-                            });
-                            drop(buffer); // clearAndFree
-                        } else {
-                            self.pending.with_mut(|p| {
-                                p.result =
-                                    streams::Result::OwnedAndDone(Vec::<u8>::move_from_list(buffer))
-                            });
-                        }
-                    } else {
-                        self.pending.with_mut(|p| p.result = streams::Result::Done);
-                    }
-                    break 'pending false;
-                }
-
-                let was_done = self.reader().is_done();
-
-                if pending_buf.len() >= buf.len() {
-                    pending_buf[0..buf.len()].copy_from_slice(buf);
-                    // SAFETY: see `reader_buffer` decl.
-                    unsafe { (*reader_buffer).clear() };
-                    self.buffered.with_mut(|b| b.clear());
-
-                    let into_array = streams::IntoArray {
-                        value: self.pending_value.get().get().unwrap_or(JSValue::ZERO),
-                        len: buf.len() as u64, // @truncate
-                    };
-
-                    self.pending.with_mut(|p| {
-                        p.result = if was_done {
-                            streams::Result::IntoArrayAndDone(into_array)
-                        } else {
-                            streams::Result::IntoArray(into_array)
-                        }
-                    });
-                    break 'pending !was_done;
-                }
-
-                // SAFETY: see `reader_buffer` decl — tight deref.
-                if is_slice_in_vec_capacity(buf, unsafe { &*reader_buffer }) {
-                    if self.reader().is_done() {
-                        // SAFETY: see `reader_buffer` decl.
-                        debug_assert_eq!(buf.as_ptr(), unsafe { (*reader_buffer).as_ptr() });
-                        // SAFETY: see `reader_buffer` decl — tight deref, no `&mut` held across.
-                        let mut buffer = unsafe { mem::take(&mut *reader_buffer) };
-                        buffer.truncate(buf.len()); // shrinkRetainingCapacity
-                        self.pending.with_mut(|p| {
-                            p.result =
-                                streams::Result::OwnedAndDone(Vec::<u8>::move_from_list(buffer))
-                        });
-                    } else {
-                        // SAFETY: see `reader_buffer` decl.
-                        unsafe { (*reader_buffer).clear() };
-                        self.pending.with_mut(|p| {
-                            p.result = streams::Result::Temporary(bun_ptr::RawSlice::new(buf))
-                        });
-                    }
-                    break 'pending !was_done;
-                }
-
-                if !is_slice_in_vec_capacity(buf, self.buffered.get()) {
-                    self.pending.with_mut(|p| {
-                        p.result = if self.reader().is_done() {
-                            streams::Result::TemporaryAndDone(bun_ptr::RawSlice::new(buf))
-                        } else {
-                            streams::Result::Temporary(bun_ptr::RawSlice::new(buf))
-                        }
-                    });
-                    break 'pending !was_done;
-                }
-
-                debug_assert_eq!(buf.as_ptr(), self.buffered.get().as_ptr());
-                let mut buffered = self.buffered.replace(Vec::new());
-                buffered.truncate(buf.len()); // shrinkRetainingCapacity
-
-                self.pending.with_mut(|p| {
-                    p.result = if self.reader().is_done() {
-                        streams::Result::OwnedAndDone(Vec::<u8>::move_from_list(buffered))
-                    } else {
-                        streams::Result::Owned(Vec::<u8>::move_from_list(buffered))
-                    }
-                });
-                break 'pending !was_done;
+    /// Settles the parked JS read with `chunk` (invariant: a parked read means `buffered` was already drained into it).
+    fn resolve_pending_read(&self, chunk: Chunk<'_>, has_more: bool) -> bool {
+        let was_done = self.reader.is_done();
+        let global = &*self.parent_const().global_this();
+        let mut pending_array_buffer = self
+            .pending_value
+            .get()
+            .get()
+            .and_then(|view| view.as_array_buffer(global))
+            .unwrap_or_default();
+        let pending_buf = pending_array_buffer.slice_mut();
+        let (result, ret) = if chunk.is_empty() {
+            let buffered = self.buffered.replace(Vec::new());
+            let result = if buffered.is_empty() {
+                streams::Result::Done
+            } else if pending_buf.len() >= buffered.len() {
+                pending_buf[..buffered.len()].copy_from_slice(&buffered);
+                streams::Result::IntoArrayAndDone(streams::IntoArray {
+                    value: self.pending_value.get().get().unwrap_or_default(),
+                    len: buffered.len() as u64,
+                })
+            } else {
+                streams::Result::OwnedAndDone(buffered)
             };
+            (result, false)
+        } else {
+            let result = if pending_buf.len() >= chunk.len() {
+                pending_buf[..chunk.len()].copy_from_slice(&chunk);
+                let into = streams::IntoArray {
+                    value: self.pending_value.get().get().unwrap_or_default(),
+                    len: chunk.len() as u64,
+                };
+                if was_done {
+                    streams::Result::IntoArrayAndDone(into)
+                } else {
+                    streams::Result::IntoArray(into)
+                }
+            } else if chunk.is_owned() || !has_more {
+                let owned = chunk.take();
+                if was_done {
+                    streams::Result::OwnedAndDone(owned)
+                } else {
+                    streams::Result::Owned(owned)
+                }
+            } else {
+                streams::Result::Temporary(&chunk)
+            };
+            (result, !was_done)
+        };
+        self.pending_value
+            .with_mut(|p| p.clear_without_deallocation());
+        self.pending.run(result);
+        // Re-entrant cancel or a nested pull that read to EOF closed the reader; tell the io caller to stop so it does not re-read the captured fd.
+        ret && !self.done.get() && !self.reader.is_done()
+    }
 
-            self.pending_value
-                .with_mut(|p| p.clear_without_deallocation());
-            self.pending_view.set(&mut []);
-            self.pending.with_mut(|p| p.run());
-            close_if_needed!();
-            return ret;
-        } else if !is_slice_in_vec_capacity(buf, self.buffered.get()) {
-            self.buffered.with_mut(|b| b.extend_from_slice(buf));
-            // SAFETY: see `reader_buffer` decl.
-            if is_slice_in_vec_capacity(buf, unsafe { &*reader_buffer }) {
-                // SAFETY: see `reader_buffer` decl.
-                unsafe { (*reader_buffer).clear() };
-            }
+    pub(crate) fn drain(&self) -> Vec<u8> {
+        if !self.buffered.get().is_empty() {
+            return self.buffered.replace(Vec::new());
         }
 
-        // For pipes, we have to keep pulling or the other process will block.
-        // SAFETY: see `reader_buffer` decl.
-        let reader_buffer_len = unsafe { (*reader_buffer).len() };
-        let ret = !matches!(
-            self.read_inside_on_pull.get(),
-            ReadDuringJSOnPullResult::Temporary(_)
-        ) && !(self.buffered.get().len() + reader_buffer_len >= self.highwater_mark
-            && !self.reader_is_pollable());
-        close_if_needed!();
-        ret
+        if self.reader.has_pending_read() {
+            return Vec::<u8>::default();
+        }
+
+        self.reader.take_buffer()
     }
 
-    fn is_pulling(&self) -> bool {
-        !self.read_inside_on_pull.get().is_none()
+    fn consume_reader_buffer(&self) {
+        if self.buffered.get().capacity() == 0 {
+            self.buffered.set(self.reader.take_buffer());
+        }
     }
 
-    pub fn on_pull(&self, buffer: &'static mut [u8], array: JSValue) -> streams::Result {
-        // TODO(port): lifetime — `buffer` borrows a JS typed array kept alive by `array`.
+    fn on_reader_done(&self) {
+        bun_core::scoped_log!(FileReader, "onReaderDone()");
+        // `pending.run()` and `on_close()` can run user JS, and the `self.buffered` /
+        // `io_ref` reads below must not land on a freed box.
+        let _pin = self.ref_guard();
+        let sink = *self.sink.get();
+        if sink.is_some() {
+            self.consume_reader_buffer();
+            if !self.sink_paused.get() {
+                self.detach_sink(None);
+                let buffered = self.buffered.replace(Vec::new());
+                if !buffered.is_empty() {
+                    let _ = sink.write(&streams::Result::OwnedAndDone(buffered));
+                }
+                sink.end(None);
+            }
+        } else {
+            self.consume_reader_buffer();
+            if self.pending.is_pending() {
+                let buffered = self.buffered.replace(Vec::new());
+                self.pending.run(if buffered.is_empty() {
+                    streams::Result::Done
+                } else {
+                    streams::Result::OwnedAndDone(buffered)
+                });
+            }
+            // Don't handle buffered data here - it will be returned on the next onPull
+            // This ensures proper ordering of chunks
+        }
+
+        // Only close the stream if there's no buffered data left to deliver
+        if self.buffered.get().is_empty() {
+            self.parent_const().on_close();
+        }
+        self.io_ref.set(None);
+    }
+
+    fn on_reader_error(&self, err: sys::Error) {
+        self.consume_reader_buffer();
+        if self.buffered.get().capacity() > 0 && self.buffered.get().is_empty() {
+            self.buffered.set(Vec::new());
+        }
+
+        // `sink.end()` and `pending.run()` run user JS, which can reach on_reader_done
+        // and drop the across-read ref before the read of it below.
+        let _pin = self.ref_guard();
+
+        let sink = *self.sink.get();
+        if sink.is_some() {
+            let err = streams::StreamError::Error(err);
+            self.detach_sink(Some(&err));
+            sink.end(Some(err));
+        } else if self.pending.is_pending() {
+            self.pending
+                .run(streams::Result::Err(streams::StreamError::Error(err)));
+        } else {
+            // `pending.run()` would no-op and the pull promise would never settle.
+            self.read_error.set(Some(err));
+        }
+
+        if !self.done.get() {
+            self.io_ref.set(None);
+        }
+        self.close_after_error();
+    }
+
+    /// An errored stream is never cancelled, so release the poll and the fd here.
+    fn close_after_error(&self) {
+        if self.done.get() {
+            return;
+        }
+        self.done.set(true);
+        self.reader.update_ref(false);
+        self.reader.deinit();
+    }
+
+    /// Done, with no stored read error left for one more pull to return.
+    fn reader_finished(&self) -> bool {
+        self.reader.is_done() && self.read_error.get().is_none()
+    }
+
+    /// The stored read error, or a clean end.
+    fn end_of_reader(&self) -> streams::Result<'static> {
+        match self.read_error.replace(None) {
+            Some(err) => streams::Result::Err(streams::StreamError::Error(err)),
+            None => streams::Result::Done,
+        }
+    }
+
+    pub(crate) fn set_flowing(&self, flag: bool) {
+        bun_core::scoped_log!(
+            FileReader,
+            "setFlowing({}) was={}",
+            flag,
+            self.flowing.get()
+        );
+
+        // Before `on_start` the reader has no parent to hand a read to, and nothing to pause.
+        if !self.started.get() || self.flowing.get() == flag {
+            return;
+        }
+
+        self.flowing.set(flag);
+
+        if flag {
+            self.on_read_result(self.reader.unpause());
+            if !self.reader.is_done() && !self.reader.has_pending_read() {
+                // Kick off a new read if needed
+                Self::read(&self.ref_guard(), None);
+            }
+        } else {
+            self.reader.pause();
+        }
+    }
+}
+
+pub(crate) type Source = readable_stream::NewSource<FileReader>;
+
+/// A reader was attached to the stream: undo the pause that the last consumer left behind.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__FileReader__resume(source: &Source) {
+    source.context.set_flowing(true);
+}
+
+// SAFETY: `FileReader` is always the `context` field of a heap-allocated
+// `Source`. `parent` is the `raw` arm for releasing a ref, which can free it.
+bun_core::impl_field_parent! { FileReader => Source.context; pub fn raw parent; pub fn shared parent_const; }
+
+impl readable_stream::SourceContext for FileReader {
+    crate::source_context_codegen!(js_FileInternalReadableStreamSource);
+
+    fn on_start(&self) -> streams::Start {
+        Self::on_start(self)
+    }
+
+    fn on_pull(&self, buffer: &mut [u8], array: JSValue) -> streams::Result<'_> {
+        // `buffer` borrows a JS typed array kept alive by `array`.
         array.ensure_still_alive();
         let _keep = EnsureStillAlive(array);
         let drained = self.drain();
@@ -821,7 +798,6 @@ impl FileReader {
 
             self.pending_value
                 .with_mut(|p| p.clear_without_deallocation());
-            self.pending_view.set(&mut []);
 
             if buffer.len() >= drained.len() as usize {
                 let drained_len = drained.len();
@@ -831,7 +807,7 @@ impl FileReader {
                 // `drained` here — freeing `self.buffered` would be a no-op.
                 drop(drained);
 
-                if self.reader().is_done() {
+                if self.reader_finished() {
                     return streams::Result::IntoArrayAndDone(streams::IntoArray {
                         value: array,
                         len: drained_len as u64,
@@ -844,303 +820,98 @@ impl FileReader {
                 }
             }
 
-            if self.reader().is_done() {
+            if self.reader_finished() {
                 return streams::Result::OwnedAndDone(drained);
             } else {
                 return streams::Result::Owned(drained);
             }
         }
 
-        if self.reader().is_done() {
-            return streams::Result::Done;
+        // A stored error also ends a reader that never started (`from_bytes_then_error`).
+        if self.reader.is_done() || self.read_error.get().is_some() {
+            return self.end_of_reader();
         }
 
-        if !self.reader().has_pending_read() {
-            // If not flowing (paused), don't initiate new reads
-            if !self.flowing.get() {
-                bun_core::scoped_log!(
-                    FileReader,
-                    "onPull({}) = pending (not flowing)",
-                    buffer.len()
-                );
-                let global = self.parent_global();
-                self.pending_value.with_mut(|p| p.set(&global, array));
-                self.pending_view.set(buffer);
-                return streams::Result::Pending(self.pending.as_ptr());
+        if !self.reader.has_pending_read() && self.flowing.get() {
+            // A consumer is pulling again: undo the highwater pause from `on_read_chunk`.
+            self.on_read_result(self.reader.unpause());
+            let (amount_read, state, result) = self.reader.read_into(self.event_loop_ctx(), buffer);
+            self.on_read_result(result);
+            bun_core::scoped_log!(FileReader, "onPull({}) = {}", buffer.len(), amount_read);
+            let done = state == ReadState::Eof || self.reader_finished();
+            if amount_read > 0 {
+                let into = streams::IntoArray {
+                    value: array,
+                    len: amount_read as u64,
+                };
+                return if done {
+                    streams::Result::IntoArrayAndDone(into)
+                } else {
+                    streams::Result::IntoArray(into)
+                };
             }
-
-            let buffer_len = buffer.len();
-            self.read_inside_on_pull
-                .set(ReadDuringJSOnPullResult::Js(buffer));
-            self.reader().read();
-
-            // PORT NOTE: Zig `defer this.read_inside_on_pull = .none` — replaced via
-            // replace so the field is reset before matching, covering all return paths.
-            let pulled = self
-                .read_inside_on_pull
-                .replace(ReadDuringJSOnPullResult::None);
-            match pulled {
-                ReadDuringJSOnPullResult::Js(remaining_buf) => {
-                    let amount_read = buffer_len - remaining_buf.len();
-
-                    bun_core::scoped_log!(FileReader, "onPull({}) = {}", buffer_len, amount_read);
-
-                    if amount_read > 0 {
-                        if self.reader().is_done() {
-                            return streams::Result::IntoArrayAndDone(streams::IntoArray {
-                                value: array,
-                                len: amount_read as u64, // @truncate
-                            });
-                        }
-
-                        return streams::Result::IntoArray(streams::IntoArray {
-                            value: array,
-                            len: amount_read as u64, // @truncate
-                        });
-                    }
-
-                    if self.reader().is_done() {
-                        return streams::Result::Done;
-                    }
-                    // PORT NOTE: fallthrough — but `buffer` was moved into read_inside_on_pull.
-                    // Recover it from `remaining_buf` (amount_read == 0 ⇒ same slice).
-                    let global = self.parent_global();
-                    self.pending_value.with_mut(|p| p.set(&global, array));
-                    self.pending_view.set(remaining_buf);
-                    bun_core::scoped_log!(FileReader, "onPull({}) = pending", buffer_len);
-                    return streams::Result::Pending(self.pending.as_ptr());
-                }
-                ReadDuringJSOnPullResult::Temporary(buf) => {
-                    bun_core::scoped_log!(FileReader, "onPull({}) = {}", buffer_len, buf.len());
-                    if self.reader().is_done() {
-                        return streams::Result::TemporaryAndDone(buf);
-                    }
-
-                    return streams::Result::Temporary(buf);
-                }
-                ReadDuringJSOnPullResult::UseBuffered(_) => {
-                    bun_core::scoped_log!(
-                        FileReader,
-                        "onPull({}) = {}",
-                        buffer_len,
-                        self.buffered.get().len()
-                    );
-                    let buffered = self.buffered.replace(Vec::new());
-                    if self.reader().is_done() {
-                        return streams::Result::OwnedAndDone(Vec::<u8>::move_from_list(buffered));
-                    }
-                    return streams::Result::Owned(Vec::<u8>::move_from_list(buffered));
-                }
-                _ => {
-                    // Spec FileReader.zig:544 `else => {}` falls through to set
-                    // `pending_view = buffer`. The only variants reaching this arm
-                    // are `None` (impossible — we just stored `Js(buffer)` above and
-                    // `on_read_chunk` never sets `None`) and `AmountRead` (never
-                    // produced by `on_read_chunk`). Unreachable in the current state
-                    // machine; if that invariant ever changes, the buffer slice must
-                    // be recovered from a captured raw ptr+len before the move.
-                    unreachable!(
-                        "on_read_chunk never yields None/AmountRead while read_inside_on_pull == Js"
-                    );
-                }
+            if done || self.reader.is_done() {
+                return self.end_of_reader();
             }
         }
 
         let buffer_len = buffer.len();
-        let global = self.parent_global();
-        self.pending_value.with_mut(|p| p.set(&global, array));
-        self.pending_view.set(buffer);
+        let global = &*self.parent_const().global_this();
+        self.pending_value.with_mut(|p| p.set(global, array));
+        #[cfg(windows)]
+        if self.flowing.get() {
+            self.on_read_result(self.reader.unpause());
+        }
 
         bun_core::scoped_log!(FileReader, "onPull({}) = pending", buffer_len);
 
-        streams::Result::Pending(self.pending.as_ptr())
+        streams::Result::Pending(&self.pending)
     }
 
-    pub fn drain(&self) -> Vec<u8> {
-        if !self.buffered.get().is_empty() {
-            let out = Vec::<u8>::move_from_list(self.buffered.replace(Vec::new()));
-            if cfg!(debug_assertions) {
-                debug_assert!(self.reader().buffer().as_ptr() != out.as_ptr());
-            }
-            return out;
-        }
-
-        if self.reader().has_pending_read() {
-            return Vec::<u8>::default();
-        }
-
-        Vec::<u8>::move_from_list(mem::take(self.reader().buffer()))
+    fn on_cancel(&self) {
+        Self::on_cancel(self);
     }
 
-    pub fn set_ref_or_unref(&self, enable: bool) {
+    fn deinit_fn(&self) {
+        self.reader.update_ref(false);
+    }
+
+    fn wrapper_finalized(&self) {
+        debug_assert!(!(self.done.get() && self.io_ref.is_some()));
+        if self.done.get() || self.io_ref.is_none() {
+            return;
+        }
+        self.done.set(true);
+        self.io_ref.set(None);
+    }
+
+    fn set_ref_unref(&self, enable: bool) {
         if self.done.get() {
             return;
         }
-        self.reader().update_ref(enable);
+        self.reader.update_ref(enable);
     }
 
-    fn consume_reader_buffer(&self) {
-        if self.buffered.get().capacity() == 0 {
-            self.buffered.set(mem::take(self.reader().buffer()));
-        }
+    fn drain_internal_buffer(&self) -> Vec<u8> {
+        Self::drain(self)
     }
 
-    pub fn on_reader_done(&self) {
-        bun_core::scoped_log!(FileReader, "onReaderDone()");
-        if !self.is_pulling() {
-            self.consume_reader_buffer();
-            if self.pending.get().state == streams::PendingState::Pending {
-                if !self.buffered.get().is_empty() {
-                    let buffered = self.buffered.replace(Vec::new());
-                    self.pending.with_mut(|p| {
-                        p.result =
-                            streams::Result::OwnedAndDone(Vec::<u8>::move_from_list(buffered))
-                    });
-                } else {
-                    self.pending.with_mut(|p| p.result = streams::Result::Done);
-                }
-                self.buffered.set(Vec::new());
-                self.pending.with_mut(|p| p.run());
-            }
-            // Don't handle buffered data here - it will be returned on the next onPull
-            // This ensures proper ordering of chunks
-        }
-
-        // Only close the stream if there's no buffered data left to deliver
-        if self.buffered.get().is_empty() {
-            // SAFETY: see `parent()`.
-            unsafe { (*self.parent()).on_close() };
-        }
-        if self.waiting_for_on_reader_done.get() {
-            self.waiting_for_on_reader_done.set(false);
-            let parent = self.parent();
-            // SAFETY: `parent` was produced by `Source::new` (`Box::into_raw`).
-            // Tail position — `self` (a field of `*parent`) is not accessed
-            // after this call, which may free the allocation when the refcount
-            // hits zero.
-            let _ = unsafe { Source::decrement_count(parent) };
-        }
-    }
-
-    pub fn on_reader_error(&self, err: sys::Error) {
-        self.consume_reader_buffer();
-        if self.buffered.get().capacity() > 0 && self.buffered.get().is_empty() {
-            self.buffered.set(Vec::new());
-        }
-
-        self.pending.with_mut(|p| {
-            p.result = streams::Result::Err(streams::StreamError::Error(err));
-        });
-        self.pending.with_mut(|p| p.run());
-
-        if self.waiting_for_on_reader_done.get() && !self.done.get() {
-            self.waiting_for_on_reader_done.set(false);
-            let parent = self.parent();
-            // SAFETY: see `parent()`; tail call, `self` is not accessed after.
-            let _ = unsafe { Source::decrement_count(parent) };
-        }
-    }
-
-    pub fn set_raw_mode(&self, _flag: bool) -> sys::Result<()> {
-        #[cfg(not(windows))]
-        {
-            // TODO(port): comptime string concat with Environment.os.displayString()
-            panic!("FileReader.setRawMode must not be called on this platform");
-        }
-        #[cfg(windows)]
-        {
-            self.reader().set_raw_mode(_flag)
-        }
-    }
-
-    pub fn set_flowing(&self, flag: bool) {
-        bun_core::scoped_log!(
-            FileReader,
-            "setFlowing({}) was={}",
-            flag,
-            self.flowing.get()
-        );
-
-        if self.flowing.get() == flag {
-            return;
-        }
-
-        self.flowing.set(flag);
-
-        if flag {
-            self.reader().unpause();
-            if !self.reader().is_done() && !self.reader().has_pending_read() {
-                // Kick off a new read if needed
-                self.reader().read();
-            }
-        } else {
-            self.reader().pause();
-        }
-    }
-
-    pub fn memory_cost(&self) -> usize {
+    fn memory_cost_fn(&self) -> usize {
         // ReadableStreamSource covers @sizeOf(FileReader)
-        self.reader().memory_cost() + self.buffered.get().capacity()
+        self.reader.memory_cost() + self.buffered.get().capacity()
     }
 }
 
-pub type Source = readable_stream::NewSource<FileReader>;
-
-// Intrusive backref: `self` is always the `context` field of a heap-allocated
-// `Source` (Zig `@fieldParentPtr("context", this)`). Returns `*mut Source`
-// (NOT `&mut Source`) because `self` IS the `context` field — materializing
-// `&mut Source` would alias the live `&self` borrow. Callers deref in a tight
-// `unsafe { (*ptr).method() }` scope and never hold `&mut Source` across other
-// `self.*` accesses.
-bun_core::impl_field_parent! { FileReader => Source.context; pub fn raw parent; }
-
-impl readable_stream::SourceContext for FileReader {
-    const NAME: &'static str = "File";
-    const SUPPORTS_REF: bool = true;
-    crate::source_context_codegen!(js_FileInternalReadableStreamSource);
-    // R-2: trait sigs are still `&mut self` (shared with ByteBlobLoader/
-    // ByteStream — separate migration); the inherent impls take `&self`, so
-    // these forward via auto-deref. The `&mut` here is what the codegen shim
-    // currently emits; once `NewSource` is celled the trait flips to `&self`
-    // and these become straight `Self::*(self, ..)` calls.
-    fn on_start(&mut self) -> streams::Start {
-        Self::on_start(self)
+impl Source {
+    pub fn set_flowing(&self, _: &mut JsScope<'_>, flag: JsLocal<'_>) {
+        let flag = flag.to_js();
+        debug_assert!(flag.is_boolean());
+        self.context.set_flowing(flag == JSValue::TRUE);
     }
-    fn on_pull(&mut self, buf: &mut [u8], arr: JSValue) -> streams::Result {
-        // SAFETY: lifetime laundering — `buf` borrows a JS typed array kept alive
-        // by `arr` (see TODO(port) note at top of file).
-        let buf = unsafe { &mut *std::ptr::from_mut::<[u8]>(buf) };
-        Self::on_pull(self, buf, arr)
-    }
-    fn on_cancel(&mut self) {
-        Self::on_cancel(self)
-    }
-    fn deinit_fn(&mut self) {
-        Self::deinit(self)
-    }
-    fn finalize_detach(&mut self) -> bool {
-        Self::finalize_detach(self)
-    }
-    fn set_ref_unref(&mut self, e: bool) {
-        Self::set_ref_or_unref(self, e)
-    }
-    fn drain_internal_buffer(&mut self) -> Vec<u8> {
-        Self::drain(self)
-    }
-    fn memory_cost_fn(&self) -> usize {
-        Self::memory_cost(self)
-    }
-    fn set_raw_mode(&mut self, flag: bool) -> Option<sys::Result<()>> {
-        Some(Self::set_raw_mode(self, flag))
-    }
-    fn set_flowing(&mut self, flag: bool) {
-        Self::set_flowing(self, flag)
-    }
-    // toBufferedValue: null
 }
 
 // Local shim: `bun_io::ReadState` doesn't derive `IntoStaticStr` (upstream crate);
-// mirrors Zig `@tagName(state)` for the scoped log only.
+// used for the scoped log only.
 #[inline]
 fn read_state_tag(state: ReadState) -> &'static str {
     match state {
@@ -1149,18 +920,3 @@ fn read_state_tag(state: ReadState) -> &'static str {
         ReadState::Drained => "drained",
     }
 }
-
-/// Checks whether `slice` lies within `vec`'s allocation (including spare
-/// capacity). Replaces the previous `AllocatedSlice` trait, which materialised
-/// a `&[u8]` over `[len, capacity)` — uninitialised memory — purely to feed
-/// `bun_core::is_slice_in_buffer`. That was UB-adjacent (a `&[u8]` asserts its
-/// bytes are initialised); this helper does the same containment check with
-/// pure address arithmetic and never forms a reference over uninit bytes.
-#[inline]
-fn is_slice_in_vec_capacity(slice: &[u8], vec: &Vec<u8>) -> bool {
-    let slice_start = slice.as_ptr() as usize;
-    let buf_start = vec.as_ptr() as usize;
-    buf_start <= slice_start && (slice_start + slice.len()) <= (buf_start + vec.capacity())
-}
-
-// ported from: src/runtime/webcore/FileReader.zig

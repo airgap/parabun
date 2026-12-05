@@ -1,17 +1,17 @@
+use core::cell::Cell;
 use core::ptr::NonNull;
 
 use crate::host_fn::from_js_host_call_generic;
 use crate::{JSGlobalObject, JSObject, JSValue, JsResult};
-use bun_core as bstr;
 
-/// Comptime config struct in Zig (`JSPropertyIterator.zig:1-7`); ported as a runtime
-/// flag set passed to [`JSPropertyIterator::init`].
+/// Runtime flag set passed to [`JSPropertyIterator::init`].
 ///
-/// `Default` mirrors the Zig field defaults: `own_properties_only = true`,
-/// `observable = true`, `only_non_index_properties = false`.
-// PERF(port): was comptime monomorphization (`fn JSPropertyIterator(comptime options) type`).
-// Demoted to runtime flags because the branches gate per-property work, not a hot inner
-// loop, and the monomorphization fan-out would be 32 instantiations. Profile if hot.
+/// `Default` is `own_properties_only = true`,
+/// `observable = true`, `only_non_index_properties = false`,
+/// `include_symbols = false`.
+// Runtime flags (not const generics) because the branches gate per-property work, not a
+// hot inner loop, and the monomorphization fan-out would be 64 instantiations. Profile
+// if hot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JSPropertyIteratorOptions {
     pub skip_empty_name: bool,
@@ -19,12 +19,15 @@ pub struct JSPropertyIteratorOptions {
     pub own_properties_only: bool,
     pub observable: bool,
     pub only_non_index_properties: bool,
+    /// Also yield Symbol-keyed properties. The yielded name is the symbol's
+    /// description, not a property key, so this is only for callers that
+    /// count or display properties. Off by default, like `Object.keys`.
+    pub include_symbols: bool,
 }
 
 impl JSPropertyIteratorOptions {
-    /// Shorthand matching the Zig spec's most common call-site shape
-    /// `.{ .skip_empty_name = …, .include_value = … }`; the remaining three options
-    /// take the Zig struct defaults.
+    /// Shorthand for the most common call-site shape; the remaining
+    /// options take the [`Default`] values.
     pub const fn new(skip_empty_name: bool, include_value: bool) -> Self {
         Self {
             skip_empty_name,
@@ -32,6 +35,7 @@ impl JSPropertyIteratorOptions {
             own_properties_only: true,
             observable: true,
             only_non_index_properties: false,
+            include_symbols: false,
         }
     }
 }
@@ -45,12 +49,13 @@ impl Default for JSPropertyIteratorOptions {
             own_properties_only: true,
             observable: true,
             only_non_index_properties: false,
+            include_symbols: false,
         }
     }
 }
 
-/// Two-field shorthand of [`JSPropertyIteratorOptions`]; the remaining three options
-/// take the Zig struct defaults via the `From` conversion.
+/// Two-field shorthand of [`JSPropertyIteratorOptions`]; the remaining options
+/// take the default values via the `From` conversion.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PropertyIteratorOptions {
     pub skip_empty_name: bool,
@@ -64,91 +69,48 @@ impl From<PropertyIteratorOptions> for JSPropertyIteratorOptions {
     }
 }
 
-/// Conversion shim so [`JSPropertyIterator::init`]'s `object` argument accepts the
-/// same operand shapes Zig callers use (`*JSObject`, `&JSObject`).
-pub trait IntoIterObject {
-    fn into_iter_object(self) -> *mut JSObject;
-}
-impl IntoIterObject for *mut JSObject {
-    #[inline]
-    fn into_iter_object(self) -> *mut JSObject {
-        self
-    }
-}
-impl IntoIterObject for *const JSObject {
-    #[inline]
-    fn into_iter_object(self) -> *mut JSObject {
-        self.cast_mut()
-    }
-}
-impl IntoIterObject for NonNull<JSObject> {
-    #[inline]
-    fn into_iter_object(self) -> *mut JSObject {
-        self.as_ptr()
-    }
-}
-impl IntoIterObject for &JSObject {
-    #[inline]
-    fn into_iter_object(self) -> *mut JSObject {
-        std::ptr::from_ref::<JSObject>(self).cast_mut()
-    }
-}
-impl IntoIterObject for &mut JSObject {
-    #[inline]
-    fn into_iter_object(self) -> *mut JSObject {
-        std::ptr::from_mut::<JSObject>(self)
-    }
-}
-
 pub struct JSPropertyIterator<'a> {
     pub len: usize,
-    pub i: u32,
-    pub iter_i: u32,
+    /// Index of the property last yielded by `next()`.
+    pub(crate) i: Cell<u32>,
+    iter_i: Cell<u32>,
     /// null if and only if `object` has no properties (i.e. `len == 0`)
-    pub impl_: Option<NonNull<JSPropertyIteratorImpl>>,
+    impl_: Option<NonNull<JSPropertyIteratorImpl>>,
 
-    pub global_object: &'a JSGlobalObject,
-    pub object: *mut JSObject,
-    /// Current property value being yielded (only meaningful when
-    /// `options.include_value` is set).
-    // PORT NOTE: bare JSValue field is sound because this struct is stack-only (`'a` borrow);
-    // conservative stack scan keeps it alive. Do NOT box this struct.
-    pub value: JSValue,
-
+    pub(crate) global_object: &'a JSGlobalObject,
+    object: &'a JSObject,
     options: JSPropertyIteratorOptions,
 }
 
 impl<'a> JSPropertyIterator<'a> {
-    pub fn get_longest_property_name(&self) -> usize {
-        if let Some(iter) = self.impl_ {
-            // `JSPropertyIteratorImpl`/`JSObject` are opaque ZST handles;
-            // `opaque_mut`/`opaque_ref` are the centralised zero-byte deref proofs.
-            Bun__JSPropertyIterator__getLongestPropertyName(
-                JSPropertyIteratorImpl::opaque_mut(iter.as_ptr()),
-                self.global_object,
-                JSObject::opaque_ref(self.object),
-            )
+    fn impl_(&self) -> Option<&JSPropertyIteratorImpl> {
+        // SAFETY: from `Bun__JSPropertyIterator__create`, and only `drop` frees it.
+        self.impl_.map(|iter| unsafe { iter.as_ref() })
+    }
+
+    pub(crate) fn get_longest_property_name(&self) -> usize {
+        if let Some(iter) = self.impl_() {
+            Bun__JSPropertyIterator__getLongestPropertyName(iter, self.global_object, self.object)
         } else {
             0
         }
     }
 
-    /// `object` should be a `JSC::JSObject`. Non-objects will be runtime converted.
     pub fn init(
         global_object: &'a JSGlobalObject,
-        object: impl IntoIterObject,
+        object: &'a JSObject,
         options: impl Into<JSPropertyIteratorOptions>,
     ) -> JsResult<Self> {
         let options = options.into();
-        let object = object.into_iter_object();
         let mut len: usize = 0;
-        JSValue::from_cell(object).ensure_still_alive();
+        object.to_js().ensure_still_alive();
         let impl_ = JSPropertyIteratorImpl::init(
             global_object,
             object,
             &mut len,
             options.own_properties_only,
             options.only_non_index_properties,
+            options.include_symbols,
         )?;
         if cfg!(debug_assertions) {
             if len > 0 {
@@ -160,45 +122,37 @@ impl<'a> JSPropertyIterator<'a> {
 
         Ok(Self {
             len,
-            i: 0,
-            iter_i: 0,
+            i: Cell::new(0),
+            iter_i: Cell::new(0),
             impl_,
             global_object,
             object,
-            value: JSValue::ZERO,
             options,
         })
     }
 
-    pub fn reset(&mut self) {
-        self.iter_i = 0;
-        self.i = 0;
-    }
-
-    /// The bun.String returned has not incremented its reference count.
-    pub fn next(&mut self) -> JsResult<Option<bstr::String>> {
-        // Reuse stack space.
+    /// The name borrows the C++ iterator's storage (no ref) and is valid until
+    /// `self` drops, hence `&self`: a yielded name may be held across later
+    /// calls. The value is `JSValue::ZERO` unless `options.include_value`.
+    pub fn next(&self) -> JsResult<Option<(bun_core::StringView<'_>, JSValue)>> {
         loop {
-            let i: usize = self.iter_i as usize;
+            let i: usize = self.iter_i.get() as usize;
             if i >= self.len {
-                self.i = self.iter_i;
+                self.i.set(self.iter_i.get());
                 return Ok(None);
             }
 
-            self.i = self.iter_i;
-            self.iter_i += 1;
-            let mut name = bstr::String::DEAD;
+            self.i.set(self.iter_i.get());
+            self.iter_i.set(self.iter_i.get() + 1);
+            let mut name = bun_core::StringView::DEAD;
+            let mut value = JSValue::ZERO;
             if self.options.include_value {
-                let iter = self.impl_.expect("len > 0 implies impl_ is Some").as_ptr();
-                // `JSPropertyIteratorImpl`/`JSObject` are opaque ZST handles;
-                // `opaque_mut`/`opaque_ref` are the centralised zero-byte deref proofs.
-                let iter = JSPropertyIteratorImpl::opaque_mut(iter);
-                let object = JSObject::opaque_ref(self.object);
+                let iter = self.impl_().expect("len > 0 implies impl_ is Some");
                 let current: JSValue = if self.options.observable {
                     JSPropertyIteratorImpl::get_name_and_value(
                         iter,
                         self.global_object,
-                        object,
+                        self.object,
                         &mut name,
                         i,
                     )?
@@ -206,7 +160,7 @@ impl<'a> JSPropertyIterator<'a> {
                     JSPropertyIteratorImpl::get_name_and_value_non_observable(
                         iter,
                         self.global_object,
-                        object,
+                        self.object,
                         &mut name,
                         i,
                     )?
@@ -215,17 +169,11 @@ impl<'a> JSPropertyIterator<'a> {
                     continue;
                 }
                 current.ensure_still_alive();
-                self.value = current;
+                value = current;
             } else {
                 // Exception check is unnecessary here because it won't throw.
-                let iter = self.impl_.expect("len > 0 implies impl_ is Some").as_ptr();
-                // `iter` is a live FFI handle owned by `self`; `JSPropertyIteratorImpl`
-                // is an opaque ZST handle so `opaque_mut` is the centralised proof.
-                Bun__JSPropertyIterator__getName(
-                    JSPropertyIteratorImpl::opaque_mut(iter),
-                    &mut name,
-                    i,
-                );
+                let iter = self.impl_().expect("len > 0 implies impl_ is Some");
+                Bun__JSPropertyIterator__getName(iter, &mut name, i);
             }
 
             if name.is_dead() {
@@ -236,7 +184,7 @@ impl<'a> JSPropertyIterator<'a> {
                 continue;
             }
 
-            return Ok(Some(name));
+            return Ok(Some((name, value)));
         }
     }
 }
@@ -248,55 +196,55 @@ impl<'a> Drop for JSPropertyIterator<'a> {
             // freed (we only free here, once).
             unsafe { Bun__JSPropertyIterator__deinit(impl_.as_ptr()) };
         }
-        // Zig: `this.* = undefined;` — no-op in Rust.
     }
 }
 
 // Nomicon opaque-FFI pattern: !Send + !Sync + !Unpin
-bun_opaque::opaque_ffi! { pub struct JSPropertyIteratorImpl; }
+bun_opaque::opaque_handle! { struct JSPropertyIteratorImpl; }
 
 impl JSPropertyIteratorImpl {
-    pub fn init(
+    fn init(
         global_object: &JSGlobalObject,
-        object: *mut JSObject,
+        object: &JSObject,
         count: &mut usize,
         own_properties_only: bool,
         only_non_index_properties: bool,
+        include_symbols: bool,
     ) -> JsResult<Option<NonNull<JSPropertyIteratorImpl>>> {
         // may return null without an exception
         let raw = from_js_host_call_generic(global_object, || {
             Bun__JSPropertyIterator__create(
                 global_object,
-                JSValue::from_cell(object),
+                object.to_js(),
                 count,
                 own_properties_only,
                 only_non_index_properties,
+                include_symbols,
             )
         })?;
         Ok(NonNull::new(raw))
     }
 
-    pub fn get_name_and_value(
-        iter: &mut JSPropertyIteratorImpl,
+    fn get_name_and_value<'a>(
+        iter: &'a JSPropertyIteratorImpl,
         global_object: &JSGlobalObject,
         object: &JSObject,
-        property_name: &mut bstr::String,
+        property_name: &mut bun_core::StringView<'a>,
         i: usize,
     ) -> JsResult<JSValue> {
-        // PORT NOTE: Zig wrapped this in a manual `TopExceptionScope.init/deinit` +
-        // `returnIfException`; that is exactly `from_js_host_call_generic`'s contract
-        // (the FFI may return `.zero` without throwing, so the non-generic
-        // `from_js_host_call` — which treats empty as thrown — is wrong here).
+        // The FFI may return `.zero` without throwing, so the non-generic
+        // `from_js_host_call` — which treats empty as thrown — is wrong here;
+        // `from_js_host_call_generic` checks the exception scope instead.
         from_js_host_call_generic(global_object, || {
             Bun__JSPropertyIterator__getNameAndValue(iter, global_object, object, property_name, i)
         })
     }
 
-    pub fn get_name_and_value_non_observable(
-        iter: &mut JSPropertyIteratorImpl,
+    fn get_name_and_value_non_observable<'a>(
+        iter: &'a JSPropertyIteratorImpl,
         global_object: &JSGlobalObject,
         object: &JSObject,
-        property_name: &mut bstr::String,
+        property_name: &mut bun_core::StringView<'a>,
         i: usize,
     ) -> JsResult<JSValue> {
         from_js_host_call_generic(global_object, || {
@@ -311,9 +259,9 @@ impl JSPropertyIteratorImpl {
     }
 }
 
-// safe fn: `JSPropertyIteratorImpl`/`JSGlobalObject`/`JSObject` are `opaque_ffi!`
+// safe fn: `JSPropertyIteratorImpl`/`JSGlobalObject`/`JSObject` are opaque
 // ZST handles (`&`/`&mut` are ABI-identical to non-null `*const`/`*mut`);
-// `bstr::String` is a `#[repr(C)]` out-param the C++ side fills in-place; remaining
+// `StringView` is a 24-byte out-param the C++ side fills in-place (borrowed, +0); remaining
 // args are by-value scalars. Only `deinit` (frees the allocation) keeps a raw
 // `*mut` and stays `unsafe`.
 unsafe extern "C" {
@@ -324,32 +272,31 @@ unsafe extern "C" {
         count: &mut usize,
         own_properties_only: bool,
         only_non_index_properties: bool,
+        include_symbols: bool,
     ) -> *mut JSPropertyIteratorImpl;
-    safe fn Bun__JSPropertyIterator__getNameAndValue(
-        iter: &mut JSPropertyIteratorImpl,
+    safe fn Bun__JSPropertyIterator__getNameAndValue<'a>(
+        iter: &'a JSPropertyIteratorImpl,
         global_object: &JSGlobalObject,
         object: &JSObject,
-        property_name: &mut bstr::String,
+        property_name: &mut bun_core::StringView<'a>,
         i: usize,
     ) -> JSValue;
-    safe fn Bun__JSPropertyIterator__getNameAndValueNonObservable(
-        iter: &mut JSPropertyIteratorImpl,
+    safe fn Bun__JSPropertyIterator__getNameAndValueNonObservable<'a>(
+        iter: &'a JSPropertyIteratorImpl,
         global_object: &JSGlobalObject,
         object: &JSObject,
-        property_name: &mut bstr::String,
+        property_name: &mut bun_core::StringView<'a>,
         i: usize,
     ) -> JSValue;
-    safe fn Bun__JSPropertyIterator__getName(
-        iter: &mut JSPropertyIteratorImpl,
-        property_name: &mut bstr::String,
+    safe fn Bun__JSPropertyIterator__getName<'a>(
+        iter: &'a JSPropertyIteratorImpl,
+        property_name: &mut bun_core::StringView<'a>,
         i: usize,
     );
     fn Bun__JSPropertyIterator__deinit(iter: *mut JSPropertyIteratorImpl);
     safe fn Bun__JSPropertyIterator__getLongestPropertyName(
-        iter: &mut JSPropertyIteratorImpl,
+        iter: &JSPropertyIteratorImpl,
         global_object: &JSGlobalObject,
         object: &JSObject,
     ) -> usize;
 }
-
-// ported from: src/jsc/JSPropertyIterator.zig

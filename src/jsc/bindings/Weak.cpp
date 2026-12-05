@@ -12,8 +12,6 @@ enum class WeakRefType : uint32_t {
     PostgreSQLQueryClient = 2,
 };
 
-typedef void (*WeakRefFinalizeFn)(void* context);
-
 // clang-format off
 #define FOR_EACH_WEAK_REF_TYPE(macro) \
     macro(FetchResponse) \
@@ -29,7 +27,7 @@ FOR_EACH_WEAK_REF_TYPE(DECLARE_WEAK_REF_OWNER);
 template<WeakRefType T>
 class WeakRefOwner : public JSC::WeakHandleOwner {
 public:
-    void finalize(JSC::Handle<JSC::Unknown> handle, void* context) final
+    FinalizeResult finalize(JSC::Handle<JSC::Unknown> handle, void* context) final
     {
         if (context) [[likely]] {
             switch (T) {
@@ -43,6 +41,7 @@ public:
                 break;
             }
         }
+        return FinalizeResult::KeepImpl;
     }
 };
 
@@ -56,6 +55,9 @@ static JSC::WeakHandleOwner* getWeakRefOwner()
 static JSC::WeakHandleOwner* getWeakRefOwner(WeakRefType type)
 {
     switch (type) {
+    case WeakRefType::None:
+        // Passive weak: no finalize callback. JSC::Weak accepts a null owner.
+        return nullptr;
     case WeakRefType::FetchResponse: {
         return getWeakRefOwner<WeakRefType::FetchResponse>();
     }

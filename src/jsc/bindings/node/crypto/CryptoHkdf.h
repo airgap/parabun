@@ -1,6 +1,7 @@
 #pragma once
 
 #include "root.h"
+#include "JSCallbackArgs.h"
 #include "helpers.h"
 #include "ncrypto.h"
 #include "CryptoUtil.h"
@@ -25,8 +26,7 @@ struct HkdfJobCtx {
     static std::optional<HkdfJobCtx> fromJS(JSC::JSGlobalObject*, JSC::CallFrame*, JSC::ThrowScope&, Mode);
 
     void runTask(JSC::JSGlobalObject*);
-    void runFromJS(JSC::JSGlobalObject*, JSC::JSValue callback);
-    void deinit();
+    JSCallbackArgs runFromJS(JSC::JSGlobalObject*);
 
     ncrypto::Digest m_digest;
     size_t m_length;
@@ -34,15 +34,7 @@ struct HkdfJobCtx {
     WTF::Vector<uint8_t> m_info;
     WTF::Vector<uint8_t> m_salt;
 
-    std::optional<ByteSource> m_result;
-
-    WTF_MAKE_TZONE_ALLOCATED(HkdfJobCtx);
-};
-
-struct HkdfJob {
-    static HkdfJob* create(JSC::JSGlobalObject*, HkdfJobCtx&&, JSC::JSValue callback);
-    static void createAndSchedule(JSC::JSGlobalObject*, HkdfJobCtx&&, JSC::JSValue callback);
-    void schedule();
+    std::optional<ncrypto::DataPointer> m_result;
 };
 
 } // namespace Bun

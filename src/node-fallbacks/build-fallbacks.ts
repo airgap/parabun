@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as Module from "module";
 import { basename, extname } from "path";
+import * as zlib from "zlib";
 
 // Entry shape: `bun build-fallbacks.ts <outdir> [...sources]`.
 // The outdir is the only meaningful argument; sources are tracked by the
@@ -58,14 +59,14 @@ async function buildOne(name: string): Promise<void> {
   const outPath = `${outdir}/${name}`;
   // Bun.build resolves {success: true} even if the bundle emitted no
   // artifacts (eg every import was marked external). Guard against that
-  // so the downstream `Bun.file(outPath).text()` doesn't silently ENOENT.
-  const stat = await Bun.file(outPath).exists();
-  if (!stat) {
+  // so the downstream read of outPath doesn't silently ENOENT.
+  if (!fs.existsSync(outPath)) {
     const outputs = result.outputs.map(o => o.path).join(", ") || "(none)";
     throw new Error(`bun build for ${name} did not produce ${outPath}. Emitted: ${outputs}`);
   }
 
-  let outfile = (await Bun.file(outPath).text())
+  let outfile = fs
+    .readFileSync(outPath, "utf8")
     .replaceAll("__require(", "require(")
     .replaceAll("import.meta.url", "''")
     .replaceAll("createRequire", "")
@@ -89,16 +90,24 @@ async function buildOne(name: string): Promise<void> {
   if (outfile.includes(".$call")) {
     throw new Error("$call is not supported in browsers (while building " + name + ")");
   }
-  if (outfile.includes("$isObject(") || outfile.includes("$isPromise(") || outfile.includes("$isUndefinedOrNull(")) {
+  if (
+    outfile.includes("$isObject(") ||
+    outfile.includes("$isPromise(") ||
+    outfile.includes("$isUndefinedOrNull(") ||
+    outfile.includes("$newPromiseCapability(")
+  ) {
     throw new Error("Unsupported function in " + name);
   }
 
-  await Bun.write(outPath, outfile);
+  fs.writeFileSync(outPath, outfile);
   // Release builds embed the zstd-compressed copy (see
   // src/resolver/node_fallbacks.rs) so the ~1 MB of polyfill text doesn't
   // sit uncompressed in the binary; debug builds keep reading the plain
   // `.js` at runtime.
-  await Bun.write(`${outPath}.zst`, Bun.zstdCompressSync(Buffer.from(outfile), { level: 19 }));
+  fs.writeFileSync(
+    `${outPath}.zst`,
+    zlib.zstdCompressSync(Buffer.from(outfile), { params: { [zlib.constants.ZSTD_c_compressionLevel]: 19 } }),
+  );
 }
 
 // Serial, not Promise.all. Earlier concurrent version deadlocked on

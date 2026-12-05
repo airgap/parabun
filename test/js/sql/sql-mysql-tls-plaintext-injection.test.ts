@@ -1,69 +1,44 @@
-// Uses a minimal mock MySQL server so it can run without Docker.
+// Fault-injection test: requires a server that refuses / drops / sends malformed
+// frames, which a healthy container will not do on demand. DO NOT COPY THIS
+// PATTERN — anything a real server can produce belongs in describeWithContainer.
+// All wire-protocol bytes come from test/js/sql/wire-frames.ts; do not inline
+// Buffer.alloc frame construction here.
 
 import { SQL } from "bun";
+import { socketFaultInjection as fault } from "bun:internal-for-testing";
 import { expect, mock, test } from "bun:test";
-import net from "net";
+import { isWindows } from "harness";
+import type net from "node:net";
+import {
+  listeningServer,
+  loopbackFence,
+  MYSQL_CLIENT_SSL,
+  MYSQL_DEFAULT_CAPABILITIES,
+  mysqlAuthSwitchRequest,
+  mysqlHandshakeV10,
+  mysqlOkPacket,
+} from "./wire-frames";
 
-test("MySQL TLS handshake rejects plaintext packets buffered behind the server greeting", async () => {
+test.each([
+  ["packets", Infinity],
+  ["bytes", 6],
+])("MySQL TLS handshake rejects plaintext %s buffered behind the server greeting", async (_, length) => {
   // A man-in-the-middle can append forged packets (e.g. an OK packet that marks
   // the connection as authenticated) to the same TCP segment as the server
   // greeting. Once the handshake negotiates TLS, everything after the greeting
   // must arrive over the encrypted channel; bytes already buffered in plaintext
   // must not be fed to the auth/command handlers.
-  function u16le(n: number) {
-    return Buffer.from([n & 0xff, (n >> 8) & 0xff]);
-  }
-  function u24le(n: number) {
-    return Buffer.from([n & 0xff, (n >> 8) & 0xff, (n >> 16) & 0xff]);
-  }
-  function u32le(n: number) {
-    return Buffer.from([n & 0xff, (n >> 8) & 0xff, (n >> 16) & 0xff, (n >>> 24) & 0xff]);
-  }
-  function packet(seq: number, payload: Buffer) {
-    return Buffer.concat([u24le(payload.length), Buffer.from([seq]), payload]);
-  }
-
-  const CLIENT_PROTOCOL_41 = 1 << 9;
-  const CLIENT_SSL = 1 << 11;
-  const CLIENT_SECURE_CONNECTION = 1 << 15;
-  const CLIENT_PLUGIN_AUTH = 1 << 19;
-  const CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA = 1 << 21;
-  const CLIENT_DEPRECATE_EOF = 1 << 24;
-  const SERVER_CAPS =
-    CLIENT_PROTOCOL_41 |
-    CLIENT_SSL |
-    CLIENT_SECURE_CONNECTION |
-    CLIENT_PLUGIN_AUTH |
-    CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA |
-    CLIENT_DEPRECATE_EOF;
-
-  const authData1 = Buffer.alloc(8, 0x61);
-  const authData2 = Buffer.alloc(13, 0x62);
-  authData2[12] = 0;
-  const greeting = packet(
-    0,
-    Buffer.concat([
-      Buffer.from([10]), // protocol version
-      Buffer.from("mock-8.0.0\0"), // server version, NUL-terminated
-      u32le(1), // connection id
-      authData1, // auth-plugin-data-part-1 (8 bytes)
-      Buffer.from([0]), // filler
-      u16le(SERVER_CAPS & 0xffff), // capability flags (lower)
-      Buffer.from([0x2d]), // character set
-      u16le(0x0002), // status flags (SERVER_STATUS_AUTOCOMMIT)
-      u16le((SERVER_CAPS >>> 16) & 0xffff), // capability flags (upper)
-      Buffer.from([21]), // auth-plugin-data length
-      Buffer.alloc(10, 0), // reserved
-      authData2, // auth-plugin-data-part-2 (13 bytes)
-      Buffer.from("caching_sha2_password\0"),
-    ]),
-  );
+  const greeting = mysqlHandshakeV10({
+    serverVersion: "mock-8.0.0",
+    authPlugin: "caching_sha2_password",
+    capabilities: MYSQL_DEFAULT_CAPABILITIES | MYSQL_CLIENT_SSL,
+  });
   // A forged OK packet. If the client keeps consuming the plaintext buffer
   // after deciding to upgrade to TLS, this marks the connection as
   // authenticated without any certificate ever being validated.
-  const forgedOk = packet(2, Buffer.from([0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]));
+  const forgedOk = mysqlOkPacket(2).subarray(0, length);
 
-  const server = net.createServer(socket => {
+  const { port, server } = await listeningServer(socket => {
     // Greeting and the injected packet arrive in a single segment, before the
     // client has sent a byte.
     socket.write(Buffer.concat([greeting, forgedOk]));
@@ -72,8 +47,6 @@ test("MySQL TLS handshake rejects plaintext packets buffered behind the server g
     socket.on("data", () => socket.end());
     socket.on("error", () => {});
   });
-  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as import("node:net").AddressInfo;
 
   const onconnect = mock();
   try {
@@ -93,5 +66,47 @@ test("MySQL TLS handshake rejects plaintext packets buffered behind the server g
     expect(err).toEqual({ code: "ERR_MYSQL_UNEXPECTED_PACKET" });
   } finally {
     await new Promise<void>(r => server.close(() => r()));
+  }
+});
+
+test.skipIf(!fault.available() || isWindows).each([
+  ["a plaintext packet", Infinity],
+  ["part of a plaintext packet", 6],
+])("%s that comes while the SSLRequest waits for the socket gets no answer", async (_, length) => {
+  const blockWrites = () => fault.set({ syscall: "send", action: "errno", errno: "EAGAIN", repeat: -1 });
+  const accepted = Promise.withResolvers<net.Socket>();
+  const left = Promise.withResolvers<void>();
+  let received = Buffer.alloc(0);
+  const { port, server } = await listeningServer(socket => {
+    socket.on("error", () => {});
+    socket.on("data", (chunk: Buffer) => {
+      received = Buffer.concat([received, chunk]);
+      socket.end();
+    });
+    socket.on("close", () => left.resolve());
+    socket.write(mysqlHandshakeV10({ capabilities: MYSQL_DEFAULT_CAPABILITIES | MYSQL_CLIENT_SSL }));
+    blockWrites();
+    accepted.resolve(socket);
+  });
+  try {
+    await using sql = new SQL({ url: `mysql://root:pw@127.0.0.1:${port}/db?sslmode=verify-full`, max: 1 });
+    const connected = sql.connect().then(
+      () => "connected",
+      e => e.code,
+    );
+    const socket = await accepted.promise;
+    await loopbackFence();
+    fault.clear();
+    const forged = mysqlAuthSwitchRequest(2, "mysql_native_password", Buffer.from("cccccccccccccccccccc\0"));
+    socket.write(forged.subarray(0, length));
+    blockWrites();
+    await loopbackFence();
+    fault.clear();
+    await left.promise;
+    expect(received.toString("hex")).toBe("");
+    expect(await connected).toBe("ERR_MYSQL_UNEXPECTED_PACKET");
+  } finally {
+    fault.clear();
+    server.close();
   }
 });

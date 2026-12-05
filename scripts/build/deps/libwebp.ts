@@ -1,8 +1,8 @@
 /**
- * libwebp — Google's reference WebP codec. Backs both upstream
- * `Bun.Image` and Para's `parabun:image` (via WebPDecodeRGBA /
- * WebPEncode*) plus the SharpYUV RGB→YUV converter the encoder
- * prefers.
+ * libwebp — Google's reference WebP codec. Backs Para's `parabun:image`
+ * (via WebPDecodeRGBA / WebPEncode*) plus the SharpYUV RGB→YUV converter the
+ * encoder prefers. Upstream's `Bun.Image` has its own WebP codec in Rust and
+ * dropped this dep; the fork carries it for parabun:image alone.
  *
  * mux/demux are the RIFF-container helpers: demux reads VP8X chunks (ICCP,
  * EXIF, XMP) out of an input WebP without touching the bitstream; mux
@@ -115,7 +115,6 @@ function simd(path: string, x64: boolean) {
 
 export const libwebp: Dependency = {
   name: "libwebp",
-  versionMacro: "LIBWEBP",
 
   source: () => ({
     kind: "github-archive",

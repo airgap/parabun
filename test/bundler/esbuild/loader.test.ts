@@ -63,7 +63,6 @@ describe("bundler", () => {
     ],
   });
   itBundled("loader/File", {
-    todo: process.platform === "win32", // TODO
     files: {
       "/entry.js": `
         import path from 'path';
@@ -84,7 +83,6 @@ describe("bundler", () => {
     },
   });
   itBundled("loader/FileMultipleNoCollision", {
-    todo: process.platform === "win32", // TODO
     files: {
       "/entry.js": /* js */ `
         import path from 'path';
@@ -110,7 +108,6 @@ describe("bundler", () => {
     },
   });
   itBundled("loader/FileMultipleNoCollisionAssetNames", {
-    todo: process.platform === "win32", // TODO
     files: {
       "/entry.js": /* js */ `
         import path from 'path';
@@ -342,6 +339,15 @@ describe("bundler", () => {
     run: {
       stdout: /^..\/image-.*\.png$/,
     },
+  });
+  itBundled("loader/DataURLBase64URLSafeAlphabet", {
+    files: {
+      "/entry.js": /* js */ `
+        import a from "data:text/javascript;base64,ZXhwb3J0IGRlZmF1bHQgIj4_Pn5-Pz4wIjs=";
+        console.log(a);
+      `,
+    },
+    run: { stdout: ">?>~~?>0" },
   });
   // itBundled("loader/FileRelativePathCSS", {
   //   // GENERATED

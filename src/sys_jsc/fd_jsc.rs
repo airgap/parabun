@@ -2,20 +2,19 @@
 
 use core::ffi::c_int;
 
+use bun_sys::Fd;
 #[cfg(windows)]
 use bun_sys::FdKind;
-use bun_sys::{Fd, FdExt};
 
 use crate::{JSGlobalObject, JSValue, JsResult, RangeErrorOptions};
 
-/// Extension trait wiring `to_js` / `from_js` onto `bun_sys::Fd`.
-/// In Zig these are free functions re-exported onto `bun.FD` via the
-/// `*_jsc` alias; in Rust the `*_jsc` crate provides them as trait methods.
+/// Extension trait wiring `to_js` / `from_js` onto `bun_sys::Fd`;
+/// the `*_jsc` crate provides them as trait methods.
 pub trait FdJsc: Sized {
     fn from_js(value: JSValue) -> Option<Self>;
     fn from_js_validated(value: JSValue, global: &JSGlobalObject) -> JsResult<Option<Self>>;
     fn to_js(self, global: &JSGlobalObject) -> JSValue;
-    fn to_js_without_making_lib_uv_owned(self) -> JSValue;
+    fn to_js_without_making_crt_owned(self) -> JSValue;
 }
 
 impl FdJsc for Fd {
@@ -29,12 +28,8 @@ impl FdJsc for Fd {
             return None;
         }
         let fd: i32 = i32::try_from(fd64).expect("int cast");
-        // On Windows, JS-visible fds are libuv/CRT fds (see `to_js`). libuv fd
-        // 0/1/2 already map to stdio, so there is no need to substitute the
-        // cached `.system` HANDLE here — doing so forces every `sys_uv` call to
-        // round-trip through `Fd::uv()`'s stdio-handle comparison, which panics
-        // if the process std handle was swapped after startup.
-        Some(Fd::from_uv(fd))
+        // On Windows, JS-visible fds are CRT descriptors (see `to_js`); 0/1/2 already map to stdio.
+        Some(Fd::from_crt(fd))
     }
 
     // If a non-number is given, returns null.
@@ -55,12 +50,14 @@ impl FdJsc for Fd {
             ));
         }
         if float < 0.0 || float > i32::MAX as f64 {
+            // Node validates fd with validateInt32, which spells the range with "&&".
+            // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/validators.js#L126
+            let range = format!(">= 0 && <= {}", i32::MAX);
             return Err(global.throw_range_error(
                 float,
                 RangeErrorOptions {
                     field_name: b"fd",
-                    min: 0,
-                    max: i64::from(i32::MAX),
+                    msg: range.as_bytes(),
                     ..Default::default()
                 },
             ));
@@ -69,7 +66,7 @@ impl FdJsc for Fd {
         let fd: c_int = c_int::try_from(int).expect("int cast");
         // See `from_js` above for why stdio fds are not remapped to the cached
         // `.system` HANDLE on Windows.
-        Ok(Some(Fd::from_uv(fd)))
+        Ok(Some(Fd::from_crt(fd)))
     }
 
     /// After calling, the input file descriptor is no longer valid and must not be used.
@@ -78,42 +75,36 @@ impl FdJsc for Fd {
         if !self.is_valid() {
             return JSValue::js_number_from_int32(-1);
         }
-        let uv_owned_fd = match self.make_lib_uv_owned() {
-            Ok(fd) => fd,
-            Err(_) => {
-                self.close();
+        let crt_fd = match bun_sys::File::from_fd(self).make_crt_owned() {
+            Some(file) => file.into_raw(),
+            None => {
                 let err_instance = (bun_jsc::SystemError {
-                    message: bun_core::String::static_(b"EMFILE, too many open files"),
-                    code: bun_core::String::static_(b"EMFILE"),
+                    message: bun_core::String::static_("EMFILE, too many open files"),
+                    code: bun_core::String::static_("EMFILE"),
                     ..Default::default()
                 })
                 .to_error_instance(global);
-                // Zig: `return global.vm().throwError(global, err_instance) catch .zero;`
-                // — `throwError` always returns the error type, so `catch .zero`
-                // makes the expression evaluate to JSValue.zero.
                 let _ = global.vm().throw_error(global, err_instance);
                 return JSValue::ZERO;
             }
         };
-        JSValue::js_number_from_int32(uv_owned_fd.uv())
+        JSValue::js_number_from_int32(crt_fd.crt())
     }
 
-    /// Convert an FD to a JavaScript number without transferring ownership to libuv.
-    /// Unlike to_js(), this does not call make_lib_uv_owned() on Windows, so the caller
+    /// Convert an FD to a JavaScript number without transferring ownership to the CRT.
+    /// Unlike to_js(), this does not call make_crt_owned() on Windows, so the caller
     /// retains ownership and must close the FD themselves.
     /// Returns -1 for invalid file descriptors.
-    /// On Windows: returns Uint64 for system handles, Int32 for uv file descriptors.
-    fn to_js_without_making_lib_uv_owned(self) -> JSValue {
+    /// On Windows: returns Uint64 for system handles, Int32 for CRT descriptors.
+    fn to_js_without_making_crt_owned(self) -> JSValue {
         if !self.is_valid() {
             return JSValue::js_number_from_int32(-1);
         }
         #[cfg(windows)]
         {
-            // PORT NOTE: Zig accessed `any_fd.value.as_system` / `.as_uv` directly.
-            // `bun_core::Fd` exposes `kind()` / `native()` / `uv()` instead.
             return match self.kind() {
                 FdKind::System => JSValue::js_number_from_uint64(self.native() as u64),
-                FdKind::Uv => JSValue::js_number_from_int32(self.uv()),
+                FdKind::Crt => JSValue::js_number_from_int32(self.crt()),
             };
         }
         #[cfg(not(windows))]
@@ -122,5 +113,3 @@ impl FdJsc for Fd {
         }
     }
 }
-
-// ported from: src/sys_jsc/fd_jsc.zig

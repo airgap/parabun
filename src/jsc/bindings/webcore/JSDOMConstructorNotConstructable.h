@@ -43,12 +43,11 @@ public:
 
     DECLARE_INFO;
 
-    // Must be defined for each specialization class.
-    static JSC::JSValue prototypeForStructure(JSC::VM&, const JSDOMGlobalObject&);
+    static JSC::JSValue prototypeForStructure(JSC::VM& vm, const JSDOMGlobalObject& globalObject) { return parentConstructor<JSClass>(vm, globalObject); }
 
 private:
     JSDOMConstructorNotConstructable(JSC::VM& vm, JSC::Structure* structure)
-        : Base(vm, structure, nullptr, nullptr, templateErrorCode)
+        : Base(vm, structure, throwTypeErrorForJSDOMConstructorNotConstructable, throwTypeErrorForJSDOMConstructorNotConstructable, templateErrorCode)
     {
     }
 
@@ -59,8 +58,8 @@ private:
         initializeProperties(vm, globalObject);
     }
 
-    // Usually defined for each specialization class.
-    void initializeProperties(JSC::VM&, JSDOMGlobalObject&) {}
+    // Specialized where the constructor has required arguments or static members.
+    void initializeProperties(JSC::VM& vm, JSDOMGlobalObject& globalObject) { initializeBaseProperties(vm, 0, info()->className, JSClass::prototype(vm, globalObject)); }
 };
 
 } // namespace WebCore

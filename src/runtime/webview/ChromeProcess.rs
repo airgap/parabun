@@ -3,61 +3,80 @@
 //! host process — Chrome IS the IPC peer. One fewer hop than WKWebView.
 //!
 //! Parent death → Chrome's pipe read EOFs → Chrome exits. Same lifetime
-//! coupling as HostProcess.zig's socket EOF path.
+//! coupling as HostProcess.rs's socket EOF path.
 //!
 //! fd layout (child):
 //!   3 = Chrome reads CDP commands from us  (parent writes → child reads)
 //!   4 = Chrome writes CDP replies to us    (child writes  → parent reads)
 //!
-//! One socketpair, the child end dup'd to BOTH fd 3 and fd 4. Chrome's
+//! POSIX: one socketpair, the child end dup'd to BOTH fd 3 and fd 4. Chrome's
 //! DevToolsPipeHandler does read(3) and write(4) — it doesn't care that
 //! both fds point at the same socket. usockets' bsd_recv() calls recv()
 //! which fails ENOTSOCK on a pipe fd (the earlier two-pipes layout broke
 //! here: recv(readFd) returned -1 → loop treated as close → onClose fired
 //! before any data); socketpair gives us a proper socket for the read path
 //! and the write path can share it.
+//! Windows (no inheritable sockets): two pipes driven here instead, see [`PipeEvent`] and `Bun__Chrome__writePipe`.
 
-#[cfg(not(windows))]
 use core::ffi::CStr;
-use core::ffi::c_char;
-use core::ptr::{self, NonNull};
+#[cfg(windows)]
+use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicI32, Ordering};
 use std::io::Write as _;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use bun_core::ZStr;
-use bun_core::{self, getenv_z, strings, zstr};
-#[cfg(not(windows))]
-use bun_core::{ZBox, env_var};
+use bun_core::{self, CStrList, CStrRef, ZBox, env_var, getenv_z, strings, zstr};
+#[cfg(windows)]
+use bun_io::{
+    BufferedReader, IoEvent, Owner, Pipe, PollTag, ReadResult, StreamingWriter, WriteHandler,
+    WriteStatus,
+};
 use bun_jsc::JSGlobalObject;
-#[cfg(not(windows))]
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_output::{declare_scope, scoped_log};
-use bun_paths::{self, path_buffer_pool, platform, resolve_path};
-use bun_spawn::{self, Process};
-#[cfg(not(windows))]
-use bun_spawn::{
-    EventLoopHandle, ProcessExit, ProcessExitKind, SpawnOptions, SpawnResultExt as _, Stdio,
-};
-use bun_sys::{self, Fd};
-#[cfg(not(windows))]
-use bun_sys::{FdExt as _, O};
-#[cfg(not(windows))]
+use bun_paths::{self, Path};
+use bun_ptr::{AliasableBox, CellExt as _};
+use bun_spawn::SpawnResultExt as _;
+use bun_spawn::{self, EventLoopHandle, ProcessExit, ProcessHandle, SpawnOptions, Status, Stdio};
+use bun_sys::{self, Fd, File};
 use bun_which::which;
 
 declare_scope!(Chrome, hidden);
 
-pub struct ChromeProcess {
-    // Intrusive refcount (`.deref()` called in on_process_exit); kept raw to
-    // match Zig `*bun.spawn.Process`.
-    process: NonNull<Process>,
+pub(crate) struct ChromeProcess {
+    process: ProcessHandle,
+    /// Set by [`Bun__Chrome__retire`]: the exit is reaped but not reported to C++.
+    retired: bool,
+    #[cfg(windows)]
+    pipes: WindowsPipes,
 }
 
-// PORTING.md §Global mutable state: JS-thread-only singleton ptr → AtomicPtr.
-// Only accessed from the JS thread (exported fns are called from C++ on the
-// mutator thread; on_process_exit runs on the event loop thread which is the
-// same thread). Relaxed ordering matches the Zig non-atomic var.
-static INSTANCE: core::sync::atomic::AtomicPtr<ChromeProcess> =
-    core::sync::atomic::AtomicPtr::new(ptr::null_mut());
+/// Our ends of the two pipes.
+#[cfg(windows)]
+pub(crate) struct WindowsPipes {
+    /// Child writes the other end as fd 4.
+    reply: BufferedReader,
+    /// Child reads the other end as fd 3.
+    cmd: StreamingWriter,
+    generation: u32,
+}
+
+/// Empty in a Worker.
+fn unreaped() -> &'static super::Unreaped<ChromeProcess> {
+    &crate::jsc_hooks::runtime_state().browsers.chrome
+}
+
+/// Of the Chrome that C++ talks to, which is the newest of the main thread. 0: none.
+static PID: AtomicI32 = AtomicI32::new(0);
+
+/// The pid killed by id, since `Process` only reports the signal of its own `kill`.
+#[cfg(windows)]
+static TERMINATED_PID: AtomicI32 = AtomicI32::new(0);
+
+/// Generation of the Chrome in PID; stamped on every [`PipeEvent`].
+#[cfg(windows)]
+static GENERATION: AtomicU32 = AtomicU32::new(0);
 
 /// Called from WebView.closeAll() and dispatchOnExit. Chrome spawns its own
 /// renderer/gpu/utility children (the "process model" zygote tree) — tracked
@@ -66,119 +85,132 @@ static INSTANCE: core::sync::atomic::AtomicPtr<ChromeProcess> =
 /// The C++ side doesn't touch JS state; EVFILT_PROC → Bun__Chrome__died →
 /// rejectAllAndMarkDead handles promise rejection on the next loop tick.
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__Chrome__kill() {
-    // SAFETY: JS-thread-only global; see INSTANCE decl.
-    unsafe {
-        if let Some(i) = INSTANCE
-            .load(core::sync::atomic::Ordering::Relaxed)
-            .as_mut()
-        {
-            // SAFETY: INSTANCE is set to a live heap-allocated pointer in
-            // spawn() and cleared in on_process_exit before the box is dropped.
-            let _ = i.process.as_mut().kill(9);
+extern "C" fn Bun__Chrome__kill() {
+    let pid = PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    bun_spawn::ffi::kill(pid, libc::SIGKILL);
+    #[cfg(windows)]
+    {
+        if let Some(state) = crate::jsc_hooks::try_runtime_state() {
+            let unreaped = state.browsers.chrome.take();
+            let killed = unreaped.last().map(|chrome| chrome.process.kill(9));
+            state.browsers.chrome.put_back(unreaped);
+            if killed.is_some() {
+                return;
+            }
+        }
+        if bun_sys::windows::process::kill_pid(pid as u32, 9).is_ok() {
+            TERMINATED_PID.store(pid, Ordering::Relaxed);
         }
     }
 }
 
-/// Lazy: first `new Bun.WebView({ backend: "chrome" })` calls this via
-/// C++. Returns the parent's socketpair fd (C++ adopts into usockets and
-/// owns it from then on), or -1 on spawn failure / already-running.
-/// C++'s Transport::ensureSpawned checks its own m_readSock before calling
-/// here, so instance-already-exists → -1 means "you already have the fd,
-/// this is a bug" not "spawn failed". We deliberately don't store the fd —
-/// usockets owns it; re-returning a fd usockets may have already closed
-/// would be a use-after-close.
-///
-/// Windows TODO — fd.cast() returns a HANDLE there, and pipe() / fcntl
-/// nonblocking have no direct equivalents. The spawn would need to use
-/// named pipes or libuv. For now -1 and C++ throws not-implemented.
+/// Transport::retireGlobal (`bun test --isolate`): unpublish and kill this Chrome so the next file can spawn its own at once.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__Chrome__retire() {
+    unreaped().with_taken(|unreaped| {
+        let Some(chrome) = unreaped.last_mut().filter(|chrome| !chrome.retired) else {
+            return;
+        };
+        PID.store(0, Ordering::Relaxed);
+        chrome.retired = true;
+        #[cfg(windows)]
+        {
+            // Queued events from this Chrome carry its generation; `QueuedEvent::deliver` drops them.
+            GENERATION.fetch_add(1, Ordering::Relaxed);
+            chrome.pipes.close();
+        }
+        let _ = chrome.process.kill(9);
+    });
+}
+
+/// Returns the parent's socketpair fd (POSIX, owned by usockets from then on), 0 (Windows), or -1 on failure.
 ///
 /// # Safety
-/// `user_data_dir` and `path` must each be null or point to a valid
-/// NUL-terminated string. `extra_argv` must be null or point to
-/// `extra_argv_len` valid NUL-terminated string pointers.
+/// `extra_argv` must be null or point to `extra_argv_len` valid NUL-terminated string pointers.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__Chrome__ensure(
+unsafe extern "C" fn Bun__Chrome__ensure(
     global: &JSGlobalObject,
-    user_data_dir: *const c_char,     // ?[*:0]const u8
-    path: *const c_char,              // ?[*:0]const u8
-    extra_argv: *const *const c_char, // ?[*]const [*:0]const u8
+    user_data_dir: Option<CStrRef<'_>>,
+    path: Option<CStrRef<'_>>,
+    extra_argv: *const CStrRef<'_>, // ?[*]const [*:0]const u8
     extra_argv_len: u32,
     stdout_inherit: bool,
     stderr_inherit: bool,
 ) -> i32 {
-    #[cfg(windows)]
     {
-        let _ = (
-            global,
-            user_data_dir,
-            path,
-            extra_argv,
-            extra_argv_len,
-            stdout_inherit,
-            stderr_inherit,
-        );
-        return -1;
-    }
-    #[cfg(not(windows))]
-    {
-        if !INSTANCE
-            .load(core::sync::atomic::Ordering::Relaxed)
-            .is_null()
-        {
-            return -1; // C++ already holds the fd
+        if PID.load(Ordering::Relaxed) != 0 {
+            return -1; // C++ already holds the transport
         }
 
-        let extra: &[*const c_char] = if extra_argv.is_null() {
+        let extra: &[CStrRef<'_>] = if extra_argv.is_null() {
             &[]
         } else {
-            // SAFETY: caller guarantees extra_argv points to extra_argv_len entries.
+            // SAFETY: caller guarantees extra_argv points to extra_argv_len C strings.
             unsafe { core::slice::from_raw_parts(extra_argv, extra_argv_len as usize) }
         };
-        let vm = global.bun_vm_ptr();
-        let user_data_dir = if user_data_dir.is_null() {
-            None
-        } else {
-            // SAFETY: caller passes a valid NUL-terminated string when non-null; null is handled above.
-            Some(unsafe { bun_core::ffi::cstr(user_data_dir) })
-        };
-        let path = if path.is_null() {
-            None
-        } else {
-            // SAFETY: caller passes a valid NUL-terminated string when non-null; null is handled above.
-            Some(unsafe { bun_core::ffi::cstr(path) })
-        };
-        let fd = match spawn(
+        let vm = global.bun_vm();
+        match spawn(
             vm,
-            user_data_dir,
-            path,
+            user_data_dir.map(CStrRef::to_cstr),
+            path.map(CStrRef::to_cstr),
             extra,
             stdout_inherit,
             stderr_inherit,
         ) {
-            Ok(fd) => fd,
+            Ok(rc) => rc,
             Err(err) => {
                 scoped_log!(Chrome, "spawn failed: {}", err.name());
-                return -1;
+                -1
             }
-        };
-        fd.native()
+        }
     }
 }
 
 bun_spawn::link_impl_ProcessExit! {
     ChromeProcess for ChromeProcess => |this| {
-        on_process_exit(_process, status, _rusage) => {
-            scoped_log!(Chrome, "chrome exited: {}", status);
-            let signo: i32 = status.signal_code().map_or(0, |s| s as i32);
-            Bun__Chrome__died(signo);
-            // `this` was heap-allocated in spawn(); process is the
-            // intrusive-rc *mut Process whose strong ref we hold. `deref()`
-            // drops that ref, then drop the Box.
-            Process::deref((*this).process.as_ptr());
-            drop(bun_core::heap::take(this));
-            INSTANCE.store(ptr::null_mut(), core::sync::atomic::Ordering::Relaxed);
-        },
+        on_process_exit(status, _rusage) => ChromeProcess::on_exit(this, &status),
+    }
+}
+
+impl ChromeProcess {
+    fn on_exit(this: *mut ChromeProcess, status: &Status) {
+        scoped_log!(Chrome, "chrome exited: {}", status);
+        let Some(chrome) = super::remove(unreaped(), this) else {
+            return;
+        };
+        if chrome.retired {
+            return;
+        }
+        PID.store(0, Ordering::Relaxed);
+        let signo: i32 = status.signal().map_or(0, |signal| i32::from(signal.0));
+        #[cfg(windows)]
+        {
+            let was_terminated = TERMINATED_PID.swap(0, Ordering::Relaxed) == chrome.process.pid;
+            let signo = if was_terminated { 9 } else { signo };
+            PipeEvent::Exited { signo }.post(chrome.pipes.generation);
+        }
+        #[cfg(not(windows))]
+        {
+            drop(chrome);
+            // SAFETY: takes no pointers, and this is the thread that C++ called `Bun__Chrome__ensure` on.
+            unsafe { Bun__Chrome__died(signo) };
+        }
+    }
+}
+
+/// On Windows `is_executable_file_path` only looks at the extension.
+fn is_browser_binary(path: &bun_core::ZStr) -> bool {
+    #[cfg(windows)]
+    {
+        bun_sys::exists_z(path)
+    }
+    #[cfg(not(windows))]
+    {
+        bun_sys::is_executable_file_path(path)
     }
 }
 
@@ -192,7 +224,7 @@ bun_spawn::link_impl_ProcessExit! {
 ///   linux: ~/.cache/ms-playwright/chromium_headless_shell-<rev>/
 ///            chrome-headless-shell-linux64/chrome-headless-shell
 ///            (arm64 non-cft builds use chrome-linux/headless_shell instead)
-#[cfg(not(windows))]
+///   windows: %LOCALAPPDATA%\ms-playwright\chromium_headless_shell-<rev>\chrome-headless-shell-win64\chrome-headless-shell.exe
 fn find_chrome(explicit_path: Option<&CStr>) -> Option<ZBox> {
     // Precedence: backend.path > BUN_CHROME_PATH > $PATH > hardcoded > playwright.
     // backend.path is per-Bun.WebView call (first wins — later views reuse
@@ -204,12 +236,11 @@ fn find_chrome(explicit_path: Option<&CStr>) -> Option<ZBox> {
         return Some(ZBox::from_bytes(p));
     }
 
-    let mut buf = path_buffer_pool::get();
-
     // $PATH first — `brew install chromium`, distro packages, manual symlinks
     // all land here. Same precedence as `which` at a shell prompt.
     let path = env_var::PATH.get().unwrap_or(b"");
-    let names: [&[u8]; 7] = [
+    #[cfg(not(windows))]
+    let names: &[&[u8]] = &[
         b"google-chrome-stable",
         b"google-chrome",
         b"chromium-browser",
@@ -218,8 +249,10 @@ fn find_chrome(explicit_path: Option<&CStr>) -> Option<ZBox> {
         b"microsoft-edge",
         b"chrome", // brew cask symlink, some CI setups
     ];
+    #[cfg(windows)]
+    let names: &[&[u8]] = &[b"chrome", b"chromium", b"brave", b"msedge"];
     for n in names {
-        if let Some(found) = which(&mut buf, path, b"", n) {
+        if let Some(found) = which(path, b"", n) {
             return Some(ZBox::from_bytes(&found[..]));
         }
     }
@@ -243,17 +276,14 @@ fn find_chrome(explicit_path: Option<&CStr>) -> Option<ZBox> {
         // or drag-to-home-folder) land in the latter.
         let home = env_var::HOME.get().unwrap_or(b"");
         for b in bundles {
-            let sys_parts: [&[u8]; 2] = [b"/Applications", b];
-            let sys = resolve_path::join_string_buf_z::<platform::Auto>(&mut buf[..], &sys_parts);
-            if bun_sys::is_executable_file_path(sys) {
-                return Some(ZBox::from_bytes(&sys[..]));
+            let sys = Path::join(&[b"/Applications", b]).to_zbox();
+            if is_browser_binary(&sys) {
+                return Some(sys);
             }
             if !home.is_empty() {
-                let user_parts: [&[u8]; 3] = [home, b"Applications", b];
-                let user =
-                    resolve_path::join_string_buf_z::<platform::Auto>(&mut buf[..], &user_parts);
-                if bun_sys::is_executable_file_path(user) {
-                    return Some(ZBox::from_bytes(&user[..]));
+                let user = Path::join(&[home, b"Applications", b]).to_zbox();
+                if is_browser_binary(&user) {
+                    return Some(user);
                 }
             }
         }
@@ -271,8 +301,37 @@ fn find_chrome(explicit_path: Option<&CStr>) -> Option<ZBox> {
             zstr!("/usr/bin/microsoft-edge"),
         ];
         for c in absolute {
-            if bun_sys::is_executable_file_path(c) {
+            if is_browser_binary(c) {
                 return Some(ZBox::from_bytes(&c[..]));
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Edge lives under ProgramFiles(x86) even on 64-bit; per-user installs (always Canary, "SxS") under LOCALAPPDATA.
+        let relative: [&[u8]; 7] = [
+            b"Google\\Chrome\\Application\\chrome.exe",
+            b"Google\\Chrome Beta\\Application\\chrome.exe",
+            b"Google\\Chrome Dev\\Application\\chrome.exe",
+            b"Google\\Chrome SxS\\Application\\chrome.exe",
+            b"Chromium\\Application\\chrome.exe",
+            b"BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+            b"Microsoft\\Edge\\Application\\msedge.exe",
+        ];
+        let roots: [Option<&[u8]>; 3] = [
+            getenv_z(zstr!("ProgramFiles")),
+            getenv_z(zstr!("ProgramFiles(x86)")),
+            getenv_z(zstr!("LOCALAPPDATA")),
+        ];
+        for rel in relative {
+            for &root in roots.iter().flatten() {
+                if root.is_empty() {
+                    continue;
+                }
+                let candidate = Path::join(&[root, rel]).to_zbox();
+                if is_browser_binary(&candidate) {
+                    return Some(candidate);
+                }
             }
         }
     }
@@ -290,23 +349,19 @@ fn find_chrome(explicit_path: Option<&CStr>) -> Option<ZBox> {
 /// Scan the Playwright cache dir for chromium_headless_shell-<rev> entries,
 /// pick the highest rev, stat the binary inside. Returns null if no cache
 /// dir, no matching entries, or binary missing.
-#[cfg(not(windows))]
 fn find_playwright_shell() -> Option<ZBox> {
-    let home = env_var::HOME.get()?;
+    #[cfg(windows)]
+    let (root, cache_subpath): (&[u8], &[u8]) =
+        (getenv_z(zstr!("LOCALAPPDATA"))?, b"ms-playwright");
+    #[cfg(target_os = "macos")]
+    let (root, cache_subpath): (&[u8], &[u8]) =
+        (env_var::HOME.get()?, b"Library/Caches/ms-playwright");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let (root, cache_subpath): (&[u8], &[u8]) = (env_var::HOME.get()?, b".cache/ms-playwright");
 
-    let mut dir_buf = path_buffer_pool::get();
-    let cache_subpath: &[u8] = if cfg!(target_os = "macos") {
-        b"Library/Caches/ms-playwright"
-    } else {
-        b".cache/ms-playwright"
-    };
-    let parts: [&[u8]; 2] = [home, cache_subpath];
-    let cache_dir = resolve_path::join_string_buf_z::<platform::Auto>(&mut dir_buf[..], &parts);
+    let cache_dir = Path::join(&[root, cache_subpath]);
 
-    let fd = bun_sys::open(cache_dir, O::RDONLY | O::DIRECTORY, 0).ok()?;
-    // PORT NOTE: `defer fd.close()` — Fd has no Drop; close explicitly on all
-    // exit paths via scopeguard.
-    let _fd_guard = scopeguard::guard(fd, |fd| fd.close());
+    let dir = File::from_fd(bun_sys::open_dir_absolute(&cache_dir[..]).ok()?);
 
     // Scan for chromium_headless_shell-<rev> and track max rev.
     let mut best_rev: u32 = 0;
@@ -314,7 +369,7 @@ fn find_playwright_shell() -> Option<ZBox> {
     let mut best_len: usize = 0;
     const PREFIX: &[u8] = b"chromium_headless_shell-";
 
-    let mut iter = bun_sys::iterate_dir(fd);
+    let mut iter = bun_sys::iterate_dir(dir.fd());
     loop {
         let entry = match iter.next() {
             Ok(Some(e)) => e,
@@ -324,7 +379,7 @@ fn find_playwright_shell() -> Option<ZBox> {
         if entry.kind != bun_sys::EntryKind::Directory {
             continue;
         }
-        // Zig spec: `bun.DirIterator.iterate(fd, .u8)` — request UTF-8 names
+        // The iterator requests UTF-8 names
         // even on Windows. `slice_u8()` is the cross-platform `&[u8]` borrow.
         let name = entry.name.slice_u8();
         if !name.starts_with(PREFIX) {
@@ -345,33 +400,40 @@ fn find_playwright_shell() -> Option<ZBox> {
         return None;
     }
 
-    // Build the binary path. Two possible subdir layouts:
+    // Build the binary path. Possible subdir layouts:
     //   cft:     chrome-headless-shell-<plat>-<arch>/chrome-headless-shell
+    //   windows: chrome-headless-shell-win64/chrome-headless-shell.exe
     //   non-cft: chrome-linux/headless_shell   (linux arm64 only)
-    let arch: &str = if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "x64"
+    #[cfg(windows)]
+    let subdir_cft: &[u8] = b"chrome-headless-shell-win64/chrome-headless-shell.exe";
+    #[cfg(not(windows))]
+    let subdir_cft_owned: Vec<u8> = {
+        let arch: &str = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x64"
+        };
+        let plat: &str = if cfg!(target_os = "macos") {
+            "mac"
+        } else {
+            "linux"
+        };
+        let mut v: Vec<u8> = Vec::new();
+        write!(
+            &mut v,
+            "chrome-headless-shell-{}-{}/chrome-headless-shell",
+            plat, arch
+        )
+        .ok()?;
+        v
     };
-    let plat: &str = if cfg!(target_os = "macos") {
-        "mac"
-    } else {
-        "linux"
-    };
-    let mut subdir_cft: Vec<u8> = Vec::new();
-    write!(
-        &mut subdir_cft,
-        "chrome-headless-shell-{}-{}/chrome-headless-shell",
-        plat, arch
-    )
-    .ok()?;
+    #[cfg(not(windows))]
+    let subdir_cft: &[u8] = &subdir_cft_owned;
 
     let cache_dir: &[u8] = &cache_dir[..];
-    let mut bin_buf = path_buffer_pool::get();
-    let bin_parts: [&[u8]; 3] = [cache_dir, &best_name[..best_len], &subdir_cft];
-    let bin = resolve_path::join_string_buf_z::<platform::Auto>(&mut bin_buf[..], &bin_parts);
-    if bun_sys::is_executable_file_path(bin) {
-        return Some(ZBox::from_bytes(&bin[..]));
+    let bin = Path::join(&[cache_dir, &best_name[..best_len], subdir_cft]).to_zbox();
+    if is_browser_binary(&bin) {
+        return Some(bin);
     }
 
     // Fall back to the non-cft linux arm64 layout.
@@ -385,51 +447,33 @@ fn find_playwright_shell() -> Option<ZBox> {
             &best_name[..best_len],
             b"chrome-linux/headless_shell",
         ];
-        let bin2 = resolve_path::join_string_buf_z::<platform::Auto>(&mut bin_buf[..], &bin_parts2);
-        if bun_sys::is_executable_file_path(bin2) {
-            return Some(ZBox::from_bytes(&bin2[..]));
+        let bin2 = Path::join(&bin_parts2).to_zbox();
+        if is_browser_binary(&bin2) {
+            return Some(bin2);
         }
     }
     None
 }
 
-#[cfg(not(windows))]
+/// Returns `Bun__Chrome__ensure`'s success value.
 fn spawn(
-    vm: *mut VirtualMachine,
+    vm: &VirtualMachine,
     user_data_dir: Option<&CStr>,
     explicit_path: Option<&CStr>,
-    extra_argv: &[*const c_char],
+    extra_argv: &[CStrRef<'_>],
     stdout_inherit: bool,
     stderr_inherit: bool,
-) -> Result<Fd, bun_core::Error> {
+) -> crate::Result<i32> {
     {
-        // PERF(port): was arena bulk-free — all temp strings now individually heap-allocated.
-
-        let chrome = find_chrome(explicit_path).ok_or_else(|| bun_core::err!("ChromeNotFound"))?;
+        let chrome = find_chrome(explicit_path).ok_or(crate::Error::ChromeNotFound)?;
         scoped_log!(
             Chrome,
             "using chrome: {}",
             bstr::BStr::new(chrome.as_bytes())
         );
 
-        // One socketpair. Parent keeps fds[0], child gets fds[1] dup'd to BOTH
-        // fd 3 and fd 4. Chrome read(3)'s commands and write(4)'s replies —
-        // both hit the same socket. Parent end nonblocking so usockets recv
-        // returns EAGAIN; child end BLOCKING for Chrome's dedicated-thread
-        // read loop. O_NONBLOCK lives on the open file description (shared
-        // across dup2), so set it on fds[0] only — fds[0] and fds[1] are two
-        // different descriptions (peer sockets), the flag isn't shared across.
-        let fds: [Fd; 2] = bun_sys::socketpair(
-            libc::AF_UNIX as i32,
-            libc::SOCK_STREAM as i32,
-            0,
-            false, // .blocking
-        )?;
-        let fds = scopeguard::guard(fds, |fds| {
-            fds[0].close();
-            fds[1].close();
-        });
-        bun_sys::set_nonblocking(fds[0])?;
+        let event_loop = EventLoopHandle::init(vm.event_loop_ptr());
+        let mut endpoints = Endpoints::create(event_loop)?;
 
         // Minimal flags. --remote-debugging-pipe is the one that matters;
         // --headless works on both full Chrome (switches to headless mode) and
@@ -457,57 +501,49 @@ fn spawn(
                 &mut name_buf,
                 bun_core::fast_random(),
             )?;
-            let mut dir_buf = path_buffer_pool::get();
-            let dir_parts: [&[u8]; 2] = [bun_resolver::fs::RealFS::tmpdir_path(), name.as_bytes()];
-            let dir =
-                resolve_path::join_string_buf_z::<platform::Auto>(&mut dir_buf[..], &dir_parts);
-            bun_sys::mkdir(dir, 0o700)?;
+            let dir = Path::join(&[bun_resolver::fs::RealFS::tmpdir_path(), name.as_bytes()]);
+            bun_sys::mkdir(&dir, 0o700)?;
             let mut v = Vec::with_capacity(16 + dir.len());
             v.extend_from_slice(b"--user-data-dir=");
             v.extend_from_slice(&dir[..]);
             ZBox::from_vec(v)
         };
 
-        let mut argv: Vec<*const c_char> = vec![
-            chrome.as_ptr(),
-            data_dir.as_ptr(),
-            c"--remote-debugging-pipe".as_ptr(),
-            c"--headless".as_ptr(),
-            c"--no-first-run".as_ptr(),
-            c"--no-default-browser-check".as_ptr(),
-            c"--disable-gpu".as_ptr(), // headless CI has no GPU context
+        let mut argv: Vec<Option<CStrRef<'_>>> = vec![
+            Some(chrome.as_zstr().into()),
+            Some(data_dir.as_zstr().into()),
+            Some(c"--remote-debugging-pipe".into()),
+            Some(c"--headless".into()),
+            Some(c"--no-first-run".into()),
+            Some(c"--no-default-browser-check".into()),
+            Some(c"--disable-gpu".into()), // headless CI has no GPU context
             // Enterprise policy can force-install extensions (webRequest spam on
             // stderr). --disable-extensions is best-effort; mandatory extensions
             // may still load. --disable-background-networking shuts up GCM/update.
-            c"--disable-extensions".as_ptr(),
-            c"--disable-background-networking".as_ptr(),
+            Some(c"--disable-extensions".into()),
+            Some(c"--disable-background-networking".into()),
             // Throttling suite (playwright's chromiumSwitches.ts subset). These
             // gate rAF/setTimeout firing when the tab thinks it's backgrounded.
             // A headless target is "occluded" by definition; without these Chrome
             // throttles timers to 1 Hz and pauses rAF entirely.
-            c"--disable-background-timer-throttling".as_ptr(),
-            c"--disable-backgrounding-occluded-windows".as_ptr(),
-            c"--disable-renderer-backgrounding".as_ptr(),
+            Some(c"--disable-background-timer-throttling".into()),
+            Some(c"--disable-backgrounding-occluded-windows".into()),
+            Some(c"--disable-renderer-backgrounding".into()),
             // CDP message rate limiter — a burst of evaluates/clicks in a test
             // loop hits it otherwise. Playwright and puppeteer both ship this.
-            c"--disable-ipc-flooding-protection".as_ptr(),
+            Some(c"--disable-ipc-flooding-protection".into()),
             // No startup window — targets are Target.createTarget'd, not the
             // default about:blank. Saves one tab and the visual-complete wait.
-            c"--no-startup-window".as_ptr(),
+            Some(c"--no-startup-window".into()),
         ];
         // User extras last so they can override built-in flags (Chrome's
         // CommandLine last-wins for duplicate switches). Memory is the caller's
         // CString Vector — lives until Bun__Chrome__ensure returns, after which
         // posix_spawn has copied argv into the child.
-        for a in extra_argv {
-            argv.push(*a);
-        }
-        argv.push(core::ptr::null());
+        argv.extend(extra_argv.iter().copied().map(Some));
+        let argv = CStrList::from_unterminated(&mut argv);
 
-        // SAFETY: vm is the per-thread VirtualMachine (valid for the call);
-        // `transpiler.env` is set during VM init and lives for VM lifetime;
-        // `.map` is its `&mut Map` slot.
-        let env = unsafe { (*(*vm).transpiler.env).map.create_null_delimited_env_map() }?;
+        let env = vm.env_loader().map.to_envp();
 
         let opts = SpawnOptions {
             stdin: Stdio::Ignore,
@@ -521,75 +557,296 @@ fn spawn(
             } else {
                 Stdio::Ignore
             },
-            // fd 3 AND fd 4 both point at fds[1]. spawnProcess dup2's each
-            // .pipe entry to 3+index; passing the same fd twice gives Chrome
-            // the same socket at both positions.
-            extra_fds: vec![Stdio::Pipe(fds[1]), Stdio::Pipe(fds[1])].into_boxed_slice(),
-            argv0: Some(chrome.as_ptr()),
+            extra_fds: endpoints.child_fds(), // dup2'd to child fd 3 and 4, in order
+            argv0: argv.first(),
             ..SpawnOptions::default()
         };
 
-        // TODO(port): narrow error set — outer Result + inner bun_sys::Result
-        // SAFETY: `argv`/`env` are local null-terminated C-string arrays with
-        // argv[0] non-null; valid for this call.
-        let spawned =
-            unsafe { bun_spawn::spawn_process(&opts, argv.as_ptr(), env.as_ptr().cast()) }??;
+        let spawned = bun_spawn::spawn_process(&opts, argv, Some(env.as_list()))??;
 
-        // PORT NOTE: reshaped for borrowck — Zig's errdefer stays armed past
-        // this point (and would re-close fds on the WatchFailed path below);
-        // we disarm here and close explicitly on that path instead.
-        // TODO(port): verify Zig errdefer double-close of fds[1] on WatchFailed is intentional/idempotent.
-        let fds = scopeguard::ScopeGuard::into_inner(fds);
+        // Keeping our copies of the child's ends would mask Chrome's death (no EOF).
+        endpoints.close_child_ends();
 
-        // Parent doesn't need the child's end. POSIX_SPAWN_CLOEXEC_DEFAULT
-        // already closed our copy in the child (only fd 3/4 survive the exec);
-        // close our reference so Chrome's death EOF's our end.
-        fds[1].close();
-
-        // SAFETY: `vm` is the live thread-local VM; `event_loop()` is its
-        // per-thread `jsc::EventLoop`.
-        let event_loop = unsafe { EventLoopHandle::init((*vm).event_loop().cast()) };
-        let process =
-            NonNull::new(spawned.to_process(event_loop, false)).expect("toProcess returned null");
-        let self_ptr = bun_core::heap::into_raw(Box::new(ChromeProcess { process }));
-        // SAFETY: `self_ptr` is a freshly-allocated, exclusively-owned Box that
-        // owns `process` and outlives it.
-        unsafe {
-            (*process.as_ptr())
-                .set_exit_handler(ProcessExit::new(ProcessExitKind::ChromeProcess, self_ptr));
-        }
-        // SAFETY: process is live and exclusively owned here.
-        match unsafe { (*process.as_ptr()).watch() } {
-            Ok(()) => {
-                // Same weak-handle reasoning as HostProcess: parent exit →
-                // Chrome's fd 3 EOFs → DevToolsPipeHandler::Shutdown → exit.
-                // dispatchOnExit also SIGKILLs via Bun__Chrome__kill.
-                // SAFETY: process is live and exclusively owned here.
-                unsafe { (*process.as_ptr()).disable_keeping_event_loop_alive() };
-            }
-            Err(e) => {
-                scoped_log!(Chrome, "watch failed: {}", e);
-                // SAFETY: drop the strong ref we hold (Zig: `process.deref()`),
-                // then reclaim the Box (Zig: `bun.destroy(self)`).
-                unsafe {
-                    Process::deref(process.as_ptr());
-                    drop(bun_core::heap::take(self_ptr));
-                }
-                fds[0].close();
-                return Err(bun_core::err!("WatchFailed"));
-            }
-        }
-        INSTANCE.store(self_ptr, core::sync::atomic::Ordering::Relaxed);
-        // fd returned to C++ which adopts it into usockets. Not stored here —
-        // usockets owns it; we only own the process lifetime.
-        Ok(fds[0])
+        endpoints.attach(spawned.to_process_handle(event_loop))
     }
 }
 
 // Implemented in ChromeBackend.cpp. Rejects all pending CDP promises.
-// TODO(port): move to <runtime>_sys
 unsafe extern "C" {
     fn Bun__Chrome__died(signo: i32);
+}
+
+// --- POSIX transport: one socketpair --------------------------------------
+
+#[cfg(not(windows))]
+struct Endpoints {
+    parent: File,
+    /// `None` once closed.
+    child: Option<File>,
+}
+
+#[cfg(not(windows))]
+impl Endpoints {
+    fn create(_event_loop: EventLoopHandle) -> crate::Result<Endpoints> {
+        // Only our end goes nonblocking (for usockets); Chrome's reader thread wants its end blocking.
+        let [parent, child] = bun_sys::socketpair(
+            libc::AF_UNIX as i32,
+            libc::SOCK_STREAM as i32,
+            0,
+            false, // .blocking
+        )?;
+        let endpoints = Endpoints {
+            parent: File::from_fd(parent),
+            child: Some(File::from_fd(child)),
+        };
+        bun_sys::set_nonblocking(parent)?;
+        Ok(endpoints)
+    }
+
+    fn child_fds(&self) -> Box<[Stdio]> {
+        let child = self.child.as_ref().expect("endpoints live").fd();
+        // The one socket at both fd 3 (Chrome reads) and fd 4 (Chrome writes).
+        vec![Stdio::Pipe(child), Stdio::Pipe(child)].into_boxed_slice()
+    }
+
+    fn close_child_ends(&mut self) {
+        self.child = None;
+    }
+
+    /// Publishes the singleton and returns our fd for C++ to adopt.
+    fn attach(self, process: ProcessHandle) -> crate::Result<i32> {
+        let chrome = AliasableBox::new(ChromeProcess {
+            process,
+            retired: false,
+        });
+        let process = &chrome.process;
+        // SAFETY: `chrome` owns `process`, whose `Drop` detaches the handler.
+        let handler = unsafe { ProcessExit::of(chrome.as_ptr()) };
+        process.set_exit_handler(handler);
+        if let Err(e) = process.watch() {
+            scoped_log!(Chrome, "watch failed: {}", e);
+            return Err(crate::Error::WatchFailed);
+        }
+        // Same weak-handle reasoning as HostProcess: parent exit → Chrome's
+        // fd 3 EOFs → DevToolsPipeHandler::Shutdown → exit. dispatchOnExit
+        // also SIGKILLs via Bun__Chrome__kill.
+        process.disable_keeping_event_loop_alive();
+        PID.store(process.pid, Ordering::Relaxed);
+        unreaped().with_taken(|unreaped| unreaped.push(chrome));
+
+        debug_assert!(self.child.is_none());
+        // usockets owns the fd from here on; this module only owns the process.
+        Ok(self.parent.into_raw().native())
+    }
+}
+
+// --- Windows transport: two pipes -----------------------------------------
+
+#[cfg(windows)]
+struct Endpoints {
+    /// The child's fds 3 and 4; `None` once closed.
+    child: Option<[File; 2]>,
+    cmd: Pipe,
+    reply: Pipe,
+}
+
+#[cfg(windows)]
+impl Endpoints {
+    fn create(event_loop: EventLoopHandle) -> crate::Result<Endpoints> {
+        use bun_sys::windows::{PipeDirection, PipeMode, create_pipe_pair};
+        let create_pipe = |direction| {
+            let pair = create_pipe_pair(PipeMode::Overlapped, PipeMode::Synchronous, direction)
+                .map_err(|err| bun_sys::Error::from_win32(err, bun_sys::Tag::uv_pipe))?;
+            let ours = Pipe::new_exclusive(event_loop.loop_().port(), pair.ours);
+            // Pending commands keep the loop alive (Transport::updateKeepAlive), not the pipes.
+            ours.update_ref(false);
+            bun_sys::Result::Ok((ours, File::from(pair.theirs)))
+        };
+        let (cmd, cmd_child) = create_pipe(PipeDirection::Outbound)?;
+        let (reply, reply_child) = create_pipe(PipeDirection::Inbound)?;
+        Ok(Endpoints {
+            child: Some([cmd_child, reply_child]),
+            cmd,
+            reply,
+        })
+    }
+
+    fn child_fds(&self) -> Box<[Stdio]> {
+        let child = self.child.as_ref().expect("endpoints live");
+        child.iter().map(|file| Stdio::Pipe(file.fd())).collect()
+    }
+
+    fn close_child_ends(&mut self) {
+        self.child = None;
+    }
+
+    /// Moves our ends into a [`ChromeProcess`], starts reading replies, and publishes it.
+    fn attach(self, process: ProcessHandle) -> crate::Result<i32> {
+        let generation = GENERATION.load(Ordering::Relaxed).wrapping_add(1);
+        let chrome = AliasableBox::new(ChromeProcess {
+            process,
+            retired: false,
+            pipes: WindowsPipes {
+                reply: BufferedReader::init(),
+                cmd: StreamingWriter::default(),
+                generation,
+            },
+        });
+        let self_ptr = chrome.as_ptr();
+        let process = &chrome.process;
+        let pipes = &chrome.pipes;
+
+        // SAFETY: `owner` points to the boxed `pipes`, which holds the reader and the writer.
+        unsafe {
+            let owner = Owner::new(PollTag::ChromePipes, (&raw mut (*self_ptr).pipes).cast());
+            pipes.reply.set_owner(owner);
+            pipes.cmd.set_owner(owner);
+        }
+        pipes.cmd.set_pipe(self.cmd);
+        // Unlike POSIX the exit can't be delivered before we return (it comes
+        // through this thread's loop), so the exit handler is installed after.
+        let started = pipes
+            .reply
+            .start_with_pipe(self.reply)
+            .and_then(|()| process.watch());
+        if let Err(err) = started {
+            scoped_log!(Chrome, "read_start/watch failed: {}", err);
+            let _ = process.kill(9);
+            return Err(err.into());
+        }
+
+        // SAFETY: `chrome` owns `process`, whose `Drop` detaches the handler.
+        let handler = unsafe { ProcessExit::of(self_ptr) };
+        process.set_exit_handler(handler);
+        process.disable_keeping_event_loop_alive();
+        PID.store(process.pid, Ordering::Relaxed);
+        unreaped().with_taken(|unreaped| unreaped.push(chrome));
+        GENERATION.store(generation, Ordering::Relaxed);
+        Ok(0)
+    }
+}
+
+#[cfg(windows)]
+impl WindowsPipes {
+    fn close(&self) {
+        self.reply.deinit();
+        self.cmd.close(self);
+    }
+
+    pub(crate) fn on_io(&self, event: IoEvent) {
+        if let IoEvent::Write(_) = event {
+            return self.cmd.on_io(self, event);
+        }
+        let result = self
+            .reply
+            .read_chunks(bun_io::js_vm_ctx(), Some(event), |chunk, _| {
+                scoped_log!(Chrome, "read {} bytes", chunk.len());
+                PipeEvent::Data(Box::from(&*chunk)).post(self.generation);
+                true
+            });
+        if !matches!(result, ReadResult::Pending) {
+            PipeEvent::Closed.post(self.generation);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl WriteHandler for WindowsPipes {
+    fn on_write(&self, _: usize, _: WriteStatus) {}
+
+    fn on_error(&self, err: bun_sys::Error) {
+        scoped_log!(Chrome, "command pipe write failed: {}", err);
+        PipeEvent::Closed.post(self.generation);
+    }
+
+    fn on_close(&self) {}
+}
+
+/// What the reply pipe produced, handed to C++ from an event-loop task.
+#[cfg(windows)]
+enum PipeEvent {
+    Data(Box<[u8]>),
+    Closed,
+    Exited { signo: i32 },
+}
+
+#[cfg(windows)]
+pub(crate) struct QueuedEvent {
+    generation: u32,
+    event: PipeEvent,
+}
+
+#[cfg(windows)]
+impl PipeEvent {
+    fn post(self, generation: u32) {
+        // Not dispatched from `on_io`: C++ runs JS, which may retire this Chrome.
+        VirtualMachine::get().enqueue_task(bun_jsc::Task::from_boxed(Box::new(QueuedEvent {
+            generation,
+            event: self,
+        })));
+    }
+}
+
+#[cfg(windows)]
+impl bun_event_loop::BoxedTask for QueuedEvent {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ChromePipeEvent;
+    fn release_unrun(self: Box<Self>) {}
+    /// Enters no context.
+    fn context(&self) -> bun_event_loop::ContextId {
+        bun_event_loop::ContextId::NONE
+    }
+}
+
+#[cfg(windows)]
+impl QueuedEvent {
+    #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
+    pub(crate) fn deliver(self: Box<Self>) -> bun_jsc::JsResult<()> {
+        let queued = self;
+        if queued.generation != GENERATION.load(Ordering::Relaxed) {
+            scoped_log!(
+                Chrome,
+                "dropping event from replaced chrome (generation {})",
+                queued.generation
+            );
+            return Ok(());
+        }
+        // SAFETY: plain FFI; onData copies `bytes` before returning.
+        unsafe {
+            match queued.event {
+                PipeEvent::Data(bytes) => Bun__Chrome__onPipeData(bytes.as_ptr(), bytes.len()),
+                PipeEvent::Closed => Bun__Chrome__onPipeClosed(),
+                PipeEvent::Exited { signo } => Bun__Chrome__died(signo),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Transport::writeRaw on Windows. A write that fails surfaces as a Closed event, like any other loss of the transport. Safety: `data` points to `len` readable bytes.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__Chrome__writePipe(data: *const u8, len: usize) {
+    // SAFETY: caller contract.
+    let bytes = unsafe { bun_core::ffi::slice(data, len) };
+    unreaped().with_taken(|unreaped| {
+        let Some(chrome) = unreaped.last().filter(|chrome| !chrome.retired) else {
+            return; // Chrome already exited; the Exited event is on its way to C++
+        };
+        scoped_log!(Chrome, "write {} bytes", len);
+        let cmd = &chrome.pipes.cmd;
+        if cmd.has_pending_data() {
+            cmd.enqueue(bytes);
+        } else {
+            cmd.try_write(&chrome.pipes, &[bytes]);
+        }
+    });
+}
+
+// Implemented in ChromeBackend.cpp.
+#[cfg(windows)]
+unsafe extern "C" {
+    fn Bun__Chrome__onPipeData(data: *const u8, len: usize);
+    fn Bun__Chrome__onPipeClosed();
 }
 
 // --- DevToolsActivePort discovery -------------------------------------------
@@ -617,6 +874,9 @@ fn read_dev_tools_active_port(out_buf: &mut Vec<u8>) -> Option<()> {
     let root = getenv_z(zstr!("LOCALAPPDATA"))?;
     #[cfg(not(windows))]
     let root = getenv_z(zstr!("HOME"))?;
+    if !bun_paths::is_absolute(root) {
+        return None;
+    }
 
     #[cfg(target_os = "macos")]
     let candidates: &[&[u8]] = &[
@@ -654,17 +914,15 @@ fn read_dev_tools_active_port(out_buf: &mut Vec<u8>) -> Option<()> {
     )))]
     let candidates: &[&[u8]] = &[];
 
-    let mut path_buf = path_buffer_pool::get();
     for rel in candidates {
-        let path =
-            resolve_path::join_abs_string_buf_z::<platform::Auto>(root, &mut path_buf[..], &[rel]);
-        let contents: Vec<u8> = match bun_sys::File::read_from(Fd::cwd(), path) {
+        let path = Path::resolve(&[root, rel]);
+        let contents: Vec<u8> = match bun_sys::File::read_from(Fd::cwd(), &path) {
             Err(_) => continue, // ENOENT or EACCES — try next
             Ok(c) => c,
         };
 
         // Parse: line 1 = port, line 2 = path.
-        let mut lines = contents.split(|b| *b == b'\n');
+        let mut lines = strings::split(&contents, b"\n");
         let port_str = match lines.next() {
             Some(s) => strings::trim(s, b" \r\t"),
             None => continue,
@@ -708,7 +966,7 @@ fn read_dev_tools_active_port(out_buf: &mut Vec<u8>) -> Option<()> {
 /// # Safety
 /// `out_buf` must point to at least `out_cap` writable bytes.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__Chrome__autoDetect(out_buf: *mut u8, out_cap: usize) -> usize {
+unsafe extern "C" fn Bun__Chrome__autoDetect(out_buf: *mut u8, out_cap: usize) -> usize {
     let mut buf: Vec<u8> = Vec::new();
     if read_dev_tools_active_port(&mut buf).is_some() {
         if buf.len() > out_cap {
@@ -722,5 +980,3 @@ pub(crate) unsafe extern "C" fn Bun__Chrome__autoDetect(out_buf: *mut u8, out_ca
     }
     0
 }
-
-// ported from: src/runtime/webview/ChromeProcess.zig

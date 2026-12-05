@@ -2,7 +2,7 @@
 // The container itself now lives in `bun_collections::SmallList` (a thin
 // `#[repr(transparent)]` newtype over `smallvec::SmallVec<[T; N]>`). This file
 // keeps only the CSS-domain pieces that depend on `bun_css` types — the
-// `ImageFallback` protocol and the two `getFallbacks` comptime branches —
+// `ImageFallback` protocol and the two `get_fallbacks` flavors —
 // which the orphan rule prevents from living on the foreign `SmallList` type
 // as inherent methods.
 //
@@ -17,7 +17,6 @@
 // `grow_capacity`, manual `Drop`, and `SmallListIntoIter` (~800 lines of
 // `unsafe`) were a direct port of servo/rust-smallvec; that loop is now closed
 // back onto the upstream crate.
-// ported from: src/css/small_list.zig
 
 pub use bun_collections::SmallList;
 
@@ -28,17 +27,18 @@ pub use bun_collections::SmallList;
 // trait at the call site instead.)
 
 // ─── getFallbacks ──────────────────────────────────────────────────────────
-// The Zig version uses `@hasDecl(T, "getImage")` and `T == TextShadow` comptime
-// dispatch with a comptime-computed return type. In Rust this becomes a trait
-// with associated type for the return.
 
-/// Duck-typed protocol from the Zig source (`@hasDecl(T, "getImage")`): any
+/// Protocol for any
 /// value type that carries an `Image` and can produce color/prefix fallbacks
 /// of itself. Implemented by `values::image::Image` and
 /// `properties::background::Background`.
-pub trait ImageFallback: Sized {
-    fn get_image(&self) -> &crate::values::image::Image;
-    fn with_image(&self, arena: &bun_alloc::Arena, image: crate::values::image::Image) -> Self;
+pub trait ImageFallback<'bump>: Sized {
+    fn get_image(&self) -> &crate::values::image::Image<'bump>;
+    fn with_image(
+        &self,
+        arena: &bun_alloc::Arena,
+        image: crate::values::image::Image<'bump>,
+    ) -> Self;
     fn get_fallback(
         &self,
         arena: &bun_alloc::Arena,
@@ -53,14 +53,14 @@ pub trait ImageFallback: Sized {
 // `ImageFallback for Image` is implemented alongside the type in
 // `crate::values::image` to avoid a duplicate impl here.
 
-/// Port of Zig `SmallList(T, N).getFallbacks` for the `@hasDecl(T, "getImage")`
-/// branch. The TextShadow branch is `get_fallbacks_text_shadow`.
+/// `getFallbacks` for `ImageFallback` element types.
+/// The TextShadow variant is `get_fallbacks_text_shadow`.
 ///
 /// Free-standing (was an inherent on `SmallList<T,1>`) so it can live in this
 /// crate now that `SmallList` is foreign. The lone caller threads `self`
 /// explicitly.
 #[inline]
-pub(crate) fn get_fallbacks<T: ImageFallback>(
+pub(crate) fn get_fallbacks<'bump, T: ImageFallback<'bump>>(
     this: &mut SmallList<T, 1>,
     arena: &bun_alloc::Arena,
     targets: &crate::targets::Targets,
@@ -68,21 +68,20 @@ pub(crate) fn get_fallbacks<T: ImageFallback>(
     fallbacks_gated::get_fallbacks_image(this, arena, targets)
 }
 
-pub use fallbacks_gated::{get_fallbacks_image, get_fallbacks_text_shadow};
+pub(crate) use fallbacks_gated::get_fallbacks_text_shadow;
 
-pub mod fallbacks_gated {
+pub(crate) mod fallbacks_gated {
     use super::*;
     use crate::css_parser as css;
     use crate::properties::text::TextShadow;
 
-    // TODO(port): trait bound placeholder — any T with getImage()/withImage()/getFallback()/getNecessaryFallbacks()
-    pub fn get_fallbacks_image<T>(
+    pub(crate) fn get_fallbacks_image<'bump, T>(
         this: &mut SmallList<T, 1>,
         arena: &bun_alloc::Arena,
         targets: &css::targets::Targets,
     ) -> Vec<SmallList<T, 1>>
     where
-        T: super::ImageFallback,
+        T: super::ImageFallback<'bump>,
     {
         use css::css_values::color::ColorFallbackKind;
         // Determine what vendor prefixes and color fallbacks are needed.
@@ -130,7 +129,7 @@ pub mod fallbacks_gated {
         }
 
         #[inline]
-        fn prefix_helper<T: ImageFallback>(
+        fn prefix_helper<'bump, T: ImageFallback<'bump>>(
             prefix: &'static str,
             pfs: css::VendorPrefix,
             pfi: &SmallList<T, 1>,
@@ -187,7 +186,7 @@ pub mod fallbacks_gated {
         res
     }
 
-    pub fn get_fallbacks_text_shadow(
+    pub(crate) fn get_fallbacks_text_shadow(
         this: &mut SmallList<TextShadow, 1>,
         arena: &bun_alloc::Arena,
         targets: &css::targets::Targets,

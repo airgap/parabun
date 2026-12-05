@@ -2,6 +2,7 @@
 #include "JSSecretKeyObject.h"
 #include "CryptoUtil.h"
 #include "helpers.h"
+#include "NodeCryptoJob.h"
 #include "NodeValidator.h"
 
 using namespace JSC;
@@ -19,10 +20,6 @@ SecretKeyJobCtx::SecretKeyJobCtx(SecretKeyJobCtx&& other)
 {
 }
 
-extern "C" void Bun__SecretKeyJobCtx__runTask(SecretKeyJobCtx* ctx, JSGlobalObject* lexicalGlobalObject)
-{
-    ctx->runTask(lexicalGlobalObject);
-}
 void SecretKeyJobCtx::runTask(JSGlobalObject* lexicalGlobalObject)
 {
     Vector<uint8_t> key;
@@ -35,11 +32,7 @@ void SecretKeyJobCtx::runTask(JSGlobalObject* lexicalGlobalObject)
     m_result = WTF::move(key);
 }
 
-extern "C" void Bun__SecretKeyJobCtx__runFromJS(SecretKeyJobCtx* ctx, JSGlobalObject* lexicalGlobalObject, JSC::JSValue callback)
-{
-    ctx->runFromJS(lexicalGlobalObject, callback);
-}
-void SecretKeyJobCtx::runFromJS(JSGlobalObject* lexicalGlobalObject, JSC::JSValue callback)
+JSCallbackArgs SecretKeyJobCtx::runFromJS(JSGlobalObject* lexicalGlobalObject)
 {
     VM& vm = lexicalGlobalObject->vm();
     ThrowScope scope = DECLARE_THROW_SCOPE(vm);
@@ -47,49 +40,17 @@ void SecretKeyJobCtx::runFromJS(JSGlobalObject* lexicalGlobalObject, JSC::JSValu
 
     if (!m_result) {
         JSObject* err = createError(lexicalGlobalObject, ErrorCode::ERR_CRYPTO_OPERATION_FAILED, "key generation failed"_s);
-        Bun__EventLoop__runCallback1(lexicalGlobalObject, JSValue::encode(callback), JSValue::encode(jsUndefined()), JSValue::encode(err));
-        return;
+        RETURN_IF_EXCEPTION(scope, {});
+        return { err };
     }
 
     KeyObject keyObject = KeyObject::create(WTF::move(*m_result));
 
     Structure* structure = globalObject->m_JSSecretKeyObjectClassStructure.get(lexicalGlobalObject);
     JSSecretKeyObject* secretKey = JSSecretKeyObject::create(vm, structure, lexicalGlobalObject, WTF::move(keyObject));
+    RETURN_IF_EXCEPTION(scope, {});
 
-    Bun__EventLoop__runCallback2(lexicalGlobalObject,
-        JSValue::encode(callback),
-        JSValue::encode(jsUndefined()),
-        JSValue::encode(jsNull()),
-        JSValue::encode(secretKey));
-}
-
-extern "C" void Bun__SecretKeyJobCtx__deinit(SecretKeyJobCtx* ctx)
-{
-    ctx->deinit();
-}
-void SecretKeyJobCtx::deinit()
-{
-    delete this;
-}
-
-extern "C" SecretKeyJob* Bun__SecretKeyJob__create(JSC::JSGlobalObject*, SecretKeyJobCtx*, EncodedJSValue callback);
-SecretKeyJob* SecretKeyJob::create(JSC::JSGlobalObject* lexicalGlobalObject, size_t length, JSC::JSValue callback)
-{
-    SecretKeyJobCtx* ctx = new SecretKeyJobCtx(length);
-    return Bun__SecretKeyJob__create(lexicalGlobalObject, ctx, JSValue::encode(callback));
-}
-
-extern "C" void Bun__SecretKeyJob__schedule(SecretKeyJob* job);
-void SecretKeyJob::schedule()
-{
-    Bun__SecretKeyJob__schedule(this);
-}
-
-extern "C" void Bun__SecretKeyJob__createAndSchedule(JSC::JSGlobalObject*, SecretKeyJobCtx*, EncodedJSValue callback);
-void SecretKeyJob::createAndSchedule(JSC::JSGlobalObject* lexicalGlobalObject, SecretKeyJobCtx&& ctx, JSC::JSValue callback)
-{
-    SecretKeyJobCtx* ctxCopy = new SecretKeyJobCtx(WTF::move(ctx));
-    return Bun__SecretKeyJob__createAndSchedule(lexicalGlobalObject, ctxCopy, JSValue::encode(callback));
+    return { jsNull(), secretKey };
 }
 
 std::optional<SecretKeyJobCtx> SecretKeyJobCtx::fromJS(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSValue typeValue, JSC::JSValue optionsValue)
@@ -150,7 +111,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGenerateKey, (JSC::JSGlobalObject * lexicalGlobalObje
     EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
     RETURN_IF_EXCEPTION(scope, {});
 
-    SecretKeyJob::createAndSchedule(lexicalGlobalObject, WTF::move(ctx.value()), callbackValue);
+    NodeCryptoJob::schedule<SecretKeyJobCtx>(lexicalGlobalObject, callbackValue, WTF::move(ctx.value()));
 
     return JSValue::encode(jsUndefined());
 }

@@ -1,5 +1,6 @@
 #include "CryptoGenKeyPair.h"
 #include "helpers.h"
+#include "NodeCryptoJob.h"
 #include "NodeValidator.h"
 #include "CryptoUtil.h"
 #include "BunProcess.h"
@@ -17,8 +18,12 @@ using namespace JSC;
 
 namespace Bun {
 
-void KeyPairJobCtx::runTask(JSGlobalObject* globalObject, ncrypto::EVPKeyCtxPointer& keyCtx)
+void KeyPairJobCtx::generate(const ncrypto::EVPKeyCtxPointer& keyCtx)
 {
+    if (!keyCtx) {
+        return;
+    }
+
     EVP_PKEY* pkey = nullptr;
     if (!EVP_PKEY_keygen(keyCtx.get(), &pkey)) {
         m_opensslError = ERR_get_error();
@@ -29,44 +34,33 @@ void KeyPairJobCtx::runTask(JSGlobalObject* globalObject, ncrypto::EVPKeyCtxPoin
     m_keyObj = KeyObject::create(CryptoKeyType::Private, WTF::move(key));
 }
 
-void KeyPairJobCtx::runFromJS(JSGlobalObject* lexicalGlobalObject, JSValue callback)
+JSCallbackArgs KeyPairJobCtx::runFromJS(JSGlobalObject* lexicalGlobalObject)
 {
     VM& vm = lexicalGlobalObject->vm();
     ThrowScope scope = DECLARE_THROW_SCOPE(vm);
 
-    auto exceptionCallback = [lexicalGlobalObject, callback](JSValue exceptionValue) {
-        Bun__EventLoop__runCallback1(lexicalGlobalObject, JSValue::encode(callback), JSValue::encode(jsUndefined()), JSValue::encode(exceptionValue));
-    };
-
     if (!m_keyObj.data()) {
         JSValue err = createCryptoError(lexicalGlobalObject, scope, m_opensslError, "key generation failed"_s);
-        Bun__EventLoop__runCallback1(lexicalGlobalObject, JSValue::encode(callback), JSValue::encode(jsUndefined()), JSValue::encode(err));
-        return;
+        RETURN_IF_EXCEPTION(scope, {});
+        return { err };
     }
 
     JSValue publicKeyValue = m_keyObj.exportPublic(lexicalGlobalObject, scope, m_publicKeyEncoding);
     if (scope.exception()) [[unlikely]] {
-        JSValue exceptionValue = scope.exception();
+        // The thrown Error, not the Exception cell (node parity).
+        JSValue exceptionValue = scope.exception()->value();
         (void)scope.tryClearException();
-        exceptionCallback(exceptionValue);
-        return;
+        return { exceptionValue };
     }
 
     JSValue privateKeyValue = m_keyObj.exportPrivate(lexicalGlobalObject, scope, m_privateKeyEncoding);
     if (scope.exception()) [[unlikely]] {
-        JSValue exceptionValue = scope.exception();
+        JSValue exceptionValue = scope.exception()->value();
         (void)scope.tryClearException();
-        exceptionCallback(exceptionValue);
-        return;
+        return { exceptionValue };
     }
 
-    Bun__EventLoop__runCallback3(
-        lexicalGlobalObject,
-        JSValue::encode(callback),
-        JSValue::encode(jsUndefined()),
-        JSValue::encode(jsNull()),
-        JSValue::encode(publicKeyValue),
-        JSValue::encode(privateKeyValue));
+    return { jsNull(), publicKeyValue, privateKeyValue };
 }
 
 KeyEncodingConfig parseKeyEncodingConfig(JSGlobalObject* globalObject, ThrowScope& scope, JSValue keyTypeValue, JSValue optionsValue)
@@ -117,6 +111,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGenerateKeyPair, (JSC::JSGlobalObject * globalObject,
 {
     VM& vm = globalObject->vm();
     ThrowScope scope = DECLARE_THROW_SCOPE(vm);
+    ncrypto::ClearErrorOnReturn clearErrorOnReturn;
 
     JSValue typeValue = callFrame->argument(0);
     JSValue optionsValue = callFrame->argument(1);
@@ -150,36 +145,36 @@ JSC_DEFINE_HOST_FUNCTION(jsGenerateKeyPair, (JSC::JSGlobalObject * globalObject,
         std::optional<RsaKeyPairJobCtx> ctx = RsaKeyPairJobCtx::fromJS(globalObject, scope, typeView, optionsValue, config);
         EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
         RETURN_IF_EXCEPTION(scope, {});
-        RsaKeyPairJob::createAndSchedule(globalObject, WTF::move(*ctx), callbackValue);
+        NodeCryptoJob::schedule<RsaKeyPairJobCtx>(globalObject, callbackValue, WTF::move(*ctx));
         return JSValue::encode(jsUndefined());
     }
     if (typeView == "dsa"_s) {
         std::optional<DsaKeyPairJobCtx> ctx = DsaKeyPairJobCtx::fromJS(globalObject, scope, typeView, optionsValue, config);
         EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
         RETURN_IF_EXCEPTION(scope, {});
-        DsaKeyPairJob::createAndSchedule(globalObject, WTF::move(*ctx), callbackValue);
+        NodeCryptoJob::schedule<DsaKeyPairJobCtx>(globalObject, callbackValue, WTF::move(*ctx));
         return JSValue::encode(jsUndefined());
     }
     if (typeView == "ec"_s) {
         std::optional<EcKeyPairJobCtx> ctx = EcKeyPairJobCtx::fromJS(globalObject, scope, typeView, optionsValue, config);
         EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
         RETURN_IF_EXCEPTION(scope, {});
-        EcKeyPairJob::createAndSchedule(globalObject, WTF::move(*ctx), callbackValue);
+        NodeCryptoJob::schedule<EcKeyPairJobCtx>(globalObject, callbackValue, WTF::move(*ctx));
         return JSValue::encode(jsUndefined());
     }
     // TODO: should just get `id` here
-    if (typeView == "ed25519"_s || typeView == "ed448"_s || typeView == "x25519"_s || typeView == "x448"_s) {
+    if (typeView == "ed25519"_s || typeView == "ed448"_s || typeView == "x25519"_s || typeView == "x448"_s || pqcKeyTypeToNid(typeView)) {
         std::optional<NidKeyPairJobCtx> ctx = NidKeyPairJobCtx::fromJS(globalObject, scope, typeView, optionsValue, config);
         EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
         RETURN_IF_EXCEPTION(scope, {});
-        NidKeyPairJob::createAndSchedule(globalObject, WTF::move(*ctx), callbackValue);
+        NodeCryptoJob::schedule<NidKeyPairJobCtx>(globalObject, callbackValue, WTF::move(*ctx));
         return JSValue::encode(jsUndefined());
     }
     if (typeView == "dh"_s) {
         std::optional<DhKeyPairJobCtx> ctx = DhKeyPairJobCtx::fromJS(globalObject, scope, typeView, optionsValue, config);
         EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
         RETURN_IF_EXCEPTION(scope, {});
-        DhKeyPairJob::createAndSchedule(globalObject, WTF::move(*ctx), callbackValue);
+        NodeCryptoJob::schedule<DhKeyPairJobCtx>(globalObject, callbackValue, WTF::move(*ctx));
         return JSValue::encode(jsUndefined());
     }
 
@@ -190,6 +185,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGenerateKeyPairSync, (JSGlobalObject * globalObject, 
 {
     VM& vm = globalObject->vm();
     ThrowScope scope = DECLARE_THROW_SCOPE(vm);
+    ncrypto::ClearErrorOnReturn clearErrorOnReturn;
 
     JSValue typeValue = callFrame->argument(0);
     JSValue optionsValue = callFrame->argument(1);
@@ -218,12 +214,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGenerateKeyPairSync, (JSGlobalObject * globalObject, 
         std::optional<RsaKeyPairJobCtx> ctx = RsaKeyPairJobCtx::fromJS(globalObject, scope, typeView, optionsValue, config);
         EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
         RETURN_IF_EXCEPTION(scope, {});
-        ncrypto::EVPKeyCtxPointer keyCtx = ctx->setup();
-        if (!keyCtx) {
-            throwCryptoError(globalObject, scope, ctx->err());
-            return {};
-        }
-        ctx->runTask(globalObject, keyCtx);
+        ctx->runTask(globalObject);
         if (!ctx->m_keyObj.data()) {
             throwCryptoError(globalObject, scope, ctx->err());
             return {};
@@ -236,12 +227,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGenerateKeyPairSync, (JSGlobalObject * globalObject, 
         auto ctx = DsaKeyPairJobCtx::fromJS(globalObject, scope, typeView, optionsValue, config);
         EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
         RETURN_IF_EXCEPTION(scope, {});
-        ncrypto::EVPKeyCtxPointer keyCtx = ctx->setup();
-        if (!keyCtx) {
-            throwCryptoError(globalObject, scope, ctx->err());
-            return {};
-        }
-        ctx->runTask(globalObject, keyCtx);
+        ctx->runTask(globalObject);
         if (!ctx->m_keyObj.data()) {
             throwCryptoError(globalObject, scope, ctx->err());
             return {};
@@ -254,12 +240,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGenerateKeyPairSync, (JSGlobalObject * globalObject, 
         auto ctx = EcKeyPairJobCtx::fromJS(globalObject, scope, typeView, optionsValue, config);
         EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
         RETURN_IF_EXCEPTION(scope, {});
-        ncrypto::EVPKeyCtxPointer keyCtx = ctx->setup();
-        if (!keyCtx) {
-            throwCryptoError(globalObject, scope, ctx->err());
-            return {};
-        }
-        ctx->runTask(globalObject, keyCtx);
+        ctx->runTask(globalObject);
         if (!ctx->m_keyObj.data()) {
             throwCryptoError(globalObject, scope, ctx->err());
             return {};
@@ -268,16 +249,11 @@ JSC_DEFINE_HOST_FUNCTION(jsGenerateKeyPairSync, (JSGlobalObject * globalObject, 
         RETURN_IF_EXCEPTION(scope, {});
         privateKeyValue = ctx->m_keyObj.exportPrivate(globalObject, scope, ctx->m_privateKeyEncoding);
         RETURN_IF_EXCEPTION(scope, {});
-    } else if (typeView == "ed25519"_s || typeView == "ed448"_s || typeView == "x25519"_s || typeView == "x448"_s) {
+    } else if (typeView == "ed25519"_s || typeView == "ed448"_s || typeView == "x25519"_s || typeView == "x448"_s || pqcKeyTypeToNid(typeView)) {
         auto ctx = NidKeyPairJobCtx::fromJS(globalObject, scope, typeView, optionsValue, config);
         EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
         RETURN_IF_EXCEPTION(scope, {});
-        ncrypto::EVPKeyCtxPointer keyCtx = ctx->setup();
-        if (!keyCtx) {
-            throwCryptoError(globalObject, scope, ctx->err());
-            return {};
-        }
-        ctx->runTask(globalObject, keyCtx);
+        ctx->runTask(globalObject);
         if (!ctx->m_keyObj.data()) {
             throwCryptoError(globalObject, scope, ctx->err());
             return {};
@@ -290,12 +266,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGenerateKeyPairSync, (JSGlobalObject * globalObject, 
         auto ctx = DhKeyPairJobCtx::fromJS(globalObject, scope, typeView, optionsValue, config);
         EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
         RETURN_IF_EXCEPTION(scope, {});
-        ncrypto::EVPKeyCtxPointer keyCtx = ctx->setup();
-        if (!keyCtx) {
-            throwCryptoError(globalObject, scope, ctx->err());
-            return {};
-        }
-        ctx->runTask(globalObject, keyCtx);
+        ctx->runTask(globalObject);
         if (!ctx->m_keyObj.data()) {
             throwCryptoError(globalObject, scope, ctx->err());
             return {};
@@ -308,9 +279,9 @@ JSC_DEFINE_HOST_FUNCTION(jsGenerateKeyPairSync, (JSGlobalObject * globalObject, 
         return ERR::INVALID_ARG_VALUE(scope, globalObject, "type"_s, typeValue, "must be a supported key type"_s);
     }
 
-    result->putDirect(vm, Identifier::fromString(vm, "publicKey"_s), publicKeyValue);
+    Bun::putDirectNamed(vm, result, "publicKey"_s, publicKeyValue);
     RETURN_IF_EXCEPTION(scope, {});
-    result->putDirect(vm, Identifier::fromString(vm, "privateKey"_s), privateKeyValue);
+    Bun::putDirectNamed(vm, result, "privateKey"_s, privateKeyValue);
     return JSValue::encode(result);
 }
 

@@ -1,179 +1,212 @@
 //! `JSBundleCompletionTask` — owns one in-flight `Bun.build()`.
-//!
-//! LAYERING: this type lives in `bun_runtime` (not `bun_bundler_jsc`) because
-//! its fields name `bun_runtime` types (`JSBundler::Config`, `Plugin`,
-//! `HTMLBundle::Route`). `bun_bundler_jsc` is a lower-tier crate and cannot
-//! depend on `bun_runtime`; keeping the struct there forces an opaque stub at
-//! every use site. The struct is defined here and `bun_bundler_jsc` consumes it
-//! through the `bun_bundler::bundle_v2::CompletionStruct` trait
-//! (layout-agnostic).
 
 use bun_options_types::TargetExt as _;
-use core::ptr::{self, NonNull};
+use core::cell::Cell;
+use core::ptr::NonNull;
 use std::io::Write as _;
 
 use bun_alloc::Arena;
-use bun_bundler::bundle_v2::{
-    BundleV2, BundleV2Result, CompletionStruct, FileMap as Bv2FileMap,
-    JSBundleCompletionTask as Bv2OpaqueCompletion, JSBundlerPlugin, dispatch,
-};
+use bun_bundler::aot::PluginSetup;
+use bun_bundler::bundle_v2::{BuildResult, BundleV2, dispatch};
 use bun_bundler::options::{self, OutputFile, OutputKind, Side};
 use bun_bundler::output_file::Value as OutputFileValue;
 use bun_bundler::transpiler::Transpiler;
-use bun_core::String as BunString;
 use bun_core::env::OperatingSystem;
-use bun_io::KeepAlive;
-use bun_jsc::AnyTask::AnyTask;
+use bun_event_loop::BoxedTask;
+use bun_io::JsKeepAlive;
+use bun_jsc::ConcurrentTask::ConcurrentTask;
 use bun_jsc::WorkPool;
-use bun_jsc::event_loop::EventLoop;
-use bun_jsc::{self as jsc, JSGlobalObject, JSPromise, JSValue};
+use bun_jsc::bun_string_jsc;
+use bun_jsc::{self as jsc, JSGlobalObject, JSPromise, JSValue, JsPtr, LogJsc as _};
 use bun_options_types::WindowsOptions;
 use bun_options_types::schema::api;
-use bun_paths::resolve_path::{join_abs_string, join_abs_string_buf, platform};
-use bun_paths::{self as paths, PathBuffer, SEP};
+use bun_paths::{self as paths};
 use bun_ptr::BackRef;
-use bun_ptr::RefCount;
+use bun_resolver::resolve_keeping_sep;
 use bun_standalone_graph::StandaloneModuleGraph::{
-    CompileErrorReason, CompileResult, Flags as StandaloneFlags, target_base_public_path,
-    to_executable,
+    CompileErrorReason, CompileResult, Flags as StandaloneFlags, RuntimeOptions,
+    target_base_public_path, to_executable,
 };
+use bun_standalone_graph::executable_request::ExecutableAdditions;
 use bun_sys::Dir;
 #[cfg(not(windows))]
 use bun_sys::OpenDirOptions;
 
-use crate::api::js_bundler::BuildArtifact;
-use crate::api::js_bundler::js_bundler::{Config as JSBundlerConfig, Plugin, PluginJscExt};
-use crate::api::output_file_jsc::OutputFileJsc as _;
-use crate::node::fs::{self as node_fs, NodeFS, args as fs_args};
-use crate::node::types::{
-    Encoding, FileSystemFlags, PathLike, PathOrFileDescriptor, StringOrBuffer,
+use crate::api::js_bundler::js_bundler::{
+    CompileOptions, Config as JSBundlerConfig, OwnedPlugin, Plugin, PluginJscExt,
 };
+use crate::api::output_file_jsc::OutputFileJsc as _;
+use crate::cli::compile_command::BundlerInputs;
+use crate::node::fs::{self as node_fs, NodeFS, args as fs_args};
+use crate::node::types::{FileSystemFlags, PathLike, PathOrFileDescriptor, StringOrBuffer};
 use crate::server::html_bundle;
 
-/// Mirrors Zig `BundleV2.JSBundleCompletionTask`. See module doc for the
-/// layering rationale.
-// `bun.ptr.ThreadSafeRefCount(@This(), "ref_count", deinit, .{})`
-// NOTE: comment says ThreadSafeRefCount but field is `RefCount<Self>` — pre-
-// existing port discrepancy, not addressed by the dedup.
-#[derive(bun_ptr::RefCounted)]
-#[ref_count(destroy = Self::deinit, debug_name = "JSBundleCompletionTask")]
-pub struct JSBundleCompletionTask {
-    pub ref_count: RefCount<Self>,
-    pub config: JSBundlerConfig,
-    // BACKREF — the JS-thread `EventLoop` outlives every completion task; safe
-    // `Deref` so call sites read `self.jsc_event_loop.enqueue_task_concurrent(..)`.
-    pub jsc_event_loop: BackRef<EventLoop>,
-    pub task: AnyTask,
-    pub global_this: BackRef<JSGlobalObject>,
-    pub promise: jsc::JSPromiseStrong,
-    pub poll_ref: KeepAlive,
-    pub env: *mut bun_dotenv::Loader<'static>,
-    pub log: bun_ast::Log,
-    pub cancelled: bool,
+#[path = "bundle_thread.rs"]
+mod bundle_thread;
+pub(crate) use bundle_thread::{StuckBuildsProbe, park, unpark};
+#[path = "compile_ahead_of_time.rs"]
+mod compile_ahead_of_time;
 
-    pub html_build_task: Option<*mut html_bundle::Route>,
+/// Goes to the bundle thread and comes back with the result.
+pub(crate) struct JSBundleCompletionTask {
+    config: JSBundlerConfig,
+    /// The context whose script called `Bun.build`. The build cannot be cancelled in a live VM
+    /// (see `arm_owner` below), so one for a `Bun.ModuleGraph` that stopped meanwhile runs to
+    /// its end and its result is dropped.
+    context: jsc::ContextId,
+    /// This build's copy of the VM's env.
+    env: bun_dotenv::Loader,
+    log: bun_ast::Log,
+    result: bun_bundler::Result<BuildResult>,
+    plugins: Option<JsPtr<Plugin>>,
+    declarations: Option<DeclarationOutputs>,
+    /// Owned. Not a `Box`: the JS thread uses it while this task is on the bundle thread.
+    js: JsPtr<BundleJs>,
+}
 
-    pub result: BundleV2Result,
+/// What stays on the JS thread.
+struct BundleJs {
+    global_this: BackRef<JSGlobalObject>,
+    owner: BuildOwner,
+    _keep_alive: JsKeepAlive,
+    /// Set when the realm stops: `finish` does not deliver.
+    cancelled: Cell<bool>,
+    /// Armed from `schedule` until `finish`: the realm gives up on the result when it stops.
+    abort_handle: jsc::AbortHandleOf<Self>,
+    caller: CallerOfTheBuild,
+}
 
-    /// intrusive queue link (UnboundedQueue)
-    pub next: bun_threading::Link<JSBundleCompletionTask>,
-    /// arena-owned by BundleThread heap
-    pub transpiler: *mut BundleV2<'static>,
-    pub plugins: Option<NonNull<Plugin>>,
-    pub started_at_ns: u64,
+pub(crate) enum BuildOwner {
+    Promise {
+        promise: jsc::JSPromiseStrong,
+        plugins: Option<OwnedPlugin>,
+    },
+    Route {
+        route: html_bundle::PendingBuild,
+        /// Owned by the route's server.
+        plugins: Option<NonNull<Plugin>>,
+        started_at_ns: u64,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Deliver,
+    Abandon,
+}
+
+struct DeclarationOutputs {
+    loaders: bun_ast::LoaderHashTable,
+    typed_files_skipped_for: Option<&'static str>,
+    writes_typed_files: bool,
+    drops_source_maps: bool,
+}
+
+/// The build's tie to the script that called `Bun.build`. When that script's context stops (its
+/// `Bun.ModuleGraph` is disposed) the build itself goes on — a live VM cannot cancel one — but
+/// what its plugins were asked and have not answered is answered now, as cancelled: their
+/// callbacks ran in that context, so whatever they were waiting for went with it.
+struct CallerOfTheBuild {
+    /// Armed in the context that called `Bun.build`, when that is a `Bun.ModuleGraph`'s.
+    handle: jsc::AbortHandleOf<Self>,
+    plugins: Option<NonNull<Plugin>>,
+}
+
+impl CallerOfTheBuild {
+    fn tombstone_plugins(&self) {
+        if let Some(plugins) = self.plugins {
+            // SAFETY: `BundleJs.owner` keeps them, or its route keeps its server, whose plugins both callers of `Route::on_plugins_resolved` pass.
+            unsafe { plugins.as_ref() }.tombstone();
+        }
+    }
+}
+
+jsc::impl_abort_handle_owner!(CallerOfTheBuild, handle, |this, _cause| {
+    // SAFETY: trait contract — `this` is live (armed ⇒ its completion has not run).
+    unsafe { &*this }.tombstone_plugins()
+});
+
+jsc::impl_abort_handle_owner!(BundleJs, abort_handle, |this, _cause| {
+    // The VM does not wait behind other VMs' builds.
+    if let Some(queued) = bundle_thread::take_unstarted(this) {
+        return queued.task.release_unrun();
+    }
+    // SAFETY: trait contract — `this` is live (armed ⇒ its completion has not run).
+    unsafe { &*this }.cancel_started()
+});
+
+impl BundleJs {
+    /// The bundle thread consumes the plugins' answers, fails the build and posts the completion.
+    fn cancel_started(&self) {
+        self.caller.tombstone_plugins();
+        self.cancelled.set(true);
+        bundle_thread::cancel_if_started(self);
+    }
 }
 
 impl JSBundleCompletionTask {
-    /// `RefCounted` destructor — last ref dropped.
-    ///
-    /// Safe fn: only reachable via the `#[ref_count(destroy = …)]` derive,
-    /// whose generated trait `destructor` upholds the sole-owner contract.
-    fn deinit(this: *mut Self) {
-        // SAFETY: refcount hit zero; `this` is the sole owner of a
-        // `heap::alloc`'d allocation.
-        let mut boxed = unsafe { bun_core::heap::take(this) };
-        boxed.poll_ref.disable();
-        if let Some(plugin) = boxed.plugins.take() {
-            // `plugin` is the live FFI handle stashed at construction;
-            // last-ref drop is the only place that releases it (Zig: `plugin.deinit()`).
-            Plugin::destroy(plugin.as_ptr());
-        }
-        // Owned fields (`config`, `log`, `result`, `promise`) drop with the Box.
-    }
-}
+    /// Takes a process-keepalive ref and hands the build to the bundle thread. `call` is what `park` returned.
+    pub(crate) fn schedule(
+        config: JSBundlerConfig,
+        global_this: &JSGlobalObject,
+        context: jsc::ContextId,
+        owner: BuildOwner,
+        call: Option<u64>,
+    ) {
+        let vm = global_this.bun_vm();
+        let plugins = match &owner {
+            BuildOwner::Promise { plugins, .. } => plugins.as_ref().map(OwnedPlugin::as_non_null),
+            BuildOwner::Route { plugins, .. } => *plugins,
+        };
+        let js = bun_core::heap::alloc_nn(BundleJs {
+            global_this: BackRef::new(global_this),
+            owner,
+            _keep_alive: JsKeepAlive::active(),
+            cancelled: Cell::new(false),
+            abort_handle: jsc::AbortHandle::for_owner::<BundleJs>(),
+            caller: CallerOfTheBuild {
+                handle: jsc::AbortHandle::for_owner::<CallerOfTheBuild>(),
+                plugins,
+            },
+        });
 
-// SAFETY: enqueued onto the bundle thread; field access is serialized by
-// the producer/consumer handshake (`UnboundedQueue` + `Waker`).
-unsafe impl Send for JSBundleCompletionTask {}
+        // Cancelled when the realm's context stops. Teardown also waits for the ticket.
+        // SAFETY: `js` stays where it is until `finish` takes the task and frees it. Until then it
+        // keeps the plugins, or the route in it keeps the server that does.
+        let (js, plugins) = unsafe {
+            js.as_ref().abort_handle.set_only_waits_to_be_closed();
+            js.as_ref().caller.handle.set_only_waits_to_be_closed();
+            jsc::AbortHandle::arm_owner(js.as_ptr(), vm.root_context());
+            if let Some(caller) = vm.as_graph_context(vm.context_of(context)) {
+                jsc::AbortHandle::arm_owner(&raw mut (*js.as_ptr()).caller, caller);
+            }
+            if let Some(plugins) = plugins {
+                plugins.as_ref().freeze_filters();
+            }
+            (JsPtr::new(js), plugins.map(|plugins| JsPtr::new(plugins)))
+        };
 
-/// `BundleV2.createAndScheduleCompletionTask` — construct, take a process-keepalive
-/// ref, and hand the task to the bundle-thread singleton.
-pub(crate) fn create_and_schedule_completion_task(
-    config: JSBundlerConfig,
-    plugins: Option<NonNull<Plugin>>,
-    global_this: &JSGlobalObject,
-    event_loop: *mut EventLoop,
-) -> Result<*mut JSBundleCompletionTask, bun_core::Error> {
-    let vm = global_this.bun_vm_ptr();
-    let env = global_this.bun_vm().transpiler.env;
-    let completion = bun_core::heap::into_raw(Box::new(JSBundleCompletionTask {
-        ref_count: RefCount::init(),
-        config,
-        // `event_loop` is the live JS-thread loop (caller derives it from
-        // `vm.event_loop()`); never null once `Bun.build` is reachable.
-        jsc_event_loop: BackRef::from(core::ptr::NonNull::new(event_loop).expect("event_loop")),
-        task: AnyTask::default(),
-        global_this: BackRef::new(global_this),
-        promise: jsc::JSPromiseStrong::default(),
-        poll_ref: KeepAlive::init(),
-        env,
-        log: bun_ast::Log::init(),
-        cancelled: false,
-        html_build_task: None,
-        result: BundleV2Result::Pending,
-        next: bun_threading::Link::new(),
-        transpiler: ptr::null_mut(),
-        plugins,
-        started_at_ns: 0,
-    }));
-    // SAFETY: freshly-boxed allocation with ref_count == 1; sole handle.
-    unsafe {
-        (*completion).task =
-            AnyTask::from_typed(completion, JSBundleCompletionTask::on_complete_anytask);
-        if let Some(plugin) = (*completion).plugins {
-            (*plugin.as_ptr()).set_config(completion.cast());
-        }
+        let task = Box::new(JSBundleCompletionTask {
+            config,
+            context,
+            // Copy on the JS thread because only the JS thread writes to the VM's loader.
+            env: bun_core::handle_oom(vm.env_loader().clone_loaded()),
+            log: bun_ast::Log::init(),
+            result: Err(bun_bundler::Error::BuildFailed),
+            plugins,
+            declarations: None,
+            js,
+        });
+        bundle_thread::enqueue(task, vm, call);
     }
 
-    // Ensure this exists before we spawn the thread to prevent any race
-    // conditions from creating two
-    let _ = WorkPool::get();
-
-    bun_bundler::bundle_v2::singleton::enqueue::<JSBundleCompletionTask>(completion);
-
-    // SAFETY: `completion` is live (refcount==1); `vm` outlives this call.
-    unsafe {
-        (*completion)
-            .poll_ref
-            .ref_(jsc::virtual_machine::VirtualMachine::event_loop_ctx(vm))
-    };
-
-    Ok(completion)
-}
-
-/// `BundleV2.generateFromJavaScript` — schedule a build and return its Promise.
-pub fn generate_from_javascript(
-    config: JSBundlerConfig,
-    plugins: Option<NonNull<Plugin>>,
-    global_this: &JSGlobalObject,
-    event_loop: *mut EventLoop,
-) -> Result<JSValue, bun_core::Error> {
-    let completion = create_and_schedule_completion_task(config, plugins, global_this, event_loop)?;
-    // SAFETY: `completion` is the freshly-boxed allocation; sole owner on the JS
-    // thread until the enqueued task runs.
-    unsafe {
-        (*completion).promise = jsc::JSPromiseStrong::init(global_this);
-        Ok((*completion).promise.value())
+    fn fail_to_start(mut self: Box<Self>, err: &dyn core::fmt::Display, ticket: &jsc::Ticket) {
+        self.log.add_error_fmt(
+            None,
+            bun_ast::Loc::EMPTY,
+            format_args!("Failed to start the bundler thread: {err}"),
+        );
+        ticket.post(ConcurrentTask::create_boxed(self));
     }
 }
 
@@ -187,12 +220,126 @@ fn opt_box(s: &[u8]) -> Option<Box<[u8]>> {
     }
 }
 
+/// Absolute, because the PE metadata operations need an absolute path.
+fn executable_path(config: &JSBundlerConfig, compile: &CompileOptions) -> Box<[u8]> {
+    let top_level_dir = bun_resolver::fs::FileSystem::get().top_level_dir();
+    let outdir_slice = &config.outdir.list;
+    let outfile_slice = &compile.outfile.list;
+    let mut joined = match outdir_slice.is_empty() && paths::is_absolute(outfile_slice) {
+        true => paths::Path::from(outfile_slice),
+        false => resolve_keeping_sep(&[top_level_dir, outdir_slice, outfile_slice]),
+    };
+    if compile.compile_target.os == OperatingSystem::Windows && !joined.ends_with(b".exe") {
+        joined.extend_from_slice(b".exe");
+    }
+    joined.as_bytes().into()
+}
+
+/// Without `.exe`, as in the CLI.
+fn executable_entry_point_name(executable_path: &[u8]) -> &[u8] {
+    let basename = paths::basename(executable_path);
+    basename.strip_suffix(b".exe").unwrap_or(basename)
+}
+
+/// `BundleOptions::type_check`. `Config::from_js` has thrown where the type checker is removed.
+fn check_types(checked: options::TypeChecked<'_, '_>, log: &mut bun_ast::Log) -> bool {
+    bun_removable_features::removable_body!(Check, Abort, {
+        crate::cli::check_command::check_for_bun_build(checked, log)
+    })
+}
+
+fn check_types_and_emit_declarations(
+    checked: options::TypeChecked<'_, '_>,
+    log: &mut bun_ast::Log,
+) -> bool {
+    bun_removable_features::removable_body!(Check, Abort, {
+        crate::cli::check_command::check_and_emit_declarations(checked, log)
+    })
+}
+
+fn write_declarations(outdir: &[u8], output_files: &mut [OutputFile]) -> bun_bundler::Result<()> {
+    let directory = Dir::cwd().make_open_path(outdir, bun_sys::OpenDirOptions::default())?;
+    for file in output_files.iter_mut() {
+        if matches!(file.value, OutputFileValue::Buffer { .. }) {
+            file.write_to_disk(directory.fd)?;
+            file.value = OutputFileValue::Saved(bun_bundler::output_file::SavedFile {});
+        }
+    }
+    Ok(())
+}
+
 impl JSBundleCompletionTask {
+    fn add_declarations(&mut self, declarations: &DeclarationOutputs) {
+        bun_removable_features::removable_body!(Check, Abort, {
+            use crate::cli::{check_command, compile_command};
+            let emitted = check_command::take_declaration_files();
+            let Ok(build) = &mut self.result else {
+                drop(check_command::take_module_types());
+                return;
+            };
+            let output_files = &mut build.output_files;
+            let config = &self.config;
+            if let Err(error) = compile_command::add_declaration_files(
+                emitted,
+                &config.rootdir.list,
+                true,
+                output_files,
+            ) {
+                drop(check_command::take_module_types());
+                let mut message = Vec::new();
+                error.write_message(&mut message);
+                self.log.add_error_fmt(
+                    None,
+                    bun_ast::Loc::EMPTY,
+                    format_args!("{}", bstr::BStr::new(&message)),
+                );
+                self.result = Err(bun_bundler::Error::BuildFailed);
+                return;
+            }
+            if let Some(option) = declarations.typed_files_skipped_for {
+                check_command::warn_about_skipped_typed_files(option, &mut self.log);
+            }
+            let working_directory = bun_resolver::fs::FileSystem::get().top_level_dir();
+            let outdir =
+                paths::Path::resolve(&[working_directory, &config.dir.list, &config.outdir.list]);
+            if declarations.writes_typed_files {
+                let tsconfig = &config.tsconfig_override.list;
+                let request = compile_command::TypedOutputs {
+                    working_directory,
+                    outdir: &outdir,
+                    tsconfig: (!tsconfig.is_empty()).then_some(&tsconfig[..]),
+                    conditions: config.conditions.keys(),
+                    loaders: &declarations.loaders,
+                    drops_source_maps: declarations.drops_source_maps,
+                    writes_package_json: false,
+                };
+                compile_command::add_typed_files(&request, &mut self.log, output_files);
+            } else {
+                drop(check_command::take_module_types());
+            }
+            if config.outdir.is_empty() {
+                return;
+            }
+            if let Err(error) = write_declarations(&outdir, output_files) {
+                self.log.add_error_fmt(
+                    None,
+                    bun_ast::Loc::EMPTY,
+                    format_args!(
+                        "could not write declaration files to {1}: {0}",
+                        bstr::BStr::new(error.name()),
+                        bstr::BStr::new(outdir.as_bytes())
+                    ),
+                );
+                self.result = Err(bun_bundler::Error::BuildFailed);
+            }
+        })
+    }
+
     /// Returns true if the promises were handled and resolved from
     /// BundlePlugin.ts; false means the caller should resolve immediately.
     fn run_on_end_callbacks(
         global_this: &JSGlobalObject,
-        plugin: &mut Plugin,
+        plugin: &Plugin,
         promise: &JSPromise,
         build_result: JSValue,
         rejection: jsc::JsResult<JSValue>,
@@ -201,27 +348,12 @@ impl JSBundleCompletionTask {
         Ok(value != JSValue::UNDEFINED)
     }
 
-    /// Mutable borrow of the attached `Plugin`, if any.
-    ///
-    /// Centralises the `Option<NonNull> → Option<&mut T>` deref so callers
-    /// (`to_js_error` / `on_complete_anytask`) stay safe. The plugin is a C++
-    /// `JSBundlerPlugin` opaque created by [`PluginJscExt::create`] and
-    /// `protect()`-ed for the task's lifetime; it is freed only via
-    /// `Plugin::destroy` in `deinit` *after* `take()` clears `self.plugins`.
-    /// While the field is `Some` the pointee is therefore live, pinned, and
-    /// disjoint from `*self` (separate C++-heap allocation).
-    #[inline]
-    fn plugins_mut(&mut self) -> Option<&mut Plugin> {
-        // SAFETY: see fn doc — C++-heap opaque, live while `self.plugins` is
-        // `Some`, disjoint from `*self`. Single JS-mutator thread.
-        self.plugins.map(|p| unsafe { &mut *p.as_ptr() })
-    }
-
     fn to_js_error(
         &mut self,
-        promise: &mut JSPromise,
+        promise: &JSPromise,
+        plugins: Option<&Plugin>,
         global_this: &JSGlobalObject,
-    ) -> Result<(), jsc::JsTerminated> {
+    ) -> jsc::JsResult<()> {
         let throw_on_error = self.config.throw_on_error;
 
         let build_result = JSValue::create_empty_object(global_this, 3);
@@ -230,25 +362,18 @@ impl JSBundleCompletionTask {
             Err(e) => return promise.reject(global_this, Err(e)),
         };
         build_result.put(global_this, b"success", JSValue::FALSE);
-        match bun_ast_jsc::log_to_js_array(&self.log, global_this) {
+        match self.log.to_js_array(global_this) {
             Ok(v) => build_result.put(global_this, b"logs", v),
             Err(e) => return promise.reject(global_this, Err(e)),
         };
 
-        let did_handle_callbacks = if self.plugins.is_some() {
-            // Compute `rejection` before borrowing the plugin so `&self.log`
-            // does not overlap the `&mut self` taken by `plugins_mut()`.
+        let did_handle_callbacks = if let Some(plugin) = plugins {
             let rejection = if throw_on_error {
-                bun_ast_jsc::log_to_js_aggregate_error(
-                    &self.log,
-                    global_this,
-                    BunString::static_(b"Bundle failed"),
-                )
+                self.log
+                    .to_js_aggregate_error(global_this, format_args!("Bundle failed"))
             } else {
                 Ok(JSValue::UNDEFINED)
             };
-            // Checked `is_some` above; accessor encapsulates the deref.
-            let plugin = self.plugins_mut().unwrap();
             match Self::run_on_end_callbacks(global_this, plugin, promise, build_result, rejection)
             {
                 Ok(b) => b,
@@ -260,11 +385,9 @@ impl JSBundleCompletionTask {
 
         if !did_handle_callbacks {
             if throw_on_error {
-                let aggregate_error = bun_ast_jsc::log_to_js_aggregate_error(
-                    &self.log,
-                    global_this,
-                    BunString::static_(b"Bundle failed"),
-                );
+                let aggregate_error = self
+                    .log
+                    .to_js_aggregate_error(global_this, format_args!("Bundle failed"));
                 return promise.reject(global_this, aggregate_error);
             } else {
                 return promise.resolve(global_this, build_result);
@@ -274,15 +397,21 @@ impl JSBundleCompletionTask {
     }
 
     /// Port of `JSBundleCompletionTask.doCompilation`.
-    fn do_compilation(&mut self, output_files: &mut Vec<OutputFile>) -> CompileResult {
-        // PORT NOTE: reshaped for borrowck — `self.config` is reborrowed for
-        // every field projection so the `&mut self` receiver stays usable for
-        // `self.env` below.
-        let compile_options = self
-            .config
+    fn do_compilation(
+        config: &JSBundlerConfig,
+        env: &mut bun_dotenv::Loader,
+        log: &mut bun_ast::Log,
+        output_files: &mut Vec<OutputFile>,
+    ) -> CompileResult {
+        let compile_options = config
             .compile
             .as_ref()
             .expect("Unexpected: No compile options provided");
+
+        if compile_options.aot.is_some() {
+            // `compile_ahead_of_time` wrote the executable on the bundle thread.
+            return CompileResult::Success;
+        }
 
         let entry_point_index: usize = 'brk: {
             for (i, output_file) in output_files.iter().enumerate() {
@@ -295,49 +424,21 @@ impl JSBundleCompletionTask {
             return CompileResult::fail(CompileErrorReason::NoEntryPoint);
         };
 
-        let mut outbuf = paths::path_buffer_pool::get();
-        // SAFETY: `FileSystem::instance()` is the process-lifetime singleton
-        // initialized during VM startup before any `Bun.build` is reachable.
-        let top_level_dir = bun_resolver::fs::FileSystem::get().top_level_dir;
-
-        // Always get an absolute path for the outfile to ensure it works
-        // correctly with PE metadata operations.
-        // Add .exe extension for Windows targets if not already present.
-        // PORT NOTE: collapsed to a single owned `Box<[u8]>` so the
-        // `&mut outbuf` borrow ends before the rest of `self` is touched.
-        let full_outfile_path: Box<[u8]> = {
-            let outdir_slice = &self.config.outdir.list;
-            let outfile_slice = &compile_options.outfile.list;
-            let joined: &[u8] = if !outdir_slice.is_empty() {
-                join_abs_string_buf::<platform::Auto>(
-                    top_level_dir,
-                    &mut outbuf[..],
-                    &[outdir_slice, outfile_slice],
-                )
-            } else if paths::is_absolute(outfile_slice) {
-                outfile_slice
-            } else {
-                // For relative paths, ensure we make them absolute relative to the current working directory
-                join_abs_string_buf::<platform::Auto>(
-                    top_level_dir,
-                    &mut outbuf[..],
-                    &[outfile_slice],
-                )
-            };
-            if compile_options.compile_target.os == OperatingSystem::Windows
-                && !joined.ends_with(b".exe")
-            {
-                let mut v = Vec::with_capacity(joined.len() + 4);
-                v.extend_from_slice(joined);
-                v.extend_from_slice(b".exe");
-                v.into_boxed_slice()
-            } else {
-                Box::from(joined)
-            }
-        };
+        let full_outfile_path = executable_path(config, compile_options);
 
         let dirname: &[u8] = paths::dirname(&full_outfile_path).unwrap_or(b".");
         let basename: &[u8] = paths::basename(&full_outfile_path);
+        let entry_key = executable_entry_point_name(&full_outfile_path);
+
+        if !compile_options.assets.is_empty() {
+            if let Err(msg) = crate::cli::build_command::collect_compile_assets(
+                &compile_options.assets,
+                entry_key,
+                output_files,
+            ) {
+                return CompileResult::fail_fmt(format_args!("{}", msg));
+            }
+        }
 
         #[cfg(not(windows))]
         let mut root_dir = Dir::cwd();
@@ -397,9 +498,21 @@ impl JSBundleCompletionTask {
             flags |= StandaloneFlags::DISABLE_AUTOLOAD_PACKAGE_JSON;
         }
 
-        // SAFETY: `self.env` is the per-VM `DotEnv.Loader` stashed at
-        // construction; valid for the lifetime of the VirtualMachine.
-        let env = unsafe { &mut *self.env.cast::<bun_dotenv::Loader>() };
+        let trim_plan = match compile_ahead_of_time::plan_bundle_trimming(
+            compile_options,
+            output_files,
+            env,
+            flags,
+        ) {
+            Ok(plan) => plan,
+            Err(message) => {
+                return CompileResult::fail_fmt(format_args!("{}", bstr::BStr::new(&message)));
+            }
+        };
+        let mut additions = ExecutableAdditions {
+            trim: trim_plan.as_ref(),
+            ..Default::default()
+        };
 
         let result = match to_executable(
             &compile_options.compile_target,
@@ -408,7 +521,7 @@ impl JSBundleCompletionTask {
             module_prefix,
             outfile_for_executable,
             env,
-            self.config.format,
+            config.format,
             &WindowsOptions {
                 hide_console: compile_options.windows_hide_console,
                 icon: opt_box(&compile_options.windows_icon_path.list),
@@ -425,12 +538,23 @@ impl JSBundleCompletionTask {
                 Some(&compile_options.executable_path.list)
             },
             flags,
+            RuntimeOptions {
+                jit_policy: compile_options.jit_policy,
+            },
+            &mut additions,
         ) {
             Ok(r) => r,
             Err(err) => {
                 return CompileResult::fail_fmt(format_args!("{}", bstr::BStr::new(err.name())));
             }
         };
+        compile_ahead_of_time::add_notes(
+            log,
+            crate::cli::build_command::collect_trim_log_lines(
+                &additions.details,
+                &compile_options.trim,
+            ),
+        );
 
         if matches!(result, CompileResult::Success) {
             let entry = &mut output_files[entry_point_index];
@@ -442,22 +566,16 @@ impl JSBundleCompletionTask {
         // keep them in the output array. Destroy all other non-entry-point files.
         // With --splitting, there can be multiple sourcemap files (one per chunk).
         let mut kept: usize = 0;
-        // PORT NOTE: reshaped for borrowck — Zig wrote `output_files.items[kept]
-        // = current.*` while iterating `&mut output_files.items`. Swap-compact in
-        // place via index iteration so each loop body holds at most one `&mut`
-        // into `output_files`.
+        // Swap-compact in place via index iteration so each loop body holds
+        // at most one `&mut` into `output_files`.
         for i in 0..output_files.len() {
             let keep_this = if i == entry_point_index {
                 true
             } else if matches!(result, CompileResult::Success)
                 && output_files[i].output_kind == OutputKind::Sourcemap
-                && matches!(output_files[i].value, OutputFileValue::Buffer { .. })
+                && let OutputFileValue::Buffer { bytes } = &output_files[i].value
             {
-                let bytes_len = match &output_files[i].value {
-                    OutputFileValue::Buffer { bytes } => bytes.len(),
-                    _ => 0,
-                };
-                if bytes_len > 0 {
+                if !bytes.is_empty() {
                     // Derive the .map filename from the sourcemap's own dest_path,
                     // placed in the same directory as the compiled executable.
                     let derived_map_basename: Box<[u8]>;
@@ -474,40 +592,30 @@ impl JSBundleCompletionTask {
                     let sourcemap_full_path: Box<[u8]> = if dirname.is_empty() || dirname == b"." {
                         Box::from(map_basename)
                     } else {
-                        let mut v = Vec::with_capacity(dirname.len() + 1 + map_basename.len());
-                        v.extend_from_slice(dirname);
-                        v.push(SEP);
-                        v.extend_from_slice(map_basename);
-                        v.into_boxed_slice()
+                        let mut path = paths::Path::from(dirname);
+                        path.push(map_basename);
+                        path.as_bytes().into()
                     };
 
                     // Write the sourcemap file to disk next to the executable
-                    let mut pathbuf = PathBuffer::uninit();
                     let write_path: &[u8] = if cfg!(windows) {
                         &sourcemap_full_path
                     } else {
                         map_basename
                     };
-                    let bytes: &[u8] = match &output_files[i].value {
-                        OutputFileValue::Buffer { bytes } => bytes,
-                        // SAFETY: `Buffer` arm checked above.
-                        _ => unsafe { core::hint::unreachable_unchecked() },
-                    };
-                    let write_args = fs_args::WriteFile {
-                        encoding: Encoding::Buffer,
-                        flag: FileSystemFlags::W,
-                        mode: node_fs::DEFAULT_PERMISSION,
-                        file: PathOrFileDescriptor::Path(PathLike::String(
-                            bun_ptr::cow_slice::CowSlice::init_unchecked(write_path, false),
-                        )),
-                        flush: false,
-                        data: StringOrBuffer::EncodedSlice(
-                            bun_core::zig_string::Slice::from_utf8_never_free(bytes),
-                        ),
-                        dirfd: root_dir.fd,
-                        signal: None,
-                    };
-                    match NodeFS::write_file_with_path_buffer(&mut pathbuf, &write_args) {
+                    let write_result = NodeFS::write_file_with_path_buffer(
+                        &mut bun_paths::Path::new(),
+                        &fs_args::WriteFile {
+                            flag: FileSystemFlags::W,
+                            mode: node_fs::DEFAULT_PERMISSION,
+                            file: PathOrFileDescriptor::Path(PathLike::borrowed(write_path)),
+                            flush: false,
+                            data: StringOrBuffer::borrowed(bytes),
+                            dirfd: root_dir.fd,
+                            signal: None,
+                        },
+                    );
+                    match write_result {
                         Err(err) => {
                             bun_core::Output::err(
                                 err,
@@ -533,103 +641,85 @@ impl JSBundleCompletionTask {
                 output_files.swap(kept, i);
                 kept += 1;
             }
-            // PORT NOTE: Zig called `current.deinit()` on dropped entries; in
-            // Rust the trailing entries are dropped by `truncate` below.
+            // Trailing (dropped) entries are freed by `truncate` below.
         }
         output_files.truncate(kept);
 
         result
     }
 
-    /// AnyTask trampoline: `onComplete` runs on the JS thread once the bundle
-    /// thread posts back via `complete_on_bundle_thread`.
-    fn on_complete_anytask(ctx: *mut Self) -> bun_event_loop::JsResult<()> {
-        // SAFETY: `ctx` is the heap::alloc allocation registered in `task`.
-        let this = unsafe { &mut *ctx };
-        // For the +1 taken by `complete_on_bundle_thread` enqueue.
-        // SAFETY: `ctx` is the live heap allocation; `adopt` consumes the prior +1 on Drop.
-        let _drop_ref = unsafe { bun_ptr::ScopedRef::<Self>::adopt(ctx) };
+    pub(crate) fn on_complete(self: Box<Self>) -> bun_event_loop::JsResult<()> {
+        self.finish(Delivery::Deliver)
+    }
 
-        let vm = this.global_this.bun_vm_ptr();
-        // SAFETY: `vm` is the live per-thread VM (`global_this.bun_vm_ptr()`).
-        this.poll_ref
-            .unref(unsafe { jsc::virtual_machine::VirtualMachine::event_loop_ctx(vm) });
-        if this.cancelled {
-            return Ok(());
+    #[expect(clippy::boxed_local, reason = "reclaim point for the boxed task")]
+    fn finish(mut self: Box<Self>, delivery: Delivery) -> bun_event_loop::JsResult<()> {
+        // SAFETY: the box that `schedule` leaked for this task. A task gets here from the JS
+        // thread's queue or from `abort_handle`, so on that thread.
+        let mut js = unsafe { bun_core::heap::take(self.js.as_ptr()) };
+        js.abort_handle.leave();
+        js.caller.handle.leave();
+        let global_this = js.global_this;
+
+        let deliver = delivery == Delivery::Deliver && !js.cancelled.get();
+        match &mut js.owner {
+            BuildOwner::Route {
+                route,
+                started_at_ns,
+                ..
+            } => {
+                if deliver {
+                    route.on_complete(self.result, self.log, *started_at_ns);
+                } else {
+                    route.on_build_abandoned();
+                }
+                Ok(())
+            }
+            BuildOwner::Promise { promise, plugins } if deliver => {
+                self.settle(promise.swap(), plugins.as_deref(), &global_this)
+            }
+            BuildOwner::Promise { .. } => Ok(()),
         }
+    }
 
-        if let Some(html_build_task) = this.html_build_task {
-            this.plugins = None;
-            // SAFETY: `html_build_task` is a backref set by `HTMLBundle::Route` which
-            // bumped its own refcount before scheduling and stays alive until this returns.
-            // R-2: deref as shared — `on_complete` takes `&self`.
-            unsafe { html_bundle::Route::on_complete(&*html_build_task, this) };
-            return Ok(());
-        }
-
-        // Copy the BackRef out (it is `Copy`) so `global_this` borrows a local
-        // instead of `*this` — `do_compilation`/`to_js_error` below need `&mut *this`.
-        let global_this_ref = this.global_this;
-        let global_this = global_this_ref.get();
-        // PORT NOTE: `Strong::swap` ties the returned `&mut JSPromise` to
-        // `&mut this.promise` even though the cell lives on the GC heap (raw
-        // ptr deref inside). Detach via raw ptr so `this` can be reborrowed
-        // for `result`/`config`/`log` below — Zig stored `*JSPromise`.
-        let promise: *mut JSPromise = this.promise.swap();
-        // SAFETY: GC-owned cell; valid for the duration of this JS-thread callback.
-        let promise = unsafe { &mut *promise };
-
-        // PORT NOTE: reshaped for borrowck — `do_compilation` borrows
-        // `&mut self` while needing `&mut output_files` from inside
-        // `self.result`. Temporarily move the Vec out via `take` so the
-        // method gets a disjoint `&mut self`.
-        if matches!(this.result, BundleV2Result::Value(_)) && this.config.compile.is_some() {
-            let mut output_files = match &mut this.result {
-                BundleV2Result::Value(build) => core::mem::take(&mut build.output_files),
-                // SAFETY: arm checked above.
-                _ => unsafe { core::hint::unreachable_unchecked() },
-            };
-            let compile_result = this.do_compilation(&mut output_files);
+    fn settle(
+        &mut self,
+        promise: &JSPromise,
+        plugins: Option<&Plugin>,
+        global_this: &JSGlobalObject,
+    ) -> bun_event_loop::JsResult<()> {
+        if let Ok(build) = &mut self.result
+            && self.config.compile.is_some()
+        {
+            let compile_result = Self::do_compilation(
+                &self.config,
+                &mut self.env,
+                &mut self.log,
+                &mut build.output_files,
+            );
             // `defer compile_result.deinit()` — `CompileResult` is a Rust enum
             // with owned `Vec<u8>` payloads; drops at end of scope.
 
             if let CompileResult::Err(err) = &compile_result {
                 // `bun.handleOom(log.addError(..., bun.handleOom(dupe(..))))`
-                this.log.add_error_fmt(
+                self.log.add_error_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!("{}", bstr::BStr::new(err.slice())),
                 );
-                // `this.result.value.deinit()` — owned fields drop with the
-                // overwrite below; `output_files` (moved out above) drops here.
-                drop(output_files);
-                this.result = BundleV2Result::Err(bun_core::err!("CompilationFailed"));
-            } else {
-                // Put the compacted output_files back.
-                match &mut this.result {
-                    BundleV2Result::Value(build) => build.output_files = output_files,
-                    // SAFETY: arm checked above.
-                    _ => unsafe { core::hint::unreachable_unchecked() },
-                }
+                // `this.result.value.deinit()` — owned fields drop with the overwrite.
+                self.result = Err(bun_bundler::Error::CompilationFailed);
             }
         }
 
-        // PORT NOTE: reshaped for borrowck — `to_js_error` borrows `&mut self`,
-        // which would overlap a `&mut this.result` match scrutinee. Dispatch
-        // the pending/err arms first, then take a fresh `&mut` for Value.
-        if matches!(this.result, BundleV2Result::Pending) {
-            unreachable!();
-        }
-        if matches!(this.result, BundleV2Result::Err(_)) {
-            return Ok(this.to_js_error(promise, global_this)?);
-        }
-        match &mut this.result {
-            BundleV2Result::Value(build) => {
+        match &mut self.result {
+            Err(_) => return self.to_js_error(promise, plugins, global_this),
+            Ok(build) => {
                 let output_files = &mut build.output_files;
                 let output_files_js =
                     match JSValue::create_empty_array(global_this, output_files.len()) {
                         Ok(v) => v,
-                        Err(e) => return Ok(promise.reject(global_this, Err(e))?),
+                        Err(e) => return promise.reject(global_this, Err(e)),
                     };
                 if output_files_js == JSValue::ZERO {
                     panic!(
@@ -637,48 +727,29 @@ impl JSBundleCompletionTask {
                     );
                 }
 
-                // PORT NOTE: reshaped for borrowck — `output_file.to_js()` needs
-                // `&mut OutputFile` while the path computation reads
-                // `this.config`. Snapshot the config slices once outside the
-                // loop so the per-file `&mut` doesn't overlap `&this.config`.
-                let outdir_is_abs = !this.config.outdir.is_empty()
-                    && bun_paths::is_absolute(&this.config.outdir.list);
-                let outdir = this.config.outdir.list.clone();
-                let dir = this.config.dir.list.clone();
-                // SAFETY: `FileSystem::instance()` is the process-lifetime singleton
-                // initialized during VM startup before any `Bun.build` is reachable.
-                let top_level_dir = bun_resolver::fs::FileSystem::get().top_level_dir;
+                // `output_file.to_js()` needs `&mut OutputFile` while the path
+                // computation reads `self.config`. Snapshot the config slices
+                // once outside the loop so the per-file `&mut` doesn't overlap
+                // `&self.config`.
+                let outdir = self.config.outdir.list.clone();
+                let dir = self.config.dir.list.clone();
+                let top_level_dir = bun_resolver::fs::FileSystem::get().top_level_dir();
 
                 let mut to_assign_on_sourcemap = JSValue::ZERO;
                 for (i, output_file) in output_files.iter_mut().enumerate() {
                     let path: Box<[u8]> = if !outdir.is_empty() {
-                        if outdir_is_abs {
-                            Box::from(join_abs_string::<platform::Auto>(
-                                &outdir,
-                                &[&output_file.dest_path],
-                            ))
-                        } else {
-                            Box::from(join_abs_string::<platform::Auto>(
-                                top_level_dir,
-                                &[&dir, &outdir, &output_file.dest_path],
-                            ))
-                        }
+                        let parts = [top_level_dir, &dir, &outdir, &output_file.dest_path];
+                        paths::Path::resolve(&parts).as_bytes().into()
                     } else {
                         output_file.dest_path.clone()
                     };
                     let result = output_file.to_js(Some(&path), global_this);
                     if to_assign_on_sourcemap != JSValue::ZERO {
-                        crate::generated_classes::js_BuildArtifact::sourcemap_set_cached(
+                        crate::generated_bindgen::js_bundler::js_BuildArtifact::sourcemap_set_cached(
                             to_assign_on_sourcemap,
                             global_this,
                             result,
                         );
-                        if let Some(artifact) = to_assign_on_sourcemap.as_::<BuildArtifact>() {
-                            // SAFETY: `as_` returned a live `*mut BuildArtifact`
-                            // owned by the JS wrapper; the borrow lasts only for
-                            // this `set` call (no other Rust alias exists).
-                            unsafe { (*artifact).sourcemap.set(global_this, result) };
-                        }
                         to_assign_on_sourcemap = JSValue::ZERO;
                     }
 
@@ -687,32 +758,30 @@ impl JSBundleCompletionTask {
                     }
 
                     if let Err(e) = output_files_js.put_index(global_this, i as u32, result) {
-                        return Ok(promise.reject(global_this, Err(e))?);
+                        return promise.reject(global_this, Err(e));
                     }
                 }
 
                 let build_output = JSValue::create_empty_object(global_this, 4);
                 build_output.put(global_this, b"outputs", output_files_js);
                 build_output.put(global_this, b"success", JSValue::TRUE);
-                match bun_ast_jsc::log_to_js_array(&this.log, global_this) {
+                match self.log.to_js_array(global_this) {
                     Ok(v) => build_output.put(global_this, b"logs", v),
-                    Err(e) => return Ok(promise.reject(global_this, Err(e))?),
+                    Err(e) => return promise.reject(global_this, Err(e)),
                 };
 
                 // metafile: { json: <lazy parsed>, markdown?: string }
                 if let Some(metafile) = &build.metafile {
                     let metafile_js_str =
-                        match jsc::bun_string_jsc::create_utf8_for_js(global_this, metafile) {
+                        match bun_string_jsc::create_utf8_for_js(global_this, metafile) {
                             Ok(v) => v,
-                            Err(e) => return Ok(promise.reject(global_this, Err(e))?),
+                            Err(e) => return promise.reject(global_this, Err(e)),
                         };
                     let metafile_md_str = match &build.metafile_markdown {
-                        Some(md) => {
-                            match jsc::bun_string_jsc::create_utf8_for_js(global_this, md) {
-                                Ok(v) => v,
-                                Err(e) => return Ok(promise.reject(global_this, Err(e))?),
-                            }
-                        }
+                        Some(md) => match bun_string_jsc::create_utf8_for_js(global_this, md) {
+                            Ok(v) => v,
+                            Err(e) => return promise.reject(global_this, Err(e)),
+                        },
                         None => JSValue::UNDEFINED,
                     };
                     Bun__setupLazyMetafile(
@@ -723,7 +792,7 @@ impl JSBundleCompletionTask {
                     );
                 }
 
-                let did_handle_callbacks = if let Some(plugin) = this.plugins_mut() {
+                let did_handle_callbacks = if let Some(plugin) = plugins {
                     match Self::run_on_end_callbacks(
                         global_this,
                         plugin,
@@ -732,18 +801,16 @@ impl JSBundleCompletionTask {
                         Ok(JSValue::UNDEFINED),
                     ) {
                         Ok(b) => b,
-                        Err(e) => return Ok(promise.reject(global_this, Err(e))?),
+                        Err(e) => return promise.reject(global_this, Err(e)),
                     }
                 } else {
                     false
                 };
 
                 if !did_handle_callbacks {
-                    return Ok(promise.resolve(global_this, build_output)?);
+                    return promise.resolve(global_this, build_output);
                 }
             }
-            // SAFETY: Pending/Err already returned above.
-            _ => unsafe { core::hint::unreachable_unchecked() },
         }
         Ok(())
     }
@@ -753,11 +820,6 @@ impl JSBundleCompletionTask {
 // `jsc.conv` — sysv64 on Windows-x64, C elsewhere. `Bun__setupLazyMetafile` is
 // a hand-written C++ symbol from `BundlerMetafile.cpp` (not codegen-emitted),
 // so a local extern block is the correct binding.
-//
-// NOTE: `BuildArtifactPrototype__sourcemapSetCachedValue` is *not* redeclared
-// here — codegen already provides it (and a safe `sourcemap_set_cached`
-// wrapper) in `crate::generated_classes::js_BuildArtifact`; redeclaring would
-// trip `clashing_extern_declarations` once the param types drift.
 bun_jsc::jsc_abi_extern! {
     safe fn Bun__setupLazyMetafile(
         global_this: &JSGlobalObject,
@@ -767,67 +829,19 @@ bun_jsc::jsc_abi_extern! {
     );
 }
 
-// ─── CompletionDispatch vtable ───────────────────────────────────────────────
-// §Dispatch — the bundler holds `JSBundleCompletionTask` as a
-// `dispatch::CompletionHandle` (erased owner + this `&'static` vtable) so the
-// struct layout stays in `bun_runtime`.
+// ─── On the bundle thread ────────────────────────────────────────────────────
 
-/// Recover `&JSBundleCompletionTask` from the opaque vtable owner pointer.
-///
-/// Centralises the `NonNull<Bv2OpaqueCompletion> → &JSBundleCompletionTask`
-/// cast+deref so the two `CompletionDispatch` thunks below stay safe at the
-/// call site (one accessor, N safe callers).
-#[inline]
-fn from_completion_handle<'a>(c: NonNull<Bv2OpaqueCompletion>) -> &'a JSBundleCompletionTask {
-    // SAFETY: `c` is the live backref the bundler stashed in
-    // `CompletionHandle.owner` (set from a `Box<JSBundleCompletionTask>` that
-    // outlives every dispatch call). The opaque marker and the concrete struct
-    // are the same allocation; only shared field reads follow.
-    unsafe { &*c.as_ptr().cast::<JSBundleCompletionTask>() }
-}
-
-static COMPLETION_VTABLE: dispatch::CompletionDispatch = dispatch::CompletionDispatch {
-    result_is_err: |c| matches!(from_completion_handle(c).result, BundleV2Result::Err(_)),
-    enqueue_task_concurrent: |c, task| {
-        // `jsc_event_loop` is a `BackRef<EventLoop>` — safe Deref.
-        // SAFETY: `task` is a fresh heap-allocated non-null `ConcurrentTaskItem`
-        // passed through from the bundler vtable; the queue takes ownership.
-        unsafe {
-            from_completion_handle(c)
-                .jsc_event_loop
-                .enqueue_task_concurrent(core::ptr::NonNull::new_unchecked(task))
-        }
-    },
-};
-
-// ─── CompletionStruct impl ───────────────────────────────────────────────────
-// Hands BundleThread the field accessors it needs without exposing the layout.
-// SAFETY: `next` is the sole intrusive link for `UnboundedQueue<JSBundleCompletionTask>`.
-unsafe impl bun_threading::Linked for JSBundleCompletionTask {
-    #[inline]
-    unsafe fn link(item: *mut Self) -> *const bun_threading::Link<Self> {
-        // SAFETY: `item` is valid and properly aligned per `UnboundedQueue` contract.
-        unsafe { core::ptr::addr_of!((*item).next) }
-    }
-}
-
-impl CompletionStruct for JSBundleCompletionTask {
-    /// Port of `JSBundleCompletionTask.configureBundler` — the post-init half
-    /// (everything after `transpiler.* = try Transpiler.init(...)`).
-    /// `Transpiler::init` itself is called by `create_and_configure_transpiler`
-    /// (Rust cannot zero-init `Transpiler<'a>` and write it in place).
+impl JSBundleCompletionTask {
+    /// The set-up after `Transpiler::init`. Returns `config`, which `transpiler` borrows from then on.
     fn configure_bundler<'a>(
-        &mut self,
+        config: &'a mut JSBundlerConfig,
+        declarations: &mut Option<DeclarationOutputs>,
         transpiler: &mut Transpiler<'a>,
-        _bump: &'a Arena,
-    ) -> Result<(), bun_core::Error> {
-        let config = &mut self.config;
-
+    ) -> bun_bundler::Result<&'a JSBundlerConfig> {
         transpiler.options.env.behavior = config.env_behavior;
         transpiler.options.env.prefix = Box::from(config.env_prefix.list.as_slice());
-        // PORT NOTE: Zig `&config.features` (a `*StringSet` borrow). The Rust
-        // `BundleOptions.bundler_feature_flags: Option<Box<StringSet>>` owns,
-        // so clone the set rather than alias.
+        // `BundleOptions.bundler_feature_flags: Option<Box<StringSet>>` owns
+        // its set, so clone rather than alias `config.features`.
         transpiler.options.bundler_feature_flags = Some(Box::new(config.features.clone()?));
         if config.force_node_env != options::ForceNodeEnv::Unspecified {
             transpiler.options.force_node_env = config.force_node_env;
@@ -836,23 +850,19 @@ impl CompletionStruct for JSBundleCompletionTask {
         transpiler.options.entry_points = config.entry_points.keys().to_vec().into_boxed_slice();
         // Convert API JSX config back to options.JSX.Pragma
         let jsx_import = &config.jsx.import_source;
+        let default_factory = options::jsx::MemberList::Static(options::jsx::defaults::FACTORY);
+        let default_fragment = options::jsx::MemberList::Static(options::jsx::defaults::FRAGMENT);
         transpiler.options.jsx = options::jsx::Pragma {
-            factory: if !config.jsx.factory.is_empty() {
-                options::jsx::Pragma::member_list_to_components_if_different(
-                    options::jsx::MemberList::Static(options::jsx::defaults::FACTORY),
-                    &config.jsx.factory,
-                )?
-            } else {
-                options::jsx::MemberList::Static(options::jsx::defaults::FACTORY)
-            },
-            fragment: if !config.jsx.fragment.is_empty() {
-                options::jsx::Pragma::member_list_to_components_if_different(
-                    options::jsx::MemberList::Static(options::jsx::defaults::FRAGMENT),
-                    &config.jsx.fragment,
-                )?
-            } else {
-                options::jsx::MemberList::Static(options::jsx::defaults::FRAGMENT)
-            },
+            factory: options::jsx::Pragma::member_list_to_components_if_different(
+                &default_factory,
+                &config.jsx.factory,
+            )
+            .unwrap_or(default_factory),
+            fragment: options::jsx::Pragma::member_list_to_components_if_different(
+                &default_fragment,
+                &config.jsx.fragment,
+            )
+            .unwrap_or(default_fragment),
             runtime: options::jsx::Runtime::from(config.jsx.runtime),
             development: config.jsx.development,
             package_name: if !jsx_import.is_empty() {
@@ -902,7 +912,20 @@ impl CompletionStruct for JSBundleCompletionTask {
 
         transpiler.options.output_format = config.format;
         transpiler.options.bytecode = config.bytecode;
-        transpiler.options.compile = config.compile.is_some();
+        transpiler.options.bytecode_depth = config.bytecode_depth;
+        transpiler.options.optimize_bytecode = config.optimize_bytecode;
+        if let Some(compile) = &config.compile {
+            transpiler
+                .options
+                .bytecode_order
+                .clone_from(&compile.bytecode_order);
+        }
+        transpiler.options.compile_mode = if config.compile.is_some() {
+            options::CompileMode::Executable
+        } else {
+            options::CompileMode::None
+        };
+        transpiler.options.inline_entrypoint_import_meta_main = config.compile.is_some();
 
         // For compile mode, set the public_path to the target-specific base path
         // This ensures embedded resources like yoga.wasm are correctly found
@@ -917,6 +940,7 @@ impl CompletionStruct for JSBundleCompletionTask {
         transpiler.options.output_dir = Box::from(config.outdir.list.as_slice());
         transpiler.options.root_dir = Box::from(config.rootdir.list.as_slice());
         transpiler.options.minify_syntax = config.minify.syntax;
+        transpiler.options.is_library = config.dts;
         transpiler.options.minify_whitespace = config.minify.whitespace;
         transpiler.options.minify_identifiers = config.minify.identifiers;
         transpiler.options.keep_names = config.minify.keep_names;
@@ -931,12 +955,55 @@ impl CompletionStruct for JSBundleCompletionTask {
             None => options::AllowUnresolved::All,
         };
         transpiler.options.code_splitting = config.code_splitting;
+        transpiler.options.split_require = config.split_require;
         transpiler.options.emit_dce_annotations = config
             .emit_dce_annotations
             .unwrap_or(!config.minify.whitespace);
         transpiler.options.ignore_dce_annotations = config.ignore_dce_annotations;
+        transpiler.options.deprecated_namespace_object_setters =
+            config.deprecated_namespace_object_setters;
+        transpiler.options.tree_shaking_override = config.tree_shaking;
         transpiler.options.css_chunking = config.css_chunking;
-        transpiler.options.compile_to_standalone_html = 'brk: {
+        transpiler.options.min_chunk_size = config.min_chunk_size;
+        transpiler.options.fold_chunks = config.fold_chunks;
+        transpiler.options.module_preload = config.module_preload;
+        transpiler.options.type_check = match config.dts {
+            true => Some(check_types_and_emit_declarations as options::TypeCheck),
+            false => config.check.then_some(check_types as options::TypeCheck),
+        };
+        if config.dts {
+            let unsupported = [
+                (config.minify.identifiers, "minify.identifiers"),
+                (
+                    config.format != options::Format::Esm,
+                    "a format other than esm",
+                ),
+                (
+                    config.source_map == options::SourceMapOption::Inline,
+                    "an inline source map",
+                ),
+            ];
+            let has_typescript_entry_point = (config.entry_points.keys().iter()).any(|path| {
+                !matches!(paths::extension(path), b".js" | b".mjs" | b".cjs" | b".jsx")
+            });
+            let typed_files_skipped_for = (unsupported.iter())
+                .find(|it| it.0 && has_typescript_entry_point)
+                .map(|it| it.1);
+            let writes_typed_files =
+                has_typescript_entry_point && typed_files_skipped_for.is_none();
+            let drops_source_maps =
+                writes_typed_files && config.source_map == options::SourceMapOption::None;
+            if drops_source_maps {
+                transpiler.options.source_map = options::SourceMapOption::External;
+            }
+            *declarations = Some(DeclarationOutputs {
+                loaders: bun_core::UnwrapOrOom::unwrap_or_oom(transpiler.options.loaders.clone()),
+                typed_files_skipped_for,
+                writes_typed_files,
+                drops_source_maps,
+            });
+        }
+        let compile_to_standalone_html = 'brk: {
             if config.compile.is_none() || config.target != bun_ast::Target::Browser {
                 break 'brk false;
             }
@@ -949,36 +1016,77 @@ impl CompletionStruct for JSBundleCompletionTask {
             config.entry_points.count() > 0
         };
         // When compiling to standalone HTML, don't use the bun executable compile path
-        if transpiler.options.compile_to_standalone_html {
-            transpiler.options.compile = false;
+        if compile_to_standalone_html {
+            transpiler.options.compile_mode = options::CompileMode::StandaloneHtml;
             config.compile = None;
         }
-        // PORT NOTE: `BundleOptions.{banner,footer}` are `Cow<'static, [u8]>`;
-        // Zig assigned a borrow into `*JSBundleCompletionTask` (`this.config`
-        // outlives the build). Clone into Owned so the static bound holds
-        // without tying `&mut self` to `'a`.
+        let config: &'a JSBundlerConfig = config;
+        if let Some(compile) = &config.compile {
+            let executable = executable_path(config, compile);
+            transpiler.options.compile_entry_point_name =
+                Box::from(executable_entry_point_name(&executable));
+        }
+        // `BundleOptions.{banner,footer}` are `Cow<'static, [u8]>`; clone into
+        // Owned so the static bound holds without tying `&mut self` to `'a`.
         transpiler.options.banner = std::borrow::Cow::Owned(config.banner.list.clone());
         transpiler.options.footer = std::borrow::Cow::Owned(config.footer.list.clone());
         transpiler.options.react_fast_refresh = config.react_fast_refresh;
+        transpiler.options.react_compiler = if config.react_compiler.is_enabled() {
+            config.react_compiler_output_mode.unwrap_or_else(|| {
+                if config.target.is_server_side() {
+                    bun_ast::runtime::ReactCompilerMode::Ssr
+                } else {
+                    bun_ast::runtime::ReactCompilerMode::Client
+                }
+            })
+        } else {
+            bun_ast::runtime::ReactCompilerMode::Disabled
+        };
+        transpiler.options.react_compiler_parse_test_pragmas =
+            config.react_compiler_parse_test_pragmas;
         transpiler.options.metafile = config.metafile;
         transpiler.options.metafile_json_path =
             Box::from(config.metafile_json_path.list.as_slice());
         transpiler.options.metafile_markdown_path =
             Box::from(config.metafile_markdown_path.list.as_slice());
         if config.optimize_imports.count() > 0 {
-            // SAFETY: `self.config` outlives `bump` and `optimize_imports` is not mutated
-            // during the bundle; a bump.alloc'd clone leaked (arena never runs Drop).
-            transpiler.options.optimize_imports =
-                Some(unsafe { &*core::ptr::from_ref(&config.optimize_imports) });
+            transpiler.options.optimize_imports = Some(&config.optimize_imports);
         }
 
-        if transpiler.options.compile {
+        if transpiler.options.compile_mode.is_executable() {
             // Emitting DCE annotations is nonsensical in --compile.
             transpiler.options.emit_dce_annotations = false;
         }
 
         transpiler.configure_linker();
         transpiler.configure_defines()?;
+
+        // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.
+        transpiler.options.compile_target_builtins = match &config.compile {
+            Some(compile)
+                if config.bytecode
+                    && (!compile.compile_target.is_default()
+                        || !compile.executable_path.list.is_empty()) =>
+            {
+                match bun_standalone_graph::StandaloneModuleGraph::target_builtins(
+                    &compile.compile_target,
+                    transpiler.env_mut(),
+                    Some(&compile.executable_path.list[..]).filter(|p| !p.is_empty()),
+                ) {
+                    Ok(Some(section)) => options::CompileTargetBuiltins::Target(section),
+                    Ok(None) => options::CompileTargetBuiltins::None,
+                    Err(err) => {
+                        transpiler.log_mut().add_error_fmt(
+                            None,
+                            bun_ast::Loc::EMPTY,
+                            format_args!("{}", bstr::BStr::new(err.slice())),
+                        );
+                        return Err(bun_bundler::Error::BuildFailed);
+                    }
+                }
+            }
+            _ => options::CompileTargetBuiltins::Host,
+        };
 
         if !transpiler.options.production {
             transpiler
@@ -988,58 +1096,44 @@ impl CompletionStruct for JSBundleCompletionTask {
         }
         // `transpiler.env` is the dotenv loader installed by
         // `Transpiler::init`; non-null and valid for `'a`.
-        transpiler.resolver.env_loader =
-            NonNull::new(transpiler.env.cast::<bun_dotenv::Loader<'_>>());
+        transpiler.resolver.env_loader = NonNull::new(transpiler.env);
         // `Resolver.opts` is the resolver-crate subset
-        // — re-project from the now-mutated `transpiler.options` (Zig assigned
-        // the struct by value: `resolver.opts = transpiler.options`).
+        // — re-project from the now-mutated `transpiler.options`.
         transpiler.sync_resolver_opts();
-        Ok(())
+        Ok(config)
     }
 
-    fn complete_on_bundle_thread(&mut self) {
-        // `jsc_event_loop` is a `BackRef<EventLoop>` — safe Deref.
-        // `ConcurrentTask::create` heap-allocates a fresh task; the
-        // queue takes ownership of it.
-        self.jsc_event_loop
-            .enqueue_task_concurrent(jsc::ConcurrentTask::create(self.task.task()));
-    }
-    fn set_result(&mut self, result: BundleV2Result) {
-        self.result = result;
-    }
-    fn set_log(&mut self, log: bun_ast::Log) {
-        self.log = log;
-    }
-    fn set_transpiler(&mut self, this: *mut BundleV2<'_>) {
-        self.transpiler = this.cast();
-    }
-    fn plugins(&self) -> Option<NonNull<JSBundlerPlugin>> {
-        // `Plugin` and `JSBundlerPlugin` are the same `bun_bundler` opaque.
-        self.plugins
-    }
-    fn file_map(&mut self) -> Option<NonNull<Bv2FileMap>> {
-        // `FileMap` and `Bv2FileMap` are the same `bun_bundler` type.
-        if self.config.files.map.is_empty() {
-            None
-        } else {
-            Some(NonNull::from(&mut self.config.files))
+    fn run(
+        mut self: Box<Self>,
+        ticket: jsc::Ticket,
+        seat: &bundle_thread::Seat,
+        generation: bun_core::Generation,
+    ) {
+        let heap = Arena::new();
+        let mut ast_memory_store = bun_ast::ASTMemoryAllocator::default();
+        // Declared here so that it drops after `ticket.post`.
+        let mut transpiler = None;
+        let _ast_scope = ast_memory_store.enter();
+
+        if seat.has_turn() {
+            self.result = self.build(&mut transpiler, &heap, &ticket, seat, generation);
         }
-    }
-    fn as_js_bundle_completion_task(&mut self) -> dispatch::CompletionHandle {
-        dispatch::CompletionHandle {
-            owner: NonNull::from(self).cast::<Bv2OpaqueCompletion>(),
-            vtable: &COMPLETION_VTABLE,
+
+        // It knows a source by its address, and the log outlives the sources.
+        self.log.line_column_tracker = None;
+        // Without the turn, what the checker has emitted is another build's.
+        if let Some(declarations) = self.declarations.take()
+            && seat.has_turn()
+        {
+            self.add_declarations(&declarations);
         }
+        ticket.post(ConcurrentTask::create_boxed(self));
+        // Before the locals drop: the VM does not wait for them.
+        drop(ticket);
     }
 
-    fn create_and_configure_transpiler<'a>(
-        &mut self,
-        bump: &'a Arena,
-    ) -> Result<&'a mut Transpiler<'a>, bun_core::Error> {
-        // Zig: `transpiler.* = try bun.Transpiler.init(alloc, &completion.log,
-        //        api.TransformOptions{ ... }, completion.env);`
-        let config = &self.config;
-        let opts = api::TransformOptions {
+    fn transform_options(config: &JSBundlerConfig) -> api::TransformOptions {
+        api::TransformOptions {
             define: if config.define.count() > 0 {
                 Some(api::StringMap {
                     keys: config.define.keys().to_vec(),
@@ -1057,104 +1151,95 @@ impl CompletionStruct for JSBundleCompletionTask {
             },
             inject: Vec::new(),
             external: config.external.keys().to_vec(),
+            loaders: config.loaders.clone(),
             main_fields: Vec::new(),
             extension_order: Vec::new(),
             env_files: Vec::new(),
             conditions: config.conditions.keys().to_vec(),
-            // PORT NOTE: Zig read `transpiler.options.ignore_dce_annotations`
-            // off the *uninitialized* out-param (i.e. whatever the previous
-            // build left there). The Rust port has no prior `Transpiler` here;
-            // use the config value, which `configure_bundler` reapplies anyway.
+            // Use the config value, which `configure_bundler` reapplies anyway.
             ignore_dce_annotations: config.ignore_dce_annotations,
             drop: config.drop.keys().to_vec(),
-            // PORT NOTE: same uninitialized-read for `bunfig_path`; default empty.
             bunfig_path: Box::default(),
             jsx: Some(config.jsx.clone()),
+            // Relative to where the entry points are relative to, as for `--tsconfig-override`.
+            tsconfig_override: (!config.tsconfig_override.list.is_empty()).then(|| {
+                let cwd = match config.dir.list.is_empty() {
+                    true => bun_resolver::fs::FileSystem::get().top_level_dir(),
+                    false => config.dir.list.as_slice(),
+                };
+                let path = config.tsconfig_override.list.as_slice();
+                resolve_keeping_sep(&[cwd, path]).as_bytes().into()
+            }),
             ..Default::default()
-        };
-
-        let log: *mut bun_ast::Log = &raw mut self.log;
-        // SAFETY: `self.env` is the per-VM dotenv loader stashed at
-        // construction; cast erases `'_` (bun_dotenv::Loader is invariant on
-        // its arena lifetime, but `Transpiler::init` only stores the pointer).
-        let env = self.env.cast::<bun_dotenv::Loader<'static>>();
-        let t = Transpiler::init(bump, log, opts, Some(env))?;
-        let transpiler: &'a mut Transpiler<'a> = bump.alloc(t);
-
-        // Post-init field wiring (the rest of Zig `configureBundler`).
-        // PORT NOTE: reborrow through a raw ptr so `&mut self` is usable
-        // again after handing `&'a mut Transpiler` (which is tied to `bump`,
-        // not `self`) to the trait method.
-        let tp: *mut Transpiler<'a> = transpiler;
-        // SAFETY: `tp` aliases nothing in `self`; lives in `bump`.
-        self.configure_bundler(unsafe { &mut *tp }, bump)?;
-        // SAFETY: `tp` was the unique `&'a mut` slot from `bump.alloc`; the
-        // reborrow above has ended.
-        Ok(unsafe { &mut *tp })
+        }
     }
 
-    fn init_and_run<'a>(
-        &mut self,
-        transpiler: &'a mut Transpiler<'a>,
-        bump: &'a Arena,
-        thread_pool: *mut bun_threading::ThreadPool,
-    ) -> Result<(), bun_core::Error> {
-        // `jsc.AnyEventLoop.init(allocator)` — Mini loop. Stack-owned (not
-        // bump-allocated) so its `MiniEventLoop::tasks` queue is dropped at
-        // scope exit; the bump bulk-free skips Drop. Declared before `bv2` so
-        // it outlives the BACKREF in `linker.loop`.
-        let mut any_loop = bun_event_loop::AnyEventLoop::default();
-        let event_loop: bun_bundler::linker_context_mod::EventLoop =
-            Some(NonNull::from(&mut any_loop).cast::<bun_event_loop::AnyEventLoop<'static>>());
+    fn build<'a>(
+        &'a mut self,
+        transpiler: &'a mut Option<Transpiler<'a>>,
+        heap: &'a Arena,
+        ticket: &'a jsc::Ticket,
+        seat: &'a bundle_thread::Seat,
+        generation: bun_core::Generation,
+    ) -> bun_bundler::Result<BuildResult> {
+        let log = &mut self.log;
+        let opts = Self::transform_options(&self.config);
+        let env = Some(&raw mut self.env);
+        let transpiler = transpiler.insert(Transpiler::init(heap, &raw mut *log, opts, env)?);
+        let config = Self::configure_bundler(&mut self.config, &mut self.declarations, transpiler)?;
+        transpiler.resolver.generation = generation;
 
-        // `thread_pool` is the `WorkPool` singleton (`OnceLock`-backed,
-        // process-lifetime, concurrently read by worker threads). Do NOT
-        // materialize `&mut` from it — its provenance is `&'static`, so even a
-        // never-written-through `&mut` is UB under Stacked Borrows. Keep it raw
-        // (`NonNull`) end-to-end; `ThreadPool::init` stores it as `*mut`.
-        let worker_pool = NonNull::new(thread_pool);
+        // Declared before `bv2` so it outlives the BACKREF in `BundleV2.loop`.
+        let any_loop = bun_event_loop::AnyEventLoop::default();
+        let event_loop: bun_bundler::linker_context_mod::EventLoop = Some(NonNull::from(&any_loop));
 
-        // Zig passed the same `heap` by value (mimalloc handle struct copy);
-        // `Graph.heap` is now a borrow, so reuse the caller-owned `bump`.
-        let mut bv2 = BundleV2::init(transpiler, None, bump, event_loop, false, worker_pool, bump)?;
+        let worker_pool = Some(NonNull::from(WorkPool::get()));
+        let plugins = self.plugins.map(JsPtr::as_non_null);
+        let completion = dispatch::CompletionHandle {
+            cancelled: &seat.cancelled,
+            poster: ticket,
+            turn: seat,
+        };
+        let file_map = (!config.files.map.is_empty()).then_some(&config.files);
+        let entry_points: Vec<&[u8]> = config.entry_points.keys().iter().map(|b| &**b).collect();
 
-        bv2.plugins = self.plugins();
-        bv2.completion = Some(self.as_js_bundle_completion_task());
-        // SAFETY: `file_map` returns a `NonNull` into `self.config.files`,
-        // which outlives `bv2` (both live until `generate_in_new_thread`
-        // returns). `BundleV2.file_map: Option<&'a FileMap>` — erase to `'a`.
-        bv2.file_map = self.file_map().map(|p| unsafe { &*p.as_ptr() });
-
-        self.set_transpiler(&raw mut *bv2);
-
-        // Snapshot entry points as `&[&[u8]]` (Zig `keys()` is `[][]const u8`).
-        let entry_points: Vec<&[u8]> = self
-            .config
-            .entry_points
-            .keys()
-            .iter()
-            .map(|b| &**b)
-            .collect();
-
-        let run = bv2.run_from_js_in_new_thread(&entry_points);
-
-        // Zig: `defer { ast_memory_allocator.pop(); this.deinitWithoutFreeingArena(); }`
-        // (the AST-allocator pop lives in `generate_in_new_thread`).
-        // `errdefer { source_maps.*_wait_group.wait(); }` — only on error path.
-        match run {
-            Ok(build) => {
-                self.set_result(BundleV2Result::Value(build));
-                bv2.deinit_without_freeing_arena();
-                Ok(())
-            }
-            Err(err) => {
-                bv2.linker.source_maps.line_offset_wait_group.wait();
-                bv2.linker.source_maps.quoted_contents_wait_group.wait();
-                bv2.deinit_without_freeing_arena();
-                Err(err)
-            }
+        if let Some(compile) = &config.compile
+            && let Some(aot) = compile.aot.as_deref()
+        {
+            let bundler = BundlerInputs {
+                transpiler,
+                arena: heap,
+                event_loop,
+                worker_pool,
+                plugins: plugins.map(|plugins| PluginSetup {
+                    plugins,
+                    context: self.context,
+                    completion,
+                }),
+                file_map,
+            };
+            let compiled =
+                compile_ahead_of_time::compile(config, compile, aot, &entry_points, bundler);
+            return compile_ahead_of_time::finish_compilation(config, compiled, log);
         }
+
+        let mut bv2 = BundleV2::init(transpiler, None, heap, event_loop, worker_pool, heap);
+        bv2.plugins = plugins;
+        bv2.plugin_context = self.context;
+        bv2.completion = Some(completion);
+        bv2.file_map = file_map;
+
+        bv2.run_from_js_in_new_thread(&entry_points)
     }
 }
 
-// ported from: src/bundler_jsc/JSBundleCompletionTask.zig
+impl BoxedTask for JSBundleCompletionTask {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::JSBundleCompletionTask;
+    fn release_unrun(self: Box<Self>) {
+        let _ = self.finish(Delivery::Abandon);
+    }
+    /// The context whose script called `Bun.build`.
+    fn context(&self) -> bun_event_loop::ContextId {
+        self.context
+    }
+}

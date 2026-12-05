@@ -1,31 +1,20 @@
 use crate::lockfile::package::PackageColumns as _;
 use bun_core::fmt as bun_fmt;
-use bun_paths::PathBuffer;
 use bun_semver::ExternalString;
 use bun_semver::string::JsonFormatterOptions;
 
 use crate::bin::Tag as BinTag;
-use crate::dependency::Tag as DependencyVersionTag;
-use crate::dependency::{Behavior, NpmInfo, TagInfo, TarballInfo, URI};
+use crate::dependency::{Behavior, URI, Value};
 use crate::integrity::Tag as IntegrityTag;
-use crate::repository::Repository;
 use crate::{Dependency, DependencyID, Npm, Origin, PackageID, invalid_package_id};
 
 use super::package::scripts::Scripts as PackageScripts;
-use super::tree::{DepthBuf, IteratorPathStyle, MAX_DEPTH};
+use super::tree::IteratorPathStyle;
 use super::{FormatVersion, Lockfile, Package, package_index, tree};
 
-// TODO(refactor): `w: anytype` is a `std.json.WriteStream`-shaped writer. Introduce a
-// `JsonWriter` trait in bun_core (or bun_collections) with the methods used below:
-// begin_object/end_object/begin_array/end_array/object_field/write/write_null/print.
-// `write` is generic over JSON-encodable scalars (bool, integers, &[u8]).
-//
-// PORT NOTE: Zig used `defer w.endObject() catch {}` so that closing braces are emitted
-// on both success and error paths (with the close error swallowed). In Rust the `?`
-// early-return drops the borrow on `w`, and a scopeguard would need a second `&mut w`.
 // Since this output is debug-only and an error mid-stream already yields malformed JSON,
-// the port emits the matching `end_*` call at the natural end of each scope and swallows
-// its error with `let _ = ...;`. The error-path close is intentionally dropped.
+// the matching `end_*` call is emitted at the natural end of each scope and its error
+// swallowed with `let _ = ...;`. The error-path close is intentionally dropped.
 
 fn json_stringify_dependency<W>(
     this: &Lockfile,
@@ -33,8 +22,7 @@ fn json_stringify_dependency<W>(
     dep_id: DependencyID,
     dep: &Dependency,
     res: PackageID,
-) -> Result<(), bun_core::Error>
-// TODO(port): narrow error set
+) -> Result<(), crate::Error>
 where
     W: JsonWriter,
 {
@@ -45,7 +33,7 @@ where
     w.object_field(b"name")?;
     w.write(dep.name.slice(sb))?;
 
-    if dep.version.tag == DependencyVersionTag::Npm && dep.version.npm().is_alias {
+    if dep.version.is_npm_alias() {
         w.object_field(b"is_alias")?;
         w.write(true)?;
     }
@@ -53,13 +41,11 @@ where
     w.object_field(b"literal")?;
     w.write(dep.version.literal.slice(sb))?;
 
-    w.object_field(<&'static str>::from(dep.version.tag).as_bytes())?;
-    match dep.version.tag {
-        DependencyVersionTag::Uninitialized => w.write_null()?,
-        DependencyVersionTag::Npm => {
+    w.object_field(<&'static str>::from(dep.version.tag()).as_bytes())?;
+    match &dep.version.value {
+        Value::Uninitialized => w.write_null()?,
+        Value::Npm(info) => {
             w.begin_object()?;
-
-            let info: &NpmInfo = dep.version.npm();
 
             w.object_field(b"name")?;
             w.write(info.name.slice(sb))?;
@@ -69,10 +55,8 @@ where
 
             let _ = w.end_object();
         }
-        DependencyVersionTag::DistTag => {
+        Value::DistTag(info) => {
             w.begin_object()?;
-
-            let info: TagInfo = *dep.version.dist_tag();
 
             w.object_field(b"name")?;
             w.write(info.name.slice(sb))?;
@@ -82,12 +66,9 @@ where
 
             let _ = w.end_object();
         }
-        DependencyVersionTag::Tarball => {
+        Value::Tarball(info) => {
             w.begin_object()?;
 
-            let info: TarballInfo = *dep.version.tarball();
-            // Zig: `@tagName(info.uri)` then `switch (info.uri) { inline else => |s| s.slice(sb) }`
-            // — every TarballURI variant payload has `.slice(sb)`.
             let (uri_tag, uri_slice): (&'static str, &[u8]) = match info.uri {
                 URI::Local(ref s) => ("local", s.slice(sb)),
                 URI::Remote(ref s) => ("remote", s.slice(sb)),
@@ -100,19 +81,11 @@ where
 
             let _ = w.end_object();
         }
-        DependencyVersionTag::Folder => {
-            w.write(dep.version.folder().slice(sb))?;
+        Value::Folder(path) | Value::Symlink(path) | Value::Workspace(path) => {
+            w.write(path.slice(sb))?;
         }
-        DependencyVersionTag::Symlink => {
-            w.write(dep.version.symlink().slice(sb))?;
-        }
-        DependencyVersionTag::Workspace => {
-            w.write(dep.version.workspace().slice(sb))?;
-        }
-        DependencyVersionTag::Git => {
+        Value::Git(info) | Value::Github(info) => {
             w.begin_object()?;
-
-            let info: &Repository = dep.version.git();
 
             w.object_field(b"owner")?;
             w.write(info.owner.slice(sb))?;
@@ -127,28 +100,8 @@ where
 
             let _ = w.end_object();
         }
-        DependencyVersionTag::Github => {
+        Value::Catalog(info) => {
             w.begin_object()?;
-
-            let info: &Repository = dep.version.github();
-
-            w.object_field(b"owner")?;
-            w.write(info.owner.slice(sb))?;
-            w.object_field(b"repo")?;
-            w.write(info.repo.slice(sb))?;
-            w.object_field(b"committish")?;
-            w.write(info.committish.slice(sb))?;
-            w.object_field(b"resolved")?;
-            w.write(info.resolved.slice(sb))?;
-            w.object_field(b"package_name")?;
-            w.write(info.package_name.slice(sb))?;
-
-            let _ = w.end_object();
-        }
-        DependencyVersionTag::Catalog => {
-            w.begin_object()?;
-
-            let info = *dep.version.catalog();
 
             w.object_field(b"name")?;
             w.write(dep.name.slice(sb))?;
@@ -174,9 +127,6 @@ where
     {
         w.begin_object()?;
 
-        // Zig iterated `@typeInfo(Behavior).@"struct".fields[1..len-1]` (skips
-        // the leading `_unused_first` and trailing `_padding` bool/padding fields).
-        // The Rust port iterates `Behavior::NAMED_FLAGS` — a flat (name, fn) table.
         for (name, getter) in Behavior::NAMED_FLAGS {
             if getter(&dep.behavior) {
                 w.object_field(name.as_bytes())?;
@@ -194,8 +144,7 @@ where
     Ok(())
 }
 
-pub fn json_stringify<W>(this: &Lockfile, w: &mut W) -> Result<(), bun_core::Error>
-// TODO(port): narrow error set
+pub fn json_stringify<W>(this: &Lockfile, w: &mut W) -> Result<(), crate::Error>
 where
     W: JsonWriter,
 {
@@ -206,7 +155,6 @@ where
     w.write(format_version_name(this.format).as_bytes())?;
     w.object_field(b"meta_hash")?;
     {
-        // std.fmt.bytesToHex(.., .lower)
         let mut hex = [0u8; 64];
         let n = bun_fmt::bytes_to_hex_lower(&this.meta_hash, &mut hex);
         w.write(&hex[..n])?;
@@ -245,11 +193,10 @@ where
         let dependencies = this.buffers.dependencies.as_slice();
         let hoisted_deps = this.buffers.hoisted_dependencies.as_slice();
         let resolutions = this.buffers.resolutions.as_slice();
-        let mut depth_buf: DepthBuf = [0; MAX_DEPTH];
-        let mut path_buf = PathBuffer::uninit();
-        path_buf[..b"node_modules".len()].copy_from_slice(b"node_modules");
+        let mut depth_buf = tree::depth_buf_uninit();
+        let mut path_buf = bun_paths::Path::new();
 
-        for tree_id in 0..this.buffers.trees.as_slice().len() {
+        for tree_id in 0..this.buffers.trees.len() {
             w.begin_object()?;
 
             let tree = this.buffers.trees.as_slice()[tree_id];
@@ -260,6 +207,7 @@ where
             let (relative_path, depth) =
                 tree::relative_path_and_depth::<{ IteratorPathStyle::NodeModules }>(
                     this.buffers.trees.as_slice(),
+                    hoisted_deps,
                     this.buffers.dependencies.as_slice(),
                     this.buffers.string_bytes.as_slice(),
                     u32::try_from(tree_id).expect("int cast"),
@@ -268,16 +216,7 @@ where
                 );
 
             w.object_field(b"path")?;
-            w.print(format_args!(
-                "\"{}\"",
-                bun_fmt::fmt_path(
-                    relative_path,
-                    bun_fmt::PathFormatOptions {
-                        path_sep: bun_fmt::PathSep::Posix,
-                        ..Default::default()
-                    },
-                )
-            ))?;
+            w.write(&*bun_paths::to_portable(relative_path))?;
 
             w.object_field(b"depth")?;
             w.write(depth)?;
@@ -356,10 +295,10 @@ where
                 w.write(res.tag.name().unwrap_or("").as_bytes())?;
 
                 w.object_field(b"value")?;
-                w.print(format_args!("\"{}\"", res.fmt(sb, bun_fmt::PathSep::Posix)))?;
+                w.write(res.fmt(sb, bun_fmt::PathSep::Posix).to_string().as_bytes())?;
 
                 w.object_field(b"resolved")?;
-                w.print(format_args!("\"{}\"", res.fmt_url(sb)))?;
+                w.write(res.fmt_url(sb).to_string().as_bytes())?;
 
                 let _ = w.end_object();
             }
@@ -379,7 +318,6 @@ where
                 w.object_field(b"arch")?;
                 w.begin_array()?;
 
-                // Zig: `Npm.Architecture.NameMap.kvs` — ComptimeStringMap kv array.
                 for (key, value) in Npm::Architecture::NAME_MAP_KVS {
                     if pkg.meta.arch.has(*value) {
                         w.write(*key)?;
@@ -399,6 +337,13 @@ where
                     }
                 }
 
+                let _ = w.end_array();
+            }
+
+            if let Some(libc) = pkg.meta.libc.single_name() {
+                w.object_field(b"libc")?;
+                w.begin_array()?;
+                w.write(libc)?;
                 let _ = w.end_array();
             }
 
@@ -445,7 +390,6 @@ where
                 BinTag::Map => {
                     w.begin_object()?;
 
-                    // SAFETY: tag == Map guards the `map` union field.
                     let data: &[ExternalString] =
                         pkg.bin.map().get(this.buffers.extern_strings.as_slice());
                     let mut bin_i: usize = 0;
@@ -463,9 +407,6 @@ where
                 w.object_field(b"scripts")?;
                 w.begin_object()?;
 
-                // Zig: `inline for (comptime std.meta.fieldNames(Lockfile.Scripts))` —
-                // tabulated explicitly via `Package::Scripts::FIELD_NAMES` since
-                // Rust has no field-by-name reflection.
                 for (field_name, getter) in PackageScripts::FIELD_NAMES {
                     let script = getter(&pkg.scripts).slice(sb);
                     if !script.is_empty() {
@@ -499,7 +440,6 @@ where
             .iter()
             .zip(this.workspace_paths.values())
         {
-            // std.fmt.printInt(&buf, k, 10, .lower, .{})
             let len = {
                 use std::io::Write;
                 let cap = buf.len();
@@ -545,7 +485,7 @@ where
     Ok(())
 }
 
-/// Mirrors Zig `@tagName(this.format)` for the non-exhaustive `FormatVersion`.
+/// Tag name for the non-exhaustive `FormatVersion`.
 fn format_version_name(v: FormatVersion) -> &'static str {
     match v {
         FormatVersion::V0 => "v0",
@@ -556,7 +496,6 @@ fn format_version_name(v: FormatVersion) -> &'static str {
     }
 }
 
-/// Mirrors Zig `@tagName(pkg.meta.origin)`.
 fn origin_name(o: Origin) -> &'static str {
     match o {
         Origin::Local => "local",
@@ -565,26 +504,24 @@ fn origin_name(o: Origin) -> &'static str {
     }
 }
 
-/// Port of the `w: anytype` `std.json.WriteStream` protocol used by
-/// `Lockfile.jsonStringify`. `write` is bounded over [`JsonScalar`] so the
-/// concrete [`WriteStream`] impl can encode bool / integer / byte-string
-/// uniformly (Zig's `WriteStream.write` switches on `@TypeOf` at comptime).
+/// JSON writer protocol used by the lockfile debug stringifier. `write` is
+/// bounded over [`JsonScalar`] so the concrete [`WriteStream`] impl can encode
+/// bool / integer / byte-string uniformly.
 pub trait JsonWriter {
-    fn begin_object(&mut self) -> Result<(), bun_core::Error>;
-    fn end_object(&mut self) -> Result<(), bun_core::Error>;
-    fn begin_array(&mut self) -> Result<(), bun_core::Error>;
-    fn end_array(&mut self) -> Result<(), bun_core::Error>;
-    fn object_field(&mut self, name: &[u8]) -> Result<(), bun_core::Error>;
-    fn write<T: JsonScalar>(&mut self, value: T) -> Result<(), bun_core::Error>;
-    fn write_null(&mut self) -> Result<(), bun_core::Error>;
-    /// Zig: `WriteStream.print` — emits the formatted bytes verbatim as a
-    /// complete value (caller is responsible for any quoting / escaping).
-    fn print(&mut self, args: core::fmt::Arguments<'_>) -> Result<(), bun_core::Error>;
+    fn begin_object(&mut self) -> Result<(), crate::Error>;
+    fn end_object(&mut self) -> Result<(), crate::Error>;
+    fn begin_array(&mut self) -> Result<(), crate::Error>;
+    fn end_array(&mut self) -> Result<(), crate::Error>;
+    fn object_field(&mut self, name: &[u8]) -> Result<(), crate::Error>;
+    fn write<T: JsonScalar>(&mut self, value: T) -> Result<(), crate::Error>;
+    fn write_null(&mut self) -> Result<(), crate::Error>;
+    /// Emits the formatted bytes verbatim as a complete value (caller is
+    /// responsible for any quoting / escaping).
+    fn print(&mut self, args: core::fmt::Arguments<'_>) -> Result<(), crate::Error>;
 }
 
-/// Dispatch trait standing in for Zig's `@TypeOf` switch inside
-/// `std.json.WriteStream.write`. Each impl emits the JSON encoding of `self`
-/// into `out` (no leading/trailing separator — the writer handles that).
+/// Each impl emits the JSON encoding of `self` into `out` (no leading/trailing
+/// separator — the writer handles that).
 pub trait JsonScalar {
     fn write_json(&self, out: &mut Vec<u8>, opts: WriteStreamOptions);
 }
@@ -602,8 +539,8 @@ macro_rules! json_scalar_uint {
             #[inline]
             fn write_json(&self, out: &mut Vec<u8>, opts: WriteStreamOptions) {
                 use std::io::Write as _;
-                // Zig std.json: `.emit_nonportable_numbers_as_strings` quotes any
-                // integer outside ±2^53 so JS `JSON.parse` round-trips exactly.
+                // `.emit_nonportable_numbers_as_strings` quotes any integer
+                // outside ±2^53 so JS `JSON.parse` round-trips exactly.
                 let v = *self as u64;
                 if opts.emit_nonportable_numbers_as_strings && v > (1u64 << 53) {
                     let _ = write!(out, "\"{}\"", v);
@@ -621,17 +558,11 @@ impl JsonScalar for &[u8] {
         encode_json_string(self, out);
     }
 }
-impl<const N: usize> JsonScalar for &[u8; N] {
-    #[inline]
-    fn write_json(&self, out: &mut Vec<u8>, opts: WriteStreamOptions) {
-        self.as_slice().write_json(out, opts);
-    }
-}
 
-/// Zig: `std.json.encodeJsonString` — quote + escape the minimal RFC-8259 set
-/// (`"`, `\`, U+0000..U+001F). Input is treated as already-valid UTF-8/WTF-8;
-/// the lockfile string buffer never carries lone control bytes outside that
-/// range, so the high-bit passthrough matches Zig's behaviour.
+/// Quote + escape the minimal RFC-8259 set (`"`, `\`, U+0000..U+001F). Input is
+/// treated as already-valid UTF-8/WTF-8; the lockfile string buffer never
+/// carries lone control bytes outside that range, so high-bit bytes pass
+/// through unescaped.
 fn encode_json_string(s: &[u8], out: &mut Vec<u8>) {
     out.push(b'"');
     for &c in s {
@@ -651,27 +582,20 @@ fn encode_json_string(s: &[u8], out: &mut Vec<u8>) {
     out.push(b'"');
 }
 
-/// Options mirroring `std.json.StringifyOptions`. Only the three fields the
-/// lockfile binding sets are modelled; the rest of std.json's surface is unused
-/// here.
+/// JSON stringify options. Only the three fields the lockfile binding sets
+/// are modelled.
 #[derive(Clone, Copy)]
 pub struct WriteStreamOptions {
     /// `.whitespace = .indent_N` — number of spaces per nesting level. `0`
     /// would be `.minified`; the binding always passes `2`.
     pub indent: usize,
     pub emit_nonportable_numbers_as_strings: bool,
-    // `emit_null_optional_fields` is consumed by Zig's reflection-based
-    // `stringify`, not by `WriteStream` itself; `jsonStringify` is hand-rolled
-    // and emits `write_null()` explicitly, so the flag is a no-op here. Kept
-    // for spec parity with the call site in `install_binding.zig`.
-    pub emit_null_optional_fields: bool,
 }
 
-/// Port of `std.json.WriteStream` over an in-memory `Vec<u8>`, sufficient for
-/// `std.json.fmt(lockfile, opts)` → `allocPrint` as used by
-/// `bun_install_js_bindings::jsParseLockfile` (install_binding.zig).
+/// JSON write stream over an in-memory `Vec<u8>`, sufficient for
+/// `bun_install_jsc::install_binding::parse_lockfile`.
 pub struct WriteStream {
-    pub out: Vec<u8>,
+    pub(crate) out: Vec<u8>,
     opts: WriteStreamOptions,
     depth: usize,
     /// Per open container: have we emitted ≥1 element yet (i.e. does the next
@@ -727,14 +651,14 @@ impl WriteStream {
 }
 
 impl JsonWriter for WriteStream {
-    fn begin_object(&mut self) -> Result<(), bun_core::Error> {
+    fn begin_object(&mut self) -> Result<(), crate::Error> {
         self.value_start();
         self.out.push(b'{');
         self.depth += 1;
         self.had_element.push(false);
         Ok(())
     }
-    fn end_object(&mut self) -> Result<(), bun_core::Error> {
+    fn end_object(&mut self) -> Result<(), crate::Error> {
         let had = self.had_element.pop().unwrap_or(false);
         self.depth -= 1;
         if had {
@@ -743,14 +667,14 @@ impl JsonWriter for WriteStream {
         self.out.push(b'}');
         Ok(())
     }
-    fn begin_array(&mut self) -> Result<(), bun_core::Error> {
+    fn begin_array(&mut self) -> Result<(), crate::Error> {
         self.value_start();
         self.out.push(b'[');
         self.depth += 1;
         self.had_element.push(false);
         Ok(())
     }
-    fn end_array(&mut self) -> Result<(), bun_core::Error> {
+    fn end_array(&mut self) -> Result<(), crate::Error> {
         let had = self.had_element.pop().unwrap_or(false);
         self.depth -= 1;
         if had {
@@ -759,7 +683,7 @@ impl JsonWriter for WriteStream {
         self.out.push(b']');
         Ok(())
     }
-    fn object_field(&mut self, name: &[u8]) -> Result<(), bun_core::Error> {
+    fn object_field(&mut self, name: &[u8]) -> Result<(), crate::Error> {
         self.value_start();
         encode_json_string(name, &mut self.out);
         self.out
@@ -767,22 +691,20 @@ impl JsonWriter for WriteStream {
         self.after_field = true;
         Ok(())
     }
-    fn write<T: JsonScalar>(&mut self, value: T) -> Result<(), bun_core::Error> {
+    fn write<T: JsonScalar>(&mut self, value: T) -> Result<(), crate::Error> {
         self.value_start();
         value.write_json(&mut self.out, self.opts);
         Ok(())
     }
-    fn write_null(&mut self) -> Result<(), bun_core::Error> {
+    fn write_null(&mut self) -> Result<(), crate::Error> {
         self.value_start();
         self.out.extend_from_slice(b"null");
         Ok(())
     }
-    fn print(&mut self, args: core::fmt::Arguments<'_>) -> Result<(), bun_core::Error> {
+    fn print(&mut self, args: core::fmt::Arguments<'_>) -> Result<(), crate::Error> {
         use std::io::Write as _;
         self.value_start();
         let _ = self.out.write_fmt(args);
         Ok(())
     }
 }
-
-// ported from: src/install/lockfile/lockfile_json_stringify_for_debugging.zig

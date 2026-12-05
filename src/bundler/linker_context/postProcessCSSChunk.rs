@@ -9,15 +9,13 @@ use crate::thread_pool;
 use crate::{Chunk, CompileResultForSourceMap, Index, options};
 
 /// This runs after we've already populated the compile results
-pub fn post_process_css_chunk(
+pub(crate) fn post_process_css_chunk(
     ctx: GenerateChunkCtx,
     worker: &mut thread_pool::Worker,
     chunk: &mut Chunk,
-) -> Result<(), bun_core::Error> {
-    // TODO(port): narrow error set
-    let c = ctx.c();
-    // TODO(port): worker.arena is a per-worker arena — thread `&'bump Bump`.
-    // PORT NOTE: avoid FRU `..Default::default()` — StringJoiner impls Drop (E0509).
+) -> Result<(), crate::Error> {
+    let c = ctx.c;
+    // Avoid FRU `..Default::default()` — StringJoiner impls Drop (E0509).
     let mut j = StringJoiner::default();
     j.watcher = Watcher {
         input: chunk.unique_key,
@@ -99,7 +97,7 @@ pub fn post_process_css_chunk(
         }
 
         // Save the offset to the start of the stored JavaScript
-        // PORT NOTE: Zig `j.push(.., bun.default_allocator)` — code() borrows from
+        // code() borrows from
         // compile_results which outlives the joiner; treat as static (no copy/free).
         j.push_static(compile_result.code());
 
@@ -107,10 +105,8 @@ pub fn post_process_css_chunk(
             if c.options.source_maps != options::SourceMapOption::None {
                 bun_core::handle_oom(compile_results_for_source_map.append(
                     CompileResultForSourceMap {
-                        // SAFETY: bitwise alias of `chunk.compile_results_for_chunk`
-                        // (read-only and outlives this fn); see `postProcessJSChunk.rs`.
-                        source_map_chunk: unsafe { source_map_chunk.alias() },
-                        // Zig reads `.value` payload directly — guaranteed `Value` here
+                        source_map_chunk,
+                        // Guaranteed `Value` here
                         // because `source_maps != None` implies `line_offset` was
                         // initialised to `Value(_)` above.
                         generated_offset: match line_offset {
@@ -130,22 +126,12 @@ pub fn post_process_css_chunk(
 
     // Make sure the file ends with a newline
     j.ensure_newline_at_end();
-    // if c.options.UnsupportedCSSFeatures.Has(compat.InlineStyle) {
-    //    slashTag = ""
-    // }
-    // c.maybeAppendLegalComments(c.options.LegalComments, legalCommentList, chunk, &j, slashTag)
 
-    // if len(c.options.CSSFooter) > 0 {
-    //     j.AddString(c.options.CSSFooter)
-    //     j.AddString("\n")
-    // }
-
-    // SAFETY: `worker.arena` set by `Worker::create`, outlives the worker step.
     let alloc = worker.arena();
     // SAFETY: every borrowed node in `j` points into `chunk.compile_results_for_chunk`
     // (filled in place before post-processing, never reassigned afterwards), graph
-    // source paths (`Path<'static>`), or `'static` literals; `watcher.input` is
-    // `chunk.unique_key` (`&'static`). All of these outlive the joiner stored in
+    // source paths, or `'static` literals; `watcher.input` is
+    // `chunk.unique_key` (bundle arena). All of these outlive the joiner stored in
     // `chunk.intermediate_output`, which is only read while the chunk and the linker
     // graph are alive.
     let mut j = unsafe { j.detach_lifetime() };
@@ -153,26 +139,19 @@ pub fn post_process_css_chunk(
         bun_core::handle_oom(c.break_output_into_pieces(alloc, &mut j, ctx.chunks.len() as u32));
     // TODO: meta contents
 
-    chunk.isolated_hash = c.generate_isolated_hash(chunk, alloc);
+    chunk.isolated_hash = c.generate_isolated_hash(chunk);
     // chunk.flags.is_executable = is_executable;
 
     if c.options.source_maps != options::SourceMapOption::None {
         let can_have_shifts = matches!(chunk.intermediate_output, IntermediateOutput::Pieces(_));
-        // Copy the `ParentRef` out (not `c.resolver()`) so `output_dir`
-        // borrows the local, not `c`, avoiding the split-borrow with
-        // `c.generate_source_map_for_chunk(&mut self, …)` below.
-        let resolver = c.resolver.expect("resolver set in load()");
-        let output_dir = &resolver.opts.output_dir;
         chunk.output_source_map = c.generate_source_map_for_chunk(
             chunk.isolated_hash,
             worker,
             &compile_results_for_source_map,
-            output_dir,
+            &c.resolver.opts.output_dir,
             can_have_shifts,
         )?;
     }
 
     Ok(())
 }
-
-// ported from: src/bundler/linker_context/postProcessCSSChunk.zig

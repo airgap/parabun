@@ -10,16 +10,13 @@ path = "lib.rs"
 workspace = true
 
 [dependencies]
-strum.workspace = true
-phf.workspace = true
-bstr.workspace = true
-scopeguard.workspace = true
-const_format.workspace = true
-enum-map.workspace = true
-enumset.workspace = true
-libc.workspace = true
-bitflags.workspace = true
+thiserror.workspace = true
 bun_alloc.workspace = true
 bun_core.workspace = true
-bun_brotli_sys.workspace = true
-bun_io.workspace = true
+bun_highway.workspace = true
+bun_removable_features.workspace = true
+
+[dev-dependencies]
+bun_highway = { workspace = true, features = ["test_support"] }
+# The native symbols that Bun's C and C++ side provides.
+bun_sema_standalone = { path = "../sema/standalone" }

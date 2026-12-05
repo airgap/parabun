@@ -1,7 +1,6 @@
-#![allow(clippy::single_match)]
 #![warn(unused_must_use)]
+use crate::Error;
 use bun_collections::VecExt;
-use bun_core::{Error, err};
 
 use crate::lexer::T;
 use crate::p::P;
@@ -11,10 +10,7 @@ use bun_ast::expr::EFlags;
 use bun_ast::op::Level;
 use bun_ast::{E, Expr, ExprData, ExprNodeList, G, OpCode, OptionalChain, S, Stmt, scope};
 
-// Zig: `fn ParseSuffix(comptime ts, comptime jsx, comptime scan_only) type { return struct { ... } }`
-// — file-split mixin pattern. Round-C lowered `const JSX: JSXTransformType` → `J: JsxT`, so this is
-// a direct `impl P` block. The 50+ per-token `t_*` helpers are private; only `parse_suffix` is
-// surfaced. Round-G un-gates the per-token bodies (same JsxT pattern as parseStmt.rs).
+// The 50+ per-token `t_*` helpers are private; only `parse_suffix` is surfaced.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Continuation {
@@ -132,7 +128,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             let name = p.lexer.identifier;
             let name_loc = p.lexer.loc();
             p.lexer.next()?;
-            let ref_ = p.store_name_in_ref(name).expect("unreachable");
+            let ref_ = p.store_name_in_ref(name);
             let loc = left.loc;
             let index = p.new_expr(E::PrivateIdentifier { ref_ }, name_loc);
             *left = p.new_expr(
@@ -140,6 +136,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     target,
                     index,
                     optional_chain: old_optional_chain,
+                    is_import_property_use: false,
                 },
                 loc,
             );
@@ -150,11 +147,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 p.lexer.expect(T::TIdentifier)?;
             }
 
-            // TODO(port): `E::Dot::name` is `&'static [u8]` (arena-owned slice
-            // placeholder); lexer hands back `&'a [u8]`.
+            // `E::Dot::name` is spelled `&'static [u8]` but actually holds an
+            // arena-owned slice; the lexer hands back `&'a [u8]`.
             let name = E::Str::new(p.lexer.identifier);
             let name_loc = p.lexer.loc();
             p.lexer.next()?;
+            if matches!(target.data, ExprData::EImportMeta(_)) {
+                p.did_parse_import_meta_property(name.slice());
+            }
 
             let loc = left.loc;
             *left = p.new_expr(
@@ -183,9 +183,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         // Remove unnecessary optional chains
         if p.options.features.minify_syntax {
-            let result = SideEffects::to_null_or_undefined(p, &left.data);
-            if result.ok && !result.value {
-                optional_start = None;
+            if let Some(result) = SideEffects::to_null_or_undefined(p, &left.data) {
+                if !result.value {
+                    optional_start = None;
+                }
             }
         }
 
@@ -210,6 +211,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         target,
                         index,
                         optional_chain: optional_start,
+                        is_import_property_use: false,
                     },
                     loc,
                 );
@@ -226,6 +228,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let target = *left;
                 *left = p.new_expr(
                     E::Call {
+                        kind: E::CallKind::of(&target),
                         target,
                         args: list_loc.list,
                         close_paren_loc: list_loc.loc,
@@ -239,10 +242,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 // "a?.<T>()"
                 if !Self::IS_TYPESCRIPT_ENABLED {
                     p.lexer.expected(T::TIdentifier)?;
-                    return Err(err!("SyntaxError"));
+                    return Err(crate::Error::SyntaxError);
                 }
 
-                let _ = p.skip_type_script_type_arguments::<false>()?;
+                let _ = p.skip_type_script_type_arguments::<false, false>()?;
                 if p.lexer.token != T::TOpenParen {
                     p.lexer.expected(T::TOpenParen)?;
                 }
@@ -256,6 +259,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let target = *left;
                 *left = p.new_expr(
                     E::Call {
+                        kind: E::CallKind::of(&target),
                         target,
                         args: list_loc.list,
                         close_paren_loc: list_loc.loc,
@@ -271,7 +275,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     let name = p.lexer.identifier;
                     let name_loc = p.lexer.loc();
                     p.lexer.next()?;
-                    let ref_ = p.store_name_in_ref(name).expect("unreachable");
+                    let ref_ = p.store_name_in_ref(name);
                     let loc = left.loc;
                     let target = *left;
                     let index = p.new_expr(E::PrivateIdentifier { ref_ }, name_loc);
@@ -280,6 +284,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             target,
                             index,
                             optional_chain: optional_start,
+                            is_import_property_use: false,
                         },
                         loc,
                     );
@@ -338,7 +343,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let tag = *left;
         *left = p.new_expr(
             E::Template {
-                tag: Some(tag),
+                tag: Some(E::TemplateTag::new(tag)),
                 head: E::TemplateContents::Raw(head),
                 parts: E::Template::empty_parts(),
             },
@@ -368,7 +373,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let loc = left.loc;
         *left = p.new_expr(
             E::Template {
-                tag: Some(tag),
+                tag: Some(E::TemplateTag::new(tag)),
                 head: E::TemplateContents::Raw(head),
                 parts,
             },
@@ -415,6 +420,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 target,
                 index,
                 optional_chain: old_optional_chain,
+                is_import_property_use: false,
             },
             loc,
         );
@@ -438,6 +444,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let target = *left;
         *left = p.new_expr(
             E::Call {
+                kind: E::CallKind::of(&target),
                 target,
                 args: list_loc.list,
                 close_paren_loc: list_loc.loc,
@@ -455,6 +462,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         level: Level,
         errors: Option<&mut DeferredErrors>,
         left: &mut Expr,
+        flags: EFlags,
     ) -> CResult {
         if level.gte(Level::Conditional) {
             return Ok(Continuation::Done);
@@ -473,7 +481,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         {
             let Some(errors) = errors else {
                 p.lexer.unexpected()?;
-                return Err(err!("SyntaxError"));
+                return Err(crate::Error::SyntaxError);
             };
             errors.invalid_expr_after_question = Some(p.lexer.range());
             return Ok(Continuation::Done);
@@ -481,12 +489,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         let loc = left.loc;
         let prev = *left;
-        // PORT NOTE: Zig allocates an E::If with `undefined` yes/no then writes through the
-        // arena pointer (`ternary.data.e_if.yes`). The `Data::EIf(StoreRef<E::If>)` payload is a
-        // boxed arena slot, so we mirror that: allocate first, then fill via DerefMut on StoreRef.
+        // The `Data::EIf(StoreRef<E::If>)` payload is a
+        // boxed arena slot: allocate first, then fill via DerefMut on StoreRef.
         let ternary = p.new_expr(
             E::If {
-                test_: prev,
+                test: prev,
                 yes: Expr::EMPTY,
                 no: Expr::EMPTY,
             },
@@ -502,7 +509,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         // condition ? yes : no
         //             ^
-        p.parse_expr_with_flags(Level::Comma, EFlags::None, &mut e_if.yes)?;
+        p.parse_expr_with_flags(
+            Level::Comma,
+            EFlags::AfterQuestionAndBeforeColon,
+            &mut e_if.yes,
+        )?;
 
         p.allow_in = old_allow_in;
 
@@ -512,7 +523,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         // condition ? yes : no
         //                   ^
-        p.parse_expr_with_flags(Level::Comma, EFlags::None, &mut e_if.no)?;
+        // Still between the "?" and ":" of an outer conditional when nested in its "yes"
+        let no_flags = if flags == EFlags::AfterQuestionAndBeforeColon {
+            flags
+        } else {
+            EFlags::None
+        };
+        p.parse_expr_with_flags(Level::Comma, no_flags, &mut e_if.no)?;
 
         // condition ? yes : no
         //                     ^
@@ -533,7 +550,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         if !Self::IS_TYPESCRIPT_ENABLED {
             p.lexer.unexpected()?;
-            return Err(err!("SyntaxError"));
+            return Err(crate::Error::SyntaxError);
         }
 
         p.lexer.next()?;
@@ -600,9 +617,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         Ok(Continuation::Next)
     }
 
-    // Zig used `inline` @field/@tagName comptime dispatch for the 30+ simple binary
-    // operators below. Rust has no struct-field-name reflection; each is written out.
-    // PORT NOTE: bodies are uniform — `if level.gte(L) {Done}; next; new Binary{op,left,right}`.
+    // The 30+ simple binary operators below have uniform
+    // bodies — `if level.gte(L) {Done}; next; new Binary{op,left,right}`.
 
     fn sfx_t_plus(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
         if level.gte(Level::Add) {
@@ -630,7 +646,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.lexer.next()?;
         let loc = left.loc;
         let prev = *left;
-        // PORT NOTE: Zig wrote `@enumFromInt(@intFromEnum(Op.Level.assign) - 1)`; equivalent to `Level::Assign.sub(1)`.
         let right = p.parse_expr(Level::Assign.sub(1))?;
         *left = p.new_expr(
             E::Binary {
@@ -919,7 +934,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // TypeScript allows type arguments to be specified with angle brackets
         // inside an expression. Unlike in other languages, this unfortunately
         // appears to require backtracking to parse.
-        if Self::IS_TYPESCRIPT_ENABLED && p.try_skip_type_script_type_arguments_with_backtracking()
+        if Self::IS_TYPESCRIPT_ENABLED
+            && p.try_skip_type_script_type_arguments_with_backtracking()?
         {
             *optional_chain = old_optional_chain;
             return Ok(Continuation::Next);
@@ -1010,7 +1026,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // TypeScript allows type arguments to be specified with angle brackets
         // inside an expression. Unlike in other languages, this unfortunately
         // appears to require backtracking to parse.
-        if Self::IS_TYPESCRIPT_ENABLED && p.try_skip_type_script_type_arguments_with_backtracking()
+        if Self::IS_TYPESCRIPT_ENABLED
+            && p.try_skip_type_script_type_arguments_with_backtracking()?
         {
             *optional_chain = old_optional_chain;
             return Ok(Continuation::Next);
@@ -1187,7 +1204,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // Prevent "||" inside "??" from the right
         if level.eql(Level::NullishCoalescing) {
             p.lexer.unexpected()?;
-            return Err(err!("SyntaxError"));
+            return Err(crate::Error::SyntaxError);
         }
 
         p.lexer.next()?;
@@ -1208,7 +1225,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
             if p.lexer.token == T::TQuestionQuestion {
                 p.lexer.unexpected()?;
-                return Err(err!("SyntaxError"));
+                return Err(crate::Error::SyntaxError);
             }
         }
         Ok(Continuation::Next)
@@ -1246,7 +1263,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // Prevent "&&" inside "??" from the right
         if level.eql(Level::NullishCoalescing) {
             p.lexer.unexpected()?;
-            return Err(err!("SyntaxError"));
+            return Err(crate::Error::SyntaxError);
         }
 
         p.lexer.next()?;
@@ -1268,7 +1285,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
             if p.lexer.token == T::TQuestionQuestion {
                 p.lexer.unexpected()?;
-                return Err(err!("SyntaxError"));
+                return Err(crate::Error::SyntaxError);
             }
         }
         Ok(Continuation::Next)
@@ -4271,7 +4288,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         Ok(Continuation::Next)
     }
 
-    pub fn parse_suffix(
+    pub(crate) fn parse_suffix(
         &mut self,
         left: &mut Expr,
         level: Level,
@@ -4279,16 +4296,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         flags: EFlags,
     ) -> Result<(), Error> {
         let p = self;
-        // PORT NOTE: Zig kept a separate `left_value` local + `left = &left_value`
-        // to work around a Zig codegen bug ("creates a new address to stack locals
-        // each & usage"). Rust has no such bug, so we mutate `left` directly and
-        // drop the trailing/deferred `left_and_out.* = left_value` writebacks.
 
         let mut optional_chain: Option<OptionalChain> = None;
         loop {
             if p.lexer.loc().start == p.after_arrow_body_loc.start {
-                // PORT NOTE: Zig labeled-switch `next_token: switch (...) { continue :next_token ... }`
-                // becomes a plain loop re-reading `p.lexer.token` each iteration.
+                // Plain loop re-reading `p.lexer.token` each iteration.
                 loop {
                     match p.lexer.token {
                         T::TComma => {
@@ -4344,14 +4356,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
 
             // Each of these tokens are split into a function to conserve
-            // stack space. Currently in Zig, the compiler does not reuse
-            // stack space between scopes This means that having a large
-            // function with many scopes and local variables consumes
-            // enormous amounts of stack space.
-            //
-            // PORT NOTE: Zig used `inline ... => |tag| @field(@This(), @tagName(tag))(p, level, left)`
-            // for comptime name-based dispatch. Rust has no @field/@tagName reflection, so each
-            // arm is written out explicitly.
+            // stack space.
             let continuation = match p.lexer.token {
                 T::TAmpersand => Self::sfx_t_ampersand(p, level, left),
                 T::TAmpersandAmpersandEquals => {
@@ -4418,7 +4423,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
                 T::TBarBar => Self::sfx_t_bar_bar(p, level, left, flags),
                 T::TAmpersandAmpersand => Self::sfx_t_ampersand_ampersand(p, level, left, flags),
-                T::TQuestion => Self::sfx_t_question(p, level, errors.as_deref_mut(), left),
+                T::TQuestion => Self::sfx_t_question(p, level, errors.as_deref_mut(), left, flags),
                 T::TQuestionDot => Self::sfx_t_question_dot(p, level, &mut optional_chain, left),
                 T::TTemplateHead => Self::sfx_t_template_head(
                     p,
@@ -4467,5 +4472,3 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         Ok(())
     }
 }
-
-// ported from: src/js_parser/ast/parseSuffix.zig

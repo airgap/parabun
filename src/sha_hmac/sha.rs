@@ -1,36 +1,28 @@
 use core::ffi::{c_int, c_void};
+use core::mem::MaybeUninit;
 use core::ptr;
 
 use bun_boringssl as boringssl;
 use bun_boringssl_sys as boringssl_sys;
 
-// ──────────────────────────────────────────────────────────────────────────
-// BoringSSL FFI surface — thin re-export shim over `bun_boringssl_sys`.
-//
-// Kept as a `pub mod ffi` (rather than deleted outright) so existing path
-// consumers — `s3_signing::credentials`, `runtime::crypto::{PBKDF2,CryptoHasher}`,
-// `crate::hmac` — need no `use`-path edits. All symbols now resolve to the
-// canonical sys-crate definitions, which unifies `EVP_MD`/`EVP_MD_CTX` type
-// identity across crates (eliminating the cross-crate opaque-pointer casts).
-// ──────────────────────────────────────────────────────────────────────────
-pub mod ffi {
-    pub use bun_boringssl_sys::{
-        ENGINE, EVP_Digest, EVP_DigestFinal, EVP_DigestInit, EVP_DigestUpdate, EVP_MD, EVP_MD_CTX,
-        EVP_MD_CTX_cleanup, EVP_MD_CTX_init, EVP_blake2b256, EVP_blake2b512, EVP_md4, EVP_md5,
-        EVP_md5_sha1, EVP_ripemd160, EVP_sha1, EVP_sha3_224, EVP_sha3_256, EVP_sha3_384,
-        EVP_sha3_512, EVP_sha224, EVP_sha256, EVP_sha384, EVP_sha512, EVP_sha512_224,
-        EVP_sha512_256, HMAC,
+/// The `bun_boringssl_sys` symbols this crate calls.
+pub(crate) mod ffi {
+    pub(crate) use bun_boringssl_sys::{
+        EVP_Digest, EVP_DigestFinal, EVP_DigestInit, EVP_DigestUpdate, EVP_MD, EVP_MD_CTX,
+        EVP_MD_CTX_cleanup, EVP_blake2b256, EVP_blake2b512, EVP_md4, EVP_md5, EVP_ripemd160,
+        EVP_sha1, EVP_sha3_224, EVP_sha3_256, EVP_sha3_384, EVP_sha3_512, EVP_sha224, EVP_sha256,
+        EVP_sha384, EVP_sha512, EVP_sha512_224, EVP_sha512_256, HMAC,
     };
 
     /// `#define EVP_MAX_MD_SIZE 64` — SHA-512 is the longest digest. Re-typed
     /// as `usize` (sys crate exposes `c_int`) so `[u8; EVP_MAX_MD_SIZE]` array
     /// lengths in `hmac` / `SASL` / `s3_signing` keep compiling unchanged.
-    pub const EVP_MAX_MD_SIZE: usize = bun_boringssl_sys::EVP_MAX_MD_SIZE as usize;
+    pub(crate) const EVP_MAX_MD_SIZE: usize = bun_boringssl_sys::EVP_MAX_MD_SIZE as usize;
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// Digest-length constants (Zig pulled these from `std.crypto.hash.*.digest_length`;
-// Rust has no stdlib equivalents, so the literal values are inlined here).
+// Digest-length constants (Rust has no stdlib equivalents, so the literal
+// values are inlined here).
 // ──────────────────────────────────────────────────────────────────────────
 const SHA1_DIGEST_LENGTH: usize = 20;
 const SHA256_DIGEST_LENGTH: usize = 32;
@@ -38,28 +30,25 @@ const SHA384_DIGEST_LENGTH: usize = 48;
 const SHA512_DIGEST_LENGTH: usize = 64;
 const SHA512_256_DIGEST_LENGTH: usize = 32;
 
-/// Zig: `fn NewHasher(comptime digest_size, comptime ContextType, Full, Init, Update, Final) type`
-///
-/// The Zig function returns an anonymous struct type parameterised by a context
-/// type and four FFI function *values* (passed as `anytype`). Stable Rust cannot
+/// Generates a hasher type parameterised by a context
+/// type and three FFI functions. Stable Rust cannot
 /// take function items as const-generic parameters, and the call sites are pure
 /// token-pasting of BoringSSL symbol names, so this is expressed as a
 /// `macro_rules!` type-generator.
-// TODO(port): inherent associated type `Digest = [u8; N]` requires nightly
-// `inherent_associated_types`; callers should use `[u8; <Name>::DIGEST]` for now.
+// An inherent associated type `Digest = [u8; N]` would require nightly
+// `inherent_associated_types`; callers spell `[u8; <Name>::DIGEST]` instead.
 macro_rules! new_hasher {
     (
         $name:ident,
         $digest_size:expr,
         $ctx:ty,
-        $full:path,
         $init:path,
         $update:path,
         $final_:path
     ) => {
         #[repr(C)]
         pub struct $name {
-            hasher: $ctx,
+            hasher: MaybeUninit<$ctx>,
         }
 
         impl $name {
@@ -67,47 +56,44 @@ macro_rules! new_hasher {
 
             pub fn init() -> Self {
                 boringssl::load();
-                // SAFETY: `$ctx` is a BoringSSL POD context struct for which the
-                // all-zero bit pattern is a valid (uninitialised) value.
-                let mut this: Self = unsafe { bun_core::ffi::zeroed_unchecked() };
-                // SAFETY: `this.hasher` is a writable, properly sized `$ctx`;
-                // BoringSSL *_Init only writes to it and does not read prior contents.
-                let rc: c_int = unsafe { $init(&mut this.hasher) };
+                let mut this = Self {
+                    hasher: MaybeUninit::uninit(),
+                };
+                let rc: c_int = $init(&mut this.hasher);
                 debug_assert!(rc == 1);
                 this
             }
 
             pub fn hash(bytes: &[u8], out: &mut [u8; $digest_size]) {
-                // SAFETY: `out` is exactly DIGEST bytes; BoringSSL one-shot hashers
-                // accept (ptr, len, out) and never read past `len`.
-                unsafe {
-                    let _ = $full(bytes.as_ptr(), bytes.len(), out.as_mut_ptr());
-                }
+                let mut this = Self::init();
+                this.update(bytes);
+                this.r#final(out);
             }
 
             pub fn update(&mut self, data: &[u8]) {
                 // SAFETY: `self.hasher` was initialised in `init()`; BoringSSL
                 // *_Update reads exactly `len` bytes from `data`.
                 let rc: c_int = unsafe {
-                    $update(&mut self.hasher, data.as_ptr().cast::<c_void>(), data.len())
+                    $update(
+                        self.hasher.as_mut_ptr(),
+                        data.as_ptr().cast::<c_void>(),
+                        data.len(),
+                    )
                 };
                 debug_assert!(rc == 1);
             }
 
             pub fn r#final(&mut self, out: &mut [u8; $digest_size]) {
-                // SAFETY: `out` is exactly DIGEST bytes; *_Final writes that many.
-                let rc: c_int = unsafe { $final_(out.as_mut_ptr(), &mut self.hasher) };
+                // SAFETY: `init()` wrote `self.hasher`; *_Final writes DIGEST bytes, the size of `out`.
+                let rc: c_int = unsafe { $final_(out.as_mut_ptr(), self.hasher.as_mut_ptr()) };
                 debug_assert!(rc == 1);
             }
         }
     };
 }
 
-/// Zig: `fn NewEVP(comptime digest_size, comptime MDName: []const u8) type`
-///
-/// `MDName` is used via `@field(BoringSSL, MDName)()` — comptime reflection to
-/// resolve a function by string name. That is token-pasting; expressed here by
-/// passing the BoringSSL `EVP_*` md-getter as an ident.
+/// Generates an EVP-backed hasher type;
+/// the BoringSSL `EVP_*` md-getter is passed as an ident.
 macro_rules! new_evp {
     ($name:ident, $digest_size:expr, $md_fn:ident) => {
         #[repr(C)]
@@ -123,29 +109,21 @@ macro_rules! new_evp {
 
                 // EVP md getters are infallible `safe fn` returning static singletons.
                 let md = ffi::$md_fn();
-                // SAFETY: EVP_MD_CTX_init zero-initialises; reading zeroed POD is fine.
-                let mut this: Self = unsafe { bun_core::ffi::zeroed_unchecked() };
+                let mut this = Self {
+                    ctx: bun_core::ffi::zeroed(),
+                };
 
-                // ctx is zeroed POD; EVP_MD_CTX_init writes it in place.
-                ffi::EVP_MD_CTX_init(&mut this.ctx);
-
-                // SAFETY: ctx initialised by EVP_MD_CTX_init above; md is non-null.
-                let rc: c_int = unsafe { ffi::EVP_DigestInit(&mut this.ctx, md) };
+                let rc: c_int = ffi::EVP_DigestInit(&mut this.ctx, md);
                 debug_assert!(rc == 1);
 
                 this
             }
 
-            /// # Safety
-            /// `engine` must be null (default engine) or a live `ENGINE*`.
-            pub unsafe fn hash(
-                bytes: &[u8],
-                out: &mut [u8; $digest_size],
-                engine: *mut ffi::ENGINE,
-            ) {
+            pub fn hash(bytes: &[u8], out: &mut [u8; $digest_size]) {
                 let md = ffi::$md_fn();
 
-                // SAFETY: `out` is DIGEST bytes; `size` out-param is nullable.
+                // SAFETY: `out` is DIGEST bytes; the `size` out-param and the
+                // `ENGINE`, which BoringSSL never reads, are nullable.
                 let rc: c_int = unsafe {
                     ffi::EVP_Digest(
                         bytes.as_ptr().cast::<c_void>(),
@@ -153,7 +131,7 @@ macro_rules! new_evp {
                         out.as_mut_ptr(),
                         ptr::null_mut(),
                         md,
-                        engine,
+                        ptr::null_mut(),
                     )
                 };
                 debug_assert!(rc == 1);
@@ -178,7 +156,7 @@ macro_rules! new_evp {
 
         impl Drop for $name {
             fn drop(&mut self) {
-                // SAFETY: ctx was EVP_MD_CTX_init'd; cleanup is idempotent on a
+                // SAFETY: ctx initialised in `init()`; cleanup is idempotent on a
                 // zeroed/initialised ctx.
                 unsafe {
                     let _ = ffi::EVP_MD_CTX_cleanup(&mut self.ctx);
@@ -199,16 +177,13 @@ pub mod evp {
     new_evp!(SHA384, SHA384_DIGEST_LENGTH, EVP_sha384);
     new_evp!(SHA256, SHA256_DIGEST_LENGTH, EVP_sha256);
     new_evp!(SHA512_256, SHA512_256_DIGEST_LENGTH, EVP_sha512_256);
-    new_evp!(MD5_SHA1, 36, EVP_md5_sha1); // EVP_md5_sha1 writes MD5(16) || SHA1(20) = 36 bytes
-    new_evp!(Blake2, 256 / 8, EVP_blake2b256);
 
     // ──────────────────────────────────────────────────────────────────────
-    // evp::Algorithm — moved from bun_jsc::api::bun::crypto.
-    //   source: src/runtime/crypto/EVP.zig (`pub const Algorithm = enum { ... }`)
-    //   moved here so `csrf` and `sha_hmac::hmac` can name it without
+    // evp::Algorithm — moved from bun_jsc::api::bun::crypto,
+    //   so `csrf` and `sha_hmac::hmac` can name it without
     //   depending upward on bun_jsc/bun_runtime.
-    //   Only the enum + `md()` are lowered; `names` (needs bun.String) and
-    //   the comptime string map stay in the higher-tier EVP wrapper.
+    //   Only the enum + `md()` are lowered; the name-lookup map stays in the
+    //   higher-tier EVP wrapper.
     // ──────────────────────────────────────────────────────────────────────
 
     /// We do this to avoid asking BoringSSL what the digest name is, because
@@ -216,18 +191,6 @@ pub mod evp {
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
     #[non_exhaustive]
     pub enum Algorithm {
-        // DsaSha,
-        // DsaSha1,
-        // Md5Sha1,
-        // RsaMd5,
-        // RsaRipemd160,
-        // RsaSha1,
-        // RsaSha1_2,
-        // RsaSha224,
-        // RsaSha256,
-        // RsaSha384,
-        // RsaSha512,
-        // EcdsaWithSha1,
         Blake2b256,
         Blake2b512,
         Blake2s256,
@@ -251,7 +214,7 @@ pub mod evp {
     }
 
     impl Algorithm {
-        pub fn md(self) -> Option<*const ffi::EVP_MD> {
+        pub fn md(self) -> Option<&'static ffi::EVP_MD> {
             // BoringSSL EVP_* md getters are `safe fn` returning a static const
             // singleton (never NULL for the ones listed here).
             match self {
@@ -280,7 +243,6 @@ pub mod evp {
 pub use evp::Algorithm;
 pub use evp::MD4;
 pub use evp::MD5;
-pub use evp::MD5_SHA1;
 pub use evp::SHA1;
 pub use evp::SHA224;
 pub use evp::SHA256;
@@ -296,61 +258,17 @@ pub mod hashers {
         SHA1,
         SHA1_DIGEST_LENGTH,
         boringssl_sys::SHA_CTX,
-        boringssl_sys::SHA1,
         boringssl_sys::SHA1_Init,
         boringssl_sys::SHA1_Update,
         boringssl_sys::SHA1_Final
     );
 
     new_hasher!(
-        SHA512,
-        SHA512_DIGEST_LENGTH,
-        boringssl_sys::SHA512_CTX,
-        boringssl_sys::SHA512,
-        boringssl_sys::SHA512_Init,
-        boringssl_sys::SHA512_Update,
-        boringssl_sys::SHA512_Final
-    );
-
-    new_hasher!(
-        SHA384,
-        SHA384_DIGEST_LENGTH,
-        boringssl_sys::SHA512_CTX,
-        boringssl_sys::SHA384,
-        boringssl_sys::SHA384_Init,
-        boringssl_sys::SHA384_Update,
-        boringssl_sys::SHA384_Final
-    );
-
-    new_hasher!(
         SHA256,
         SHA256_DIGEST_LENGTH,
         boringssl_sys::SHA256_CTX,
-        boringssl_sys::SHA256,
         boringssl_sys::SHA256_Init,
         boringssl_sys::SHA256_Update,
         boringssl_sys::SHA256_Final
     );
-
-    new_hasher!(
-        SHA512_256,
-        SHA512_256_DIGEST_LENGTH,
-        boringssl_sys::SHA512_CTX,
-        boringssl_sys::SHA512_256,
-        boringssl_sys::SHA512_256_Init,
-        boringssl_sys::SHA512_256_Update,
-        boringssl_sys::SHA512_256_Final
-    );
-
-    new_hasher!(
-        RIPEMD160,
-        boringssl_sys::RIPEMD160_DIGEST_LENGTH as usize,
-        boringssl_sys::RIPEMD160_CTX,
-        boringssl_sys::RIPEMD160,
-        boringssl_sys::RIPEMD160_Init,
-        boringssl_sys::RIPEMD160_Update,
-        boringssl_sys::RIPEMD160_Final
-    );
 }
-
-// ported from: src/sha_hmac/sha.zig

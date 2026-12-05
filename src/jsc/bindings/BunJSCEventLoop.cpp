@@ -1,15 +1,31 @@
 #include "root.h"
 #include "BunClientData.h"
 
+#include <atomic>
+
 #include <JavaScriptCore/VM.h>
 #include <JavaScriptCore/Heap.h>
 
-extern "C" int Bun__defaultRemainingRunsUntilSkipReleaseAccess;
+// Rust-side `AtomicI32` static (src/jsc/VirtualMachine.rs). Same layout as a plain
+// int32_t, but Rust writes it (env parsing) while this thread reads it, so read
+// it as an atomic rather than through a plain `int`.
+extern "C" std::atomic<int32_t> Bun__defaultRemainingRunsUntilSkipReleaseAccess;
 
-extern "C" void Bun__JSC_onBeforeWait(JSC::VM* _Nonnull vm)
+extern "C" void Bun__JSC_acquireHeapAccessAfterWait(JSC::VM* _Nonnull vm)
+{
+    vm->heap.acquireAccess();
+}
+
+// `releasedHeapAccess` is set when this gave up
+// heap access for the wait, in which case Bun__JSC_acquireHeapAccessAfterWait must run before anything touches the JS
+// heap. It does that while an idle collection GarbageCollectionController requested is unfinished
+// (JSVMClientData::idleCollectionsPending): a requested collection only advances at this thread's safepoints while this
+// thread holds the collector's conn, and a parked thread has none; without access, the conn goes to the collector thread,
+// which finishes the collection while this one sleeps.
+extern "C" void Bun__JSC_onBeforeWait(JSC::VM* _Nonnull vm, int* _Nonnull releasedHeapAccess)
 {
     ASSERT(vm);
-    const bool previouslyHadAccess = vm->heap.hasHeapAccess();
+    const bool previouslyHadAccess = vm->heap.hasAccess();
     // sanity check for debug builds to ensure we're not doing a
     // use-after-free here
     ASSERT(vm->refCount() > 0);
@@ -48,7 +64,7 @@ extern "C" void Bun__JSC_onBeforeWait(JSC::VM* _Nonnull vm)
         // finalizers that might've been waiting to be run is a good idea.
         // But if you haven't, like if the process is just waiting on I/O
         // then don't bother.
-        const int defaultRemainingRunsUntilSkipReleaseAccess = Bun__defaultRemainingRunsUntilSkipReleaseAccess;
+        const int defaultRemainingRunsUntilSkipReleaseAccess = Bun__defaultRemainingRunsUntilSkipReleaseAccess.load(std::memory_order_relaxed);
 
         static thread_local int remainingRunsUntilSkipReleaseAccess = 0;
 
@@ -65,5 +81,12 @@ extern "C" void Bun__JSC_onBeforeWait(JSC::VM* _Nonnull vm)
             vm->heap.stopIfNecessary();
             vm->didEnterVM = false;
         }
+    }
+    if (previouslyHadAccess && WebCore::clientData(*vm)->idleCollectionsPending.load()) {
+        // If the collector handed the conn back for a stop-the-world phase while this thread was awake, run that phase
+        // now rather than at the next time JS happens to run; then park without access so the rest goes on without us.
+        vm->heap.stopIfNecessary();
+        vm->heap.releaseAccess();
+        *releasedHeapAccess = 1;
     }
 }

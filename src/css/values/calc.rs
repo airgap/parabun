@@ -39,11 +39,10 @@ pub enum CalcUnit {
 }
 
 impl CalcUnit {
-    /// Zig: `bun.ComptimeEnumMap(CalcUnit).getAnyCase(f)`
-    // TODO(port): phf custom hasher — case-insensitive lookup over &[u8].
-    pub fn get_any_case(f: &[u8]) -> Option<Self> {
-        // PERF(port): Zig used a comptime perfect hash; this is a linear match on a
-        // stack-lowercased byte slice. TODO(perf): use a phf_map! over &[u8].
+    /// Case-insensitive lookup of a `CalcUnit` by its function name.
+    pub(crate) fn get_any_case(f: &[u8]) -> Option<Self> {
+        // PERF: linear match on a stack-lowercased byte slice. Profile
+        // before swapping in a `comptime_string_map!`.
         // §Strings: source bytes are &[u8], never &str/String — no from_utf8/to_ascii_lowercase().
         let (buf, len) = bun_core::strings::ascii_lowercase_buf::<5>(f)?;
         match &buf[..len] {
@@ -72,7 +71,7 @@ impl CalcUnit {
         }
     }
 
-    pub fn arg_parse_is_type_independent(self) -> bool {
+    pub(crate) fn arg_parse_is_type_independent(self) -> bool {
         matches!(
             self,
             Self::Sin
@@ -115,7 +114,6 @@ pub enum Calc<V> {
 }
 
 // ───────────────────────────── CalcValue trait ─────────────────────────────
-// Replaces the Zig `switch (V)` / `@hasDecl(V, ...)` comptime-type dispatch.
 // Every type that can appear inside `Calc<V>` implements this.
 //
 // The numeric protocol (`mul_f32`/`try_sign`/`try_map`/`try_op`/`try_op_to`/
@@ -134,16 +132,18 @@ pub trait CalcValue:
     + protocol::TryOpTo
     + protocol::PartialCmp
     + protocol::TryFromAngle
-    + protocol::Parse
+    + for<'bump> protocol::Parse<'bump>
     + protocol::ToCss
     + protocol::IsCompatible
 {
     fn add_internal(self, rhs: Self) -> Self;
-    /// Wrap a value as a `Calc<Self>` (Zig: `intoCalc`).
+    /// Wrap a value as a `Calc<Self>`.
     fn into_calc(self) -> Calc<Self>;
-    /// Convert a `Calc<Self>` into `Self` if representable (Zig: `intoValue`).
-    fn from_calc(c: Calc<Self>, input: &mut css::Parser) -> CssResult<Self>;
-    fn eql(&self, other: &Self) -> bool;
+    /// Convert a `Calc<Self>` into `Self` if representable.
+    fn from_calc<'bump>(
+        c: Calc<Self>,
+        input: &mut css::Parser<'_, 'bump>,
+    ) -> CssResult<'bump, Self>;
 }
 
 impl<V: Clone> Clone for Calc<V> {
@@ -154,8 +154,7 @@ impl<V: Clone> Clone for Calc<V> {
 
 // Structural equality decoupled from `CalcValue` so `derive(PartialEq)` on
 // `Length` / `DimensionPercentage<D>` consumers can compare through
-// `Box<Calc<V>>` without pulling in the full behavior bound. `Calc::eql`
-// (below) keeps its `V: CalcValue` bound for callers that already have it.
+// `Box<Calc<V>>` without pulling in the full behavior bound.
 impl<V: PartialEq + Clone> PartialEq for Calc<V> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -188,14 +187,13 @@ impl<V: PartialEq + Clone> PartialEq for Calc<V> {
 }
 
 impl<V> Calc<V> {
-    pub fn deep_clone(&self) -> Self
+    pub(crate) fn deep_clone(&self) -> Self
     where
         V: Clone,
     {
         match self {
             Calc::Value(v) => {
-                // Zig: if (needs_deepclone) v.deepClone(arena) else v.*
-                // Rust: V: Clone covers both — V's Clone impl is the deep clone.
+                // V's Clone impl is the deep clone.
                 Calc::Value(Box::new((**v).clone()))
             }
             Calc::Number(n) => Calc::Number(*n),
@@ -211,80 +209,53 @@ impl<V> Calc<V> {
         }
     }
 
-    pub fn deep_clone_boxed(&self) -> Box<Self>
+    pub(crate) fn deep_clone_boxed(&self) -> Box<Self>
     where
         V: Clone,
     {
         Box::new(self.deep_clone())
     }
 
-    // Zig `deinit` only freed owned Box fields → handled by Drop on Box<V>/Box<Calc<V>>/
+    // Cleanup is handled by Drop on Box<V>/Box<Calc<V>>/
     // Box<MathFunction<V>>. No explicit Drop impl needed.
-
-    pub fn eql(&self, other: &Self) -> bool
-    where
-        V: CalcValue,
-    {
-        match (self, other) {
-            (Calc::Value(a), Calc::Value(b)) => a.eql(b),
-            (Calc::Number(a), Calc::Number(b)) => *a == *b,
-            (
-                Calc::Sum {
-                    left: al,
-                    right: ar,
-                },
-                Calc::Sum {
-                    left: bl,
-                    right: br,
-                },
-            ) => al.eql(bl) && ar.eql(br),
-            (
-                Calc::Product {
-                    number: an,
-                    expression: ae,
-                },
-                Calc::Product {
-                    number: bn,
-                    expression: be,
-                },
-            ) => an == bn && ae.eql(be),
-            (Calc::Function(a), Calc::Function(b)) => a.eql(b),
-            _ => false,
-        }
-    }
 }
 
 // `PartialEq for Calc<V>` is provided above with the looser `V: PartialEq +
 // Clone` bound so structural equality is available without `CalcValue`.
 
+/// Resolves a bare identifier inside a math function (e.g. a relative color
+/// channel keyword). Type-erased so the recursive calc parser exists once
+/// per `V` instead of once per call site.
+pub(crate) type ParseIdent<'a, V> = &'a dyn Fn(&[u8]) -> Option<Calc<V>>;
+
 impl<V: CalcValue> Calc<V> {
     fn mul_value_f32(lhs: V, rhs: f32) -> V {
-        // Zig: `f32 => lhs * rhs, else => lhs.mulF32(...)` — folded into trait.
         lhs.mul_f32(rhs)
     }
 
-    // TODO: addValueOwned
-    pub fn add_value(lhs: V, rhs: V) -> V {
-        // Zig: `f32 => lhs + rhs, else => lhs.addInternal(...)` — folded into trait.
+    pub(crate) fn add_value(lhs: V, rhs: V) -> V {
         lhs.add_internal(rhs)
     }
 
-    // TODO: intoValueOwned
-    pub fn into_value(self, input: &mut css::Parser) -> CssResult<V> {
-        // Zig comptime type switch on V → trait method `V::from_calc`.
+    pub(crate) fn into_value<'bump>(
+        self,
+        input: &mut css::Parser<'_, 'bump>,
+    ) -> CssResult<'bump, V> {
         V::from_calc(self, input)
     }
 
-    pub fn into_calc(val: V) -> Self {
-        // Zig: `f32 => .{ .value = box(val) }, else => val.intoCalc()` — folded into trait.
+    pub(crate) fn into_calc(val: V) -> Self {
         val.into_calc()
     }
 
-    // TODO: change to addOwned()
-    pub fn add(self, rhs: Self, input: &mut css::Parser) -> CssResult<Self> {
+    pub(crate) fn add<'bump>(
+        self,
+        rhs: Self,
+        input: &mut css::Parser<'_, 'bump>,
+    ) -> CssResult<'bump, Self> {
         if let (Calc::Value(_), Calc::Value(_)) = (&self, &rhs) {
             // PERF: we can reuse the allocation here
-            // PORT NOTE: reshaped for borrowck — clone out of boxes then drop originals.
+            // Reshaped for borrowck — clone out of boxes then drop originals.
             let (a, b) = match (self, rhs) {
                 (Calc::Value(a), Calc::Value(b)) => (*a, *b),
                 _ => unreachable!(),
@@ -323,41 +294,35 @@ impl<V: CalcValue> Calc<V> {
         Ok(Self::into_calc(Self::add_value(this_value, rhs_value)))
     }
 
-    // TODO: users of this and `parseWith` don't need the pointer and often throwaway heap allocated values immediately
-    // use temp arena or something?
-    pub fn parse(input: &mut css::Parser) -> CssResult<Self> {
-        fn parse_with_fn<V>(_: (), _: &[u8]) -> Option<Calc<V>> {
-            None
-        }
-        Self::parse_with(input, (), parse_with_fn::<V>)
+    pub fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Self> {
+        // The range of the property clamps the result, not the arguments.
+        let non_negative = input.flags.non_negative();
+        let calc = input.parse_with_non_negative(false, |i| Self::parse_with(i, &|_| None))?;
+        Ok(match calc {
+            Calc::Value(v) if non_negative && v.try_sign().is_some_and(|sign| sign < 0.0) => {
+                // `try_map` refuses a percentage, which is +0 when multiplied by -0.
+                let zero = v.try_map(|_| 0.0);
+                Calc::Value(Box::new(
+                    zero.unwrap_or_else(|| Self::mul_value_f32(*v, -0.0)),
+                ))
+            }
+            calc => calc,
+        })
     }
 
-    pub fn parse_with<C: Copy, F: Fn(C, &[u8]) -> Option<Self> + Copy>(
-        input: &mut css::Parser,
-        ctx: C,
-        parse_ident: F,
-    ) -> CssResult<Self> {
+    pub(crate) fn parse_with<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
+        parse_ident: ParseIdent<'_, V>,
+    ) -> CssResult<'bump, Self> {
         let location = input.current_source_location();
-        // PORT NOTE: clone the token before reborrowing `input` so the function
-        // name slice is owned by the cloned `Token` (whose payload already
-        // carries the parser's arena lifetime) instead of being laundered to
-        // `'static` here.
-        let tok = input.next()?.clone();
-        let unit = match tok {
-            css::Token::Function(f) => match CalcUnit::get_any_case(f) {
-                Some(u) => u,
-                None => {
-                    return Err(location.new_unexpected_token_error(css::Token::Ident(f)));
-                }
-            },
-            other => return Err(location.new_unexpected_token_error(other)),
+        let f = input.expect_function()?;
+        let Some(unit) = CalcUnit::get_any_case(f) else {
+            return Err(location.new_unexpected_token_error(css::Token::Ident(f)));
         };
 
-        // PORT NOTE: Zig used explicit `Closure` structs because Zig lacks closures.
-        // Rust closures capture `ctx` + `parse_ident` directly.
         match unit {
             CalcUnit::Calc => {
-                let calc = input.parse_nested_block(|i| Self::parse_sum(i, ctx, parse_ident))?;
+                let calc = input.parse_nested_block(|i| Self::parse_sum(i, parse_ident))?;
                 if matches!(calc, Calc::Value(_) | Calc::Number(_)) {
                     return Ok(calc);
                 }
@@ -365,70 +330,52 @@ impl<V: CalcValue> Calc<V> {
             }
             CalcUnit::Min => {
                 let mut reduced = input.parse_nested_block(|i| {
-                    i.parse_comma_separated(|i| Self::parse_sum(i, ctx, parse_ident))
+                    i.parse_comma_separated(|i| Self::parse_sum(i, parse_ident))
                 })?;
                 // PERF(alloc): i don't like this additional allocation
                 // can we use stack fallback here if the common case is that there will be 1 argument?
                 Self::reduce_args(&mut reduced, Ordering::Less);
                 if reduced.len() == 1 {
-                    return Ok(reduced.swap_remove(0));
+                    return Ok(Self::single_argument(reduced.swap_remove(0)));
                 }
                 Ok(Calc::Function(Box::new(MathFunction::Min(reduced))))
             }
             CalcUnit::Max => {
                 let mut reduced = input.parse_nested_block(|i| {
-                    i.parse_comma_separated(|i| Self::parse_sum(i, ctx, parse_ident))
+                    i.parse_comma_separated(|i| Self::parse_sum(i, parse_ident))
                 })?;
                 // PERF: i don't like this additional allocation
                 Self::reduce_args(&mut reduced, Ordering::Greater);
                 if reduced.len() == 1 {
-                    return Ok(reduced.remove(0));
+                    return Ok(Self::single_argument(reduced.remove(0)));
                 }
                 Ok(Calc::Function(Box::new(MathFunction::Max(reduced))))
             }
             CalcUnit::Clamp => {
-                let (mut min, mut center, mut max) = input.parse_nested_block(|i| {
-                    let min = Self::parse_sum(i, ctx, parse_ident)?;
+                let (min, mut center, max) = input.parse_nested_block(|i| {
+                    let min = Self::parse_sum(i, parse_ident)?;
                     i.expect_comma()?;
-                    let center = Self::parse_sum(i, ctx, parse_ident)?;
+                    let center = Self::parse_sum(i, parse_ident)?;
                     i.expect_comma()?;
-                    let max = Self::parse_sum(i, ctx, parse_ident)?;
-                    Ok((Some(min), center, Some(max)))
+                    let max = Self::parse_sum(i, parse_ident)?;
+                    Ok((min, center, max))
                 })?;
 
-                // According to the spec, the minimum should "win" over the maximum if they are in the wrong order.
-                let cmp = if let (Some(mx), Calc::Value(cv)) = (&max, &center) {
-                    if let Calc::Value(mv) = mx {
-                        protocol::PartialCmp::partial_cmp(&**cv, &**mv)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
+                // The minimum wins over a smaller maximum, so the maximum is applied first.
+                let Some(center_vs_max) = Self::partial_cmp_args(&center, &max) else {
+                    return Ok(Calc::Function(Box::new(MathFunction::Clamp {
+                        min,
+                        center,
+                        max,
+                    })));
                 };
-
-                // If center is known to be greater than the maximum, replace it with maximum and remove the max argument.
-                // Otherwise, if center is known to be less than the maximum, remove the max argument.
-                if let Some(cmp_val) = cmp {
-                    if cmp_val == Ordering::Greater {
-                        let val = max.take().unwrap();
-                        center = val;
-                    } else {
-                        min = None;
-                    }
+                if center_vs_max == Ordering::Greater {
+                    center = max;
                 }
-
-                Ok(match (min, max) {
-                    (None, None) => center,
-                    (Some(min), None) => {
-                        Calc::Function(Box::new(MathFunction::Max(arr2(min, center))))
-                    }
-                    (None, Some(max)) => {
-                        Calc::Function(Box::new(MathFunction::Min(arr2(max, center))))
-                    }
-                    (Some(min), Some(max)) => {
-                        Calc::Function(Box::new(MathFunction::Clamp { min, center, max }))
-                    }
+                Ok(match Self::partial_cmp_args(&center, &min) {
+                    None => Calc::Function(Box::new(MathFunction::Max(arr2(min, center)))),
+                    Some(Ordering::Less) => min,
+                    Some(_) => center,
                 })
             }
             CalcUnit::Round => input.parse_nested_block(|i| {
@@ -442,13 +389,12 @@ impl<V: CalcValue> Calc<V> {
                 Self::parse_math_fn(
                     i,
                     strategy,
-                    |s, a, b| round((), a, b, s),
+                    round,
                     |s, a, b| MathFunction::Round {
                         strategy: s,
                         value: a,
                         interval: b,
                     },
-                    ctx,
                     parse_ident,
                 )
             }),
@@ -457,17 +403,13 @@ impl<V: CalcValue> Calc<V> {
                     i,
                     (),
                     |_, a, b| {
-                        // Zig `@mod(a, b)`: floored modulo, result takes sign of divisor.
-                        // Equivalent to `a - b * floor(a / b)`. Rust `%` is truncated (sign of
-                        // dividend) and `rem_euclid` is non-negative, so neither matches for
-                        // negative `b` — use the explicit floor formula.
-                        a - b * (a / b).floor()
+                        // Not `a % b`: the f32 operands are rounded, so `rem(25%, 5%)` would be 5%.
+                        a - b * (a / b).trunc()
                     },
                     |_, a, b| MathFunction::Rem {
                         dividend: a,
                         divisor: b,
                     },
-                    ctx,
                     parse_ident,
                 )
             }),
@@ -476,58 +418,60 @@ impl<V: CalcValue> Calc<V> {
                     i,
                     (),
                     |_, a, b| {
-                        // return ((a % b) + b) % b;
-                        // TODO(port): Zig used nested `@mod`; using Rust `%` per the commented
-                        // formula. Verify edge cases (negative b, NaN).
+                        // Floored modulo (result takes the sign of the divisor):
+                        // `((a % b) + b) % b` over Rust's truncated `%` gets the
+                        // sign right for NaN/inf and ordinary finite inputs.
+                        // Note: this double-wrap formula applies a different rounding
+                        // sequence than the explicit `a - b * floor(a / b)`, so results
+                        // can differ by ~|b| near exact multiples of the divisor
+                        // (e.g. f32 `mod(-3e-8, 1)` -> 0.99999994 vs 0.0).
                         ((a % b) + b) % b
                     },
                     |_, a, b| MathFunction::Mod {
                         dividend: a,
                         divisor: b,
                     },
-                    ctx,
                     parse_ident,
                 )
             }),
-            CalcUnit::Sin => Self::parse_trig(input, TrigFnKind::Sin, false, ctx, parse_ident),
-            CalcUnit::Cos => Self::parse_trig(input, TrigFnKind::Cos, false, ctx, parse_ident),
-            CalcUnit::Tan => Self::parse_trig(input, TrigFnKind::Tan, false, ctx, parse_ident),
-            CalcUnit::Asin => Self::parse_trig(input, TrigFnKind::Asin, true, ctx, parse_ident),
-            CalcUnit::Acos => Self::parse_trig(input, TrigFnKind::Acos, true, ctx, parse_ident),
-            CalcUnit::Atan => Self::parse_trig(input, TrigFnKind::Atan, true, ctx, parse_ident),
+            CalcUnit::Sin => Self::parse_trig(input, TrigFnKind::Sin, false, parse_ident),
+            CalcUnit::Cos => Self::parse_trig(input, TrigFnKind::Cos, false, parse_ident),
+            CalcUnit::Tan => Self::parse_trig(input, TrigFnKind::Tan, false, parse_ident),
+            CalcUnit::Asin => Self::parse_trig(input, TrigFnKind::Asin, true, parse_ident),
+            CalcUnit::Acos => Self::parse_trig(input, TrigFnKind::Acos, true, parse_ident),
+            CalcUnit::Atan => Self::parse_trig(input, TrigFnKind::Atan, true, parse_ident),
             CalcUnit::Atan2 => input.parse_nested_block(|i| {
-                let res = Self::parse_atan2(i, ctx, parse_ident)?;
+                let res = Self::parse_atan2(i, parse_ident)?;
                 if let Some(v) = V::try_from_angle(res) {
                     return Ok(Calc::Value(Box::new(v)));
                 }
                 Err(i.new_custom_error(css::ParserError::invalid_value))
             }),
             CalcUnit::Pow => input.parse_nested_block(|i| {
-                let a = Self::parse_numeric(i, ctx, parse_ident)?;
+                let a = Self::parse_numeric(i, parse_ident)?;
                 i.expect_comma()?;
-                let b = Self::parse_numeric(i, ctx, parse_ident)?;
+                let b = Self::parse_numeric(i, parse_ident)?;
                 Ok(Calc::Number(a.powf(b)))
             }),
             CalcUnit::Log => input.parse_nested_block(|i| {
-                let value = Self::parse_numeric(i, ctx, parse_ident)?;
+                let value = Self::parse_numeric(i, parse_ident)?;
                 if i.try_parse(|p| p.expect_comma()).is_ok() {
-                    let base = Self::parse_numeric(i, ctx, parse_ident)?;
+                    let base = Self::parse_numeric(i, parse_ident)?;
                     return Ok(Calc::Number(value.log(base)));
                 }
                 Ok(Calc::Number(value.ln()))
             }),
-            CalcUnit::Sqrt => Self::parse_numeric_fn(input, NumericFnOp::Sqrt, ctx, parse_ident),
-            CalcUnit::Exp => Self::parse_numeric_fn(input, NumericFnOp::Exp, ctx, parse_ident),
+            CalcUnit::Sqrt => Self::parse_numeric_fn(input, NumericFnOp::Sqrt, parse_ident),
+            CalcUnit::Exp => Self::parse_numeric_fn(input, NumericFnOp::Exp, parse_ident),
             CalcUnit::Hypot => input.parse_nested_block(|i| {
-                let mut args = i.parse_comma_separated(|i| Self::parse_sum(i, ctx, parse_ident))?;
-                let val = Self::parse_hypot(&mut args)?;
-                if let Some(v) = val {
+                let mut args = i.parse_comma_separated(|i| Self::parse_sum(i, parse_ident))?;
+                if let Some(v) = Self::parse_hypot(&mut args) {
                     return Ok(v);
                 }
                 Ok(Calc::Function(Box::new(MathFunction::Hypot(args))))
             }),
             CalcUnit::Abs => input.parse_nested_block(|i| {
-                let v = Self::parse_sum(i, ctx, parse_ident)?;
+                let v = Self::parse_sum(i, parse_ident)?;
                 Ok(if let Some(vv) = Self::apply_map(&v, absf) {
                     vv
                 } else {
@@ -535,7 +479,7 @@ impl<V: CalcValue> Calc<V> {
                 })
             }),
             CalcUnit::Sign => input.parse_nested_block(|i| {
-                let v = Self::parse_sum(i, ctx, parse_ident)?;
+                let v = Self::parse_sum(i, parse_ident)?;
                 match &v {
                     Calc::Number(n) => return Ok(Calc::Number(std_math_sign(*n))),
                     Calc::Value(v2) => {
@@ -555,15 +499,23 @@ impl<V: CalcValue> Calc<V> {
         }
     }
 
-    pub fn parse_numeric_fn<C: Copy>(
-        input: &mut css::Parser,
+    /// A sum or a product is only valid inside a math function.
+    fn single_argument(arg: Self) -> Self {
+        match arg {
+            Calc::Sum { .. } | Calc::Product { .. } => {
+                Calc::Function(Box::new(MathFunction::Calc(arg)))
+            }
+            _ => arg,
+        }
+    }
+
+    pub(crate) fn parse_numeric_fn<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
         op: NumericFnOp,
-        ctx: C,
-        parse_ident: impl Fn(C, &[u8]) -> Option<Self> + Copy,
-    ) -> CssResult<Self> {
-        // PERF(port): was comptime monomorphization on `op` — profile if hot.
+        parse_ident: ParseIdent<'_, V>,
+    ) -> CssResult<'bump, Self> {
         input.parse_nested_block(|i| {
-            let v = Self::parse_numeric(i, ctx, parse_ident)?;
+            let v = Self::parse_numeric(i, parse_ident)?;
             Ok(Calc::Number(match op {
                 NumericFnOp::Sqrt => v.sqrt(),
                 NumericFnOp::Exp => v.exp(),
@@ -571,17 +523,16 @@ impl<V: CalcValue> Calc<V> {
         })
     }
 
-    pub fn parse_math_fn<C: Copy, OC: Copy>(
-        input: &mut css::Parser,
+    pub(crate) fn parse_math_fn<'bump, OC: Copy>(
+        input: &mut css::Parser<'_, 'bump>,
         ctx_for_op_and_fallback: OC,
         op: fn(OC, f32, f32) -> f32,
         fallback: fn(OC, Self, Self) -> MathFunction<V>,
-        ctx_for_parse_ident: C,
-        parse_ident: impl Fn(C, &[u8]) -> Option<Self> + Copy,
-    ) -> CssResult<Self> {
-        let a = Self::parse_sum(input, ctx_for_parse_ident, parse_ident)?;
+        parse_ident: ParseIdent<'_, V>,
+    ) -> CssResult<'bump, Self> {
+        let a = Self::parse_sum(input, parse_ident)?;
         input.expect_comma()?;
-        let b = Self::parse_sum(input, ctx_for_parse_ident, parse_ident)?;
+        let b = Self::parse_sum(input, parse_ident)?;
 
         let val = Self::apply_op(&a, &b, ctx_for_op_and_fallback, op)
             .unwrap_or_else(|| Calc::Function(Box::new(fallback(ctx_for_op_and_fallback, a, b))));
@@ -589,12 +540,12 @@ impl<V: CalcValue> Calc<V> {
         Ok(val)
     }
 
-    pub fn parse_sum<C: Copy, F: Fn(C, &[u8]) -> Option<Self> + Copy>(
-        input: &mut css::Parser,
-        ctx: C,
-        parse_ident: F,
-    ) -> CssResult<Self> {
-        let mut cur = Self::parse_product(input, ctx, parse_ident)?;
+    #[inline(never)]
+    pub(crate) fn parse_sum<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
+        parse_ident: ParseIdent<'_, V>,
+    ) -> CssResult<'bump, Self> {
+        let mut cur = Self::parse_product(input, parse_ident)?;
         loop {
             let start = input.state();
             let tok = match input.next_including_whitespace() {
@@ -609,12 +560,12 @@ impl<V: CalcValue> Calc<V> {
                 if input.is_exhausted() {
                     break; // allow trailing whitespace
                 }
-                let next_tok = input.next()?.clone();
+                let next_tok = *input.next()?;
                 if matches!(next_tok, css::Token::Delim(c) if c == b'+' as u32) {
-                    let next = Self::parse_product(input, ctx, parse_ident)?;
+                    let next = Self::parse_product(input, parse_ident)?;
                     cur = cur.add(next, input)?;
                 } else if matches!(next_tok, css::Token::Delim(c) if c == b'-' as u32) {
-                    let mut rhs = Self::parse_product(input, ctx, parse_ident)?;
+                    let mut rhs = Self::parse_product(input, parse_ident)?;
                     rhs = rhs.mul_f32(-1.0);
                     cur = cur.add(rhs, input)?;
                 } else {
@@ -629,12 +580,12 @@ impl<V: CalcValue> Calc<V> {
         Ok(cur)
     }
 
-    pub fn parse_product<C: Copy, F: Fn(C, &[u8]) -> Option<Self> + Copy>(
-        input: &mut css::Parser,
-        ctx: C,
-        parse_ident: F,
-    ) -> CssResult<Self> {
-        let mut node = Self::parse_value(input, ctx, parse_ident)?;
+    #[inline(never)]
+    pub(crate) fn parse_product<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
+        parse_ident: ParseIdent<'_, V>,
+    ) -> CssResult<'bump, Self> {
+        let mut node = Self::parse_value(input, parse_ident)?;
         loop {
             let start = input.state();
             let tok = match input.next() {
@@ -647,7 +598,7 @@ impl<V: CalcValue> Calc<V> {
 
             if matches!(tok, css::Token::Delim(c) if *c == b'*' as u32) {
                 // At least one of the operands must be a number.
-                let rhs = Self::parse_value(input, ctx, parse_ident)?;
+                let rhs = Self::parse_value(input, parse_ident)?;
                 if let Calc::Number(n) = rhs {
                     node = node.mul_f32(n);
                 } else if let Calc::Number(val) = node {
@@ -657,7 +608,7 @@ impl<V: CalcValue> Calc<V> {
                     return Err(input.new_unexpected_token_error(css::Token::Delim(b'*' as u32)));
                 }
             } else if matches!(tok, css::Token::Delim(c) if *c == b'/' as u32) {
-                let rhs = Self::parse_value(input, ctx, parse_ident)?;
+                let rhs = Self::parse_value(input, parse_ident)?;
                 if let Calc::Number(val) = rhs {
                     if val != 0.0 {
                         node = node.mul_f32(1.0 / val);
@@ -673,11 +624,11 @@ impl<V: CalcValue> Calc<V> {
         Ok(node)
     }
 
-    pub fn parse_value<C: Copy, F: Fn(C, &[u8]) -> Option<Self> + Copy>(
-        input: &mut css::Parser,
-        ctx: C,
-        parse_ident: F,
-    ) -> CssResult<Self> {
+    #[inline(never)]
+    pub(crate) fn parse_value<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
+        parse_ident: ParseIdent<'_, V>,
+    ) -> CssResult<'bump, Self> {
         // Parse nested calc() and other math functions.
         match input.try_parse(Self::parse) {
             Ok(calc) => match calc {
@@ -712,7 +663,7 @@ impl<V: CalcValue> Calc<V> {
         }
 
         if input.try_parse(|p| p.expect_parenthesis_block()).is_ok() {
-            return input.parse_nested_block(|i| Self::parse_sum(i, ctx, parse_ident));
+            return input.parse_nested_block(|i| Self::parse_sum(i, parse_ident));
         }
 
         if let Ok(num) = input.try_parse(|p| p.expect_number()) {
@@ -724,17 +675,8 @@ impl<V: CalcValue> Calc<V> {
         }
 
         let location = input.current_source_location();
-        // PORT NOTE: reshaped for borrowck — clone the next token inside the
-        // try-parse so the ident slice is owned by the cloned `Token` rather
-        // than laundered to `'static` from the `&mut Parser` borrow.
-        if let Ok(ident) = input.try_parse(|p| {
-            let tok = p.next()?.clone();
-            match tok {
-                css::Token::Ident(s) => Ok(s),
-                other => Err(p.new_unexpected_token_error(other)),
-            }
-        }) {
-            if let Some(c) = parse_ident(ctx, ident) {
+        if let Ok(ident) = input.try_parse(|p| p.expect_ident()) {
+            if let Some(c) = parse_ident(ident) {
                 return Ok(c);
             }
             return Err(location.new_unexpected_token_error(css::Token::Ident(ident)));
@@ -744,14 +686,12 @@ impl<V: CalcValue> Calc<V> {
         Ok(Calc::Value(Box::new(value)))
     }
 
-    pub fn parse_trig<C: Copy>(
-        input: &mut css::Parser,
+    pub(crate) fn parse_trig<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
         trig_fn_kind: TrigFnKind,
         to_angle: bool,
-        ctx: C,
-        parse_ident: impl Fn(C, &[u8]) -> Option<Self> + Copy,
-    ) -> CssResult<Self> {
-        // PERF(port): was comptime monomorphization on `trig_fn_kind` — profile if hot.
+        parse_ident: ParseIdent<'_, V>,
+    ) -> CssResult<'bump, Self> {
         let trig_fn = move |x: f32| -> f32 {
             match trig_fn_kind {
                 TrigFnKind::Sin => x.sin(),
@@ -764,26 +704,25 @@ impl<V: CalcValue> Calc<V> {
         };
 
         input.parse_nested_block(|i| {
-            // PORT NOTE: Zig wrapped `parse_ident` to project `Calc<V>::Number` into
-            // `Calc<Angle>::Number`. Rust closure does the same.
-            let parse_ident_fn = |_self: (), ident: &[u8]| -> Option<Calc<Angle>> {
-                let v = parse_ident(ctx, ident)?;
-                if let Calc::Number(n) = v {
-                    Some(Calc::Number(n))
-                } else {
-                    None
-                }
-            };
-            // TODO(port): Zig passed `&closure` (a *@This()) as ctx; here we use `()` and
-            // capture `ctx` via the outer closure. Verify `Calc<Angle>::parse_sum` signature.
-            let v = Calc::<Angle>::parse_sum(i, (), parse_ident_fn)?;
+            let v = Calc::<Angle>::parse_sum(i, &Self::number_ident(parse_ident))?;
 
             let rad: f32 = 'rad: {
                 match &v {
-                    Calc::Value(angle) => {
-                        if !to_angle {
+                    Calc::Value(angle) if !to_angle => {
+                        let quarter_turns = angle.to_degrees() / 90.0;
+                        if quarter_turns.fract() != 0.0 {
                             break 'rad trig_fn(angle.to_radians());
                         }
+                        // The results are exact at a multiple of 90deg, which no f32 radian is.
+                        const SIN_COS: [(f32, f32); 4] =
+                            [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)];
+                        let (sin, cos) = SIN_COS[quarter_turns.rem_euclid(4.0) as usize];
+                        break 'rad match trig_fn_kind {
+                            TrigFnKind::Sin => sin,
+                            TrigFnKind::Cos => cos,
+                            // `+ 0.0` turns the -0 of tan(180deg) into 0.
+                            _ => sin / cos + 0.0,
+                        };
                     }
                     Calc::Number(n) => break 'rad trig_fn(*n),
                     _ => {}
@@ -802,43 +741,46 @@ impl<V: CalcValue> Calc<V> {
         })
     }
 
-    pub fn parse_ident_none<C, Value>(_: C, _: &[u8]) -> Option<Calc<Value>> {
-        None
+    /// Projects `Calc<V>::Number` idents into `Calc<W>::Number` for the
+    /// number-only sub-parsers (trig, atan2, numeric).
+    fn number_ident<'a, W>(
+        parse_ident: ParseIdent<'a, V>,
+    ) -> impl Fn(&[u8]) -> Option<Calc<W>> + 'a {
+        move |ident| match parse_ident(ident)? {
+            Calc::Number(n) => Some(Calc::Number(n)),
+            _ => None,
+        }
     }
 
-    pub fn parse_atan2<C: Copy>(
-        input: &mut css::Parser,
-        ctx: C,
-        parse_ident: impl Fn(C, &[u8]) -> Option<Self> + Copy,
-    ) -> CssResult<Angle> {
-        let angle_ident = move |c: C, ident: &[u8]| -> Option<Calc<Angle>> {
-            match parse_ident(c, ident)? {
-                Calc::Number(n) => Some(Calc::Number(n)),
-                _ => None,
-            }
-        };
+    pub(crate) fn parse_atan2<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
+        parse_ident: ParseIdent<'_, V>,
+    ) -> CssResult<'bump, Angle> {
+        let angle_ident = Self::number_ident::<Angle>(parse_ident);
 
         let before_args = input.state();
         let failures_before = input.math_fn_parse_failures();
         let hit_unrecoverable =
             |input: &css::Parser| input.math_fn_parse_failures() != failures_before;
 
-        let reconcile =
-            |input: &mut css::Parser, a: &Calc<Angle>, b: &Calc<Angle>| -> CssResult<Angle> {
-                if let (Calc::Value(av), Calc::Value(bv)) = (a, b) {
-                    if let Some(v) = av.try_op_to(&**bv, (), |_, x, y| Angle::Rad(x.atan2(y))) {
-                        return Ok(v);
-                    }
-                } else if let (Calc::Number(an), Calc::Number(bn)) = (a, b) {
-                    return Ok(Angle::Rad(an.atan2(*bn)));
+        let reconcile = |input: &mut css::Parser<'_, 'bump>,
+                         a: &Calc<Angle>,
+                         b: &Calc<Angle>|
+         -> CssResult<'bump, Angle> {
+            if let (Calc::Value(av), Calc::Value(bv)) = (a, b) {
+                if let Some(v) = av.try_op_to(&**bv, (), |_, x, y| Angle::Rad(x.atan2(y))) {
+                    return Ok(v);
                 }
-                Err(input.new_custom_error(css::ParserError::invalid_value))
-            };
+            } else if let (Calc::Number(an), Calc::Number(bn)) = (a, b) {
+                return Ok(Angle::Rad(an.atan2(*bn)));
+            }
+            Err(input.new_custom_error(css::ParserError::invalid_value))
+        };
 
-        match Calc::<Angle>::parse_sum(input, ctx, angle_ident) {
+        match Calc::<Angle>::parse_sum(input, &angle_ident) {
             Ok(a) => {
                 input.expect_comma()?;
-                match Calc::<Angle>::parse_sum(input, ctx, angle_ident) {
+                match Calc::<Angle>::parse_sum(input, &angle_ident) {
                     Ok(b) => {
                         if let Ok(v) = reconcile(input, &a, &b) {
                             return Ok(v);
@@ -861,41 +803,27 @@ impl<V: CalcValue> Calc<V> {
             }
         }
 
-        // blocked_on: values/length.rs un-gate — until Length is real,
-        // `atan2(10px, 5px)` (and any other length-dimension pair) falls
-        // through to the CSSNumber path below and errors with `invalid_value`,
-        // diverging from Zig (`Angle::Rad(atan2(10,5))`). Tracked as a known
-        // incompleteness; no behaviour stub is added because a partial
-        // dimension matcher would mis-reduce mixed-unit lengths.
-        if let Ok(v) = try_parse_atan2_args::<C, Length>(input, ctx) {
-            return Ok(v);
-        }
-        if let Ok(v) = try_parse_atan2_args::<C, Percentage>(input, ctx) {
-            return Ok(v);
-        }
-        if let Ok(v) = try_parse_atan2_args::<C, Time>(input, ctx) {
-            return Ok(v);
+        for try_parse_args in [
+            try_parse_atan2_args::<Length>,
+            try_parse_atan2_args::<Percentage>,
+            try_parse_atan2_args::<Time>,
+        ] {
+            let result = try_parse_args(input);
+            if result.is_ok() || hit_unrecoverable(input) {
+                return result;
+            }
         }
 
-        let parse_ident_fn = move |c: C, ident: &[u8]| -> Option<Calc<CSSNumber>> {
-            let v = parse_ident(c, ident)?;
-            if let Calc::Number(n) = v {
-                Some(Calc::Number(n))
-            } else {
-                None
-            }
-        };
-        Calc::<CSSNumber>::parse_atan2_args(input, ctx, parse_ident_fn)
+        Calc::<CSSNumber>::parse_atan2_args(input, &Self::number_ident(parse_ident))
     }
 
-    pub fn parse_atan2_args<C: Copy>(
-        input: &mut css::Parser,
-        ctx: C,
-        parse_ident: impl Fn(C, &[u8]) -> Option<Self> + Copy,
-    ) -> CssResult<Angle> {
-        let a = Self::parse_sum(input, ctx, parse_ident)?;
+    pub(crate) fn parse_atan2_args<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
+        parse_ident: ParseIdent<'_, V>,
+    ) -> CssResult<'bump, Angle> {
+        let a = Self::parse_sum(input, parse_ident)?;
         input.expect_comma()?;
-        let b = Self::parse_sum(input, ctx, parse_ident)?;
+        let b = Self::parse_sum(input, parse_ident)?;
 
         if let (Calc::Value(av), Calc::Value(bv)) = (&a, &b) {
             if let Some(v) = av.try_op_to(&**bv, (), |_, x, y| Angle::Rad(x.atan2(y))) {
@@ -912,20 +840,12 @@ impl<V: CalcValue> Calc<V> {
         Err(input.new_custom_error(css::ParserError::invalid_value))
     }
 
-    pub fn parse_numeric<C: Copy>(
-        input: &mut css::Parser,
-        ctx: C,
-        parse_ident: impl Fn(C, &[u8]) -> Option<Self> + Copy,
-    ) -> CssResult<f32> {
-        let parse_ident_fn = move |c: C, ident: &[u8]| -> Option<Calc<CSSNumber>> {
-            let v = parse_ident(c, ident)?;
-            if let Calc::Number(n) = v {
-                Some(Calc::Number(n))
-            } else {
-                None
-            }
-        };
-        let v: Calc<CSSNumber> = Calc::<CSSNumber>::parse_sum(input, ctx, parse_ident_fn)?;
+    pub(crate) fn parse_numeric<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
+        parse_ident: ParseIdent<'_, V>,
+    ) -> CssResult<'bump, f32> {
+        let v: Calc<CSSNumber> =
+            Calc::<CSSNumber>::parse_sum(input, &Self::number_ident(parse_ident))?;
         let val = match v {
             Calc::Number(n) => n,
             Calc::Value(v) => *v,
@@ -934,23 +854,18 @@ impl<V: CalcValue> Calc<V> {
         Ok(val)
     }
 
-    // PERF(port): `args` was arena bulk-free (ArrayList fed input.arena()) — profile if hot
-    pub fn parse_hypot(args: &mut [Self]) -> CssResult<Option<Self>> {
+    pub(crate) fn parse_hypot(args: &mut [Self]) -> Option<Self> {
         if args.len() == 1 {
             let v = core::mem::replace(&mut args[0], Calc::Number(0.0));
-            return Ok(Some(v));
+            return Some(v);
         }
 
         if args.len() == 2 {
-            return Ok(Self::apply_op(&args[0], &args[1], (), |_, a, b| {
-                hypot((), a, b)
-            }));
+            return Self::apply_op(&args[0], &args[1], (), |_, a, b| hypot((), a, b));
         }
 
         let mut i: usize = 0;
-        let Some(first) = Self::apply_map(&args[0], powi2) else {
-            return Ok(None);
-        };
+        let first = Self::apply_map(&args[0], powi2)?;
         i += 1;
         let mut errored = false;
         let mut sum = first;
@@ -963,13 +878,13 @@ impl<V: CalcValue> Calc<V> {
         }
 
         if errored {
-            return Ok(None);
+            return None;
         }
 
-        Ok(Self::apply_map(&sum, sqrtf32))
+        Self::apply_map(&sum, sqrtf32)
     }
 
-    pub fn apply_op<OC: Copy>(
+    pub(crate) fn apply_op<OC: Copy>(
         a: &Self,
         b: &Self,
         ctx: OC,
@@ -989,7 +904,7 @@ impl<V: CalcValue> Calc<V> {
         None
     }
 
-    pub fn apply_map(this: &Self, op: fn(f32) -> f32) -> Option<Self> {
+    pub(crate) fn apply_map(this: &Self, op: fn(f32) -> f32) -> Option<Self> {
         match this {
             Calc::Number(n) => return Some(Calc::Number(op(*n))),
             Calc::Value(v) => {
@@ -1012,7 +927,7 @@ impl<V: CalcValue> Calc<V> {
         res
     }
 
-    pub fn to_css_impl(&self, dest: &mut Printer) -> Result<(), PrintErr> {
+    pub(crate) fn to_css_impl(&self, dest: &mut Printer) -> Result<(), PrintErr> {
         match self {
             Calc::Value(v) => v.to_css(dest),
             Calc::Number(n) => CSSNumberFns::to_css(*n, dest),
@@ -1048,7 +963,7 @@ impl<V: CalcValue> Calc<V> {
         }
     }
 
-    pub fn try_sign(&self) -> Option<f32> {
+    pub(crate) fn try_sign(&self) -> Option<f32> {
         match self {
             Calc::Value(v) => v.try_sign(),
             Calc::Number(n) => Some(css::signfns::sign_f32(*n)),
@@ -1056,14 +971,14 @@ impl<V: CalcValue> Calc<V> {
         }
     }
 
-    pub fn is_sign_negative(&self) -> bool {
+    pub(crate) fn is_sign_negative(&self) -> bool {
         let Some(s) = self.try_sign() else {
             return false;
         };
         s.is_sign_negative()
     }
 
-    pub fn mul_f32(self, other: f32) -> Self {
+    pub(crate) fn mul_f32(self, other: f32) -> Self {
         if other == 1.0 {
             return self;
         }
@@ -1100,55 +1015,41 @@ impl<V: CalcValue> Calc<V> {
         }
     }
 
+    /// Orders two values with compatible units or two numbers, never a number and a value.
+    fn partial_cmp_args(a: &Self, b: &Self) -> Option<Ordering> {
+        match (a, b) {
+            (Calc::Value(a), Calc::Value(b)) => protocol::PartialCmp::partial_cmp(&**a, &**b),
+            (Calc::Number(a), Calc::Number(b)) => protocol::PartialCmp::partial_cmp(a, b),
+            _ => None,
+        }
+    }
+
     /// PERF:
     /// I don't like how this function requires allocating a second ArrayList
     /// I am pretty sure we could do this reduction in place, or do it as the
     /// arguments are being parsed.
-    // PERF(port): `args`/`reduced` were arena bulk-free (ArrayList fed input.arena()) — profile if hot
     fn reduce_args(args: &mut Vec<Self>, order: Ordering) {
-        // Reduces the arguments of a min() or max() expression, combining compatible values.
-        // e.g. min(1px, 1em, 2px, 3in) => min(1px, 1em)
+        // Keeps one argument per comparable group: min(1px, 1em, 2px, 3in) => min(1px, 1em).
         let mut reduced: Vec<Self> = Vec::new();
 
-        for arg in args.iter_mut() {
-            let mut found: Option<Option<usize>> = None;
-            if let Calc::Value(val) = &*arg {
-                for (idx, b) in reduced.iter().enumerate() {
-                    if let Calc::Value(v) = b {
-                        let result = protocol::PartialCmp::partial_cmp(&**val, &**v);
-                        if result.is_some() {
-                            if result == Some(order) {
-                                found = Some(Some(idx));
-                                break;
-                            } else {
-                                found = Some(None);
-                                break;
-                            }
-                        }
+        'args: for arg in args.drain(..) {
+            for kept in reduced.iter_mut() {
+                match Self::partial_cmp_args(&arg, kept) {
+                    Some(ord) if ord == order => {
+                        *kept = arg;
+                        continue 'args;
                     }
+                    Some(_) => continue 'args,
+                    None => {}
                 }
             }
-
-            // PORT NOTE: reshaped for borrowck — Zig stored `?*This`; Rust stores index.
-            if let Some(maybe_idx) = found {
-                if let Some(idx) = maybe_idx {
-                    reduced[idx] = core::mem::replace(arg, Calc::Number(420.0));
-                    continue;
-                }
-            } else {
-                reduced.push(core::mem::replace(arg, Calc::Number(420.0)));
-                // PERF(port): was assume_capacity-free append
-                continue;
-            }
-            // arg dropped here (Zig: arg.deinit + dummy)
-            *arg = Calc::Number(420.0);
+            reduced.push(arg);
         }
 
-        // Zig: css.deepDeinit(This, arena, args) — Rust: Drop on replace handles it.
         *args = reduced;
     }
 
-    pub fn is_compatible(&self, browsers: &css::targets::Browsers) -> bool {
+    pub(crate) fn is_compatible(&self, browsers: &css::targets::Browsers) -> bool {
         match self {
             Calc::Sum { left, right } => {
                 left.is_compatible(browsers) && right.is_compatible(browsers)
@@ -1162,12 +1063,10 @@ impl<V: CalcValue> Calc<V> {
 }
 
 #[inline]
-fn try_parse_atan2_args<C: Copy, Value: CalcValue>(
-    input: &mut css::Parser,
-    ctx: C,
-) -> CssResult<Angle> {
-    let func = Calc::<Value>::parse_ident_none::<C, Value>;
-    input.try_parse(|i| Calc::<Value>::parse_atan2_args(i, ctx, func))
+fn try_parse_atan2_args<'bump, Value: CalcValue>(
+    input: &mut css::Parser<'_, 'bump>,
+) -> CssResult<'bump, Angle> {
+    input.try_parse(|i| Calc::<Value>::parse_atan2_args(i, &|_| None))
 }
 
 #[derive(Copy, Clone)]
@@ -1194,10 +1093,8 @@ pub enum MathFunction<V> {
     /// The `calc()` function.
     Calc(Calc<V>),
     /// The `min()` function.
-    // PERF(port): was arena bulk-free (ArrayList fed input.arena()) — profile if hot
     Min(Vec<Calc<V>>),
     /// The `max()` function.
-    // PERF(port): was arena bulk-free (ArrayList fed input.arena()) — profile if hot
     Max(Vec<Calc<V>>),
     /// The `clamp()` function.
     Clamp {
@@ -1220,14 +1117,13 @@ pub enum MathFunction<V> {
     /// The `sign()` function.
     Sign(Calc<V>),
     /// The `hypot()` function.
-    // PERF(port): was arena bulk-free (ArrayList fed input.arena()) — profile if hot
     Hypot(Vec<Calc<V>>),
 }
 
 impl<V: PartialEq + Clone> PartialEq for MathFunction<V> {
     fn eq(&self, other: &Self) -> bool {
-        // Mirrors `MathFunction::eql` but bounds only on `V: PartialEq` so
-        // `Calc<V>: PartialEq` (above) closes without `CalcValue`.
+        // Bounds only on `V: PartialEq` so `Calc<V>: PartialEq` (above)
+        // closes without `CalcValue`.
         match (self, other) {
             (MathFunction::Calc(a), MathFunction::Calc(b)) => a == b,
             (MathFunction::Min(a), MathFunction::Min(b)) => a == b,
@@ -1284,79 +1180,8 @@ impl<V: PartialEq + Clone> PartialEq for MathFunction<V> {
     }
 }
 
-fn eql_calc_list<V: CalcValue>(a: &[Calc<V>], b: &[Calc<V>]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for (l, r) in a.iter().zip(b.iter()) {
-        if !l.eql(r) {
-            return false;
-        }
-    }
-    true
-}
-
 impl<V> MathFunction<V> {
-    pub fn eql(&self, other: &Self) -> bool
-    where
-        V: CalcValue,
-    {
-        match (self, other) {
-            (MathFunction::Calc(a), MathFunction::Calc(b)) => a.eql(b),
-            (MathFunction::Min(a), MathFunction::Min(b)) => eql_calc_list(a, b),
-            (MathFunction::Max(a), MathFunction::Max(b)) => eql_calc_list(a, b),
-            (
-                MathFunction::Clamp {
-                    min: a0,
-                    center: a1,
-                    max: a2,
-                },
-                MathFunction::Clamp {
-                    min: b0,
-                    center: b1,
-                    max: b2,
-                },
-            ) => a0.eql(b0) && a1.eql(b1) && a2.eql(b2),
-            (
-                MathFunction::Round {
-                    strategy: as_,
-                    value: av,
-                    interval: ai,
-                },
-                MathFunction::Round {
-                    strategy: bs,
-                    value: bv,
-                    interval: bi,
-                },
-            ) => as_ == bs && av.eql(bv) && ai.eql(bi),
-            (
-                MathFunction::Rem {
-                    dividend: ad,
-                    divisor: av,
-                },
-                MathFunction::Rem {
-                    dividend: bd,
-                    divisor: bv,
-                },
-            ) => ad.eql(bd) && av.eql(bv),
-            (
-                MathFunction::Mod {
-                    dividend: ad,
-                    divisor: av,
-                },
-                MathFunction::Mod {
-                    dividend: bd,
-                    divisor: bv,
-                },
-            ) => ad.eql(bd) && av.eql(bv),
-            (MathFunction::Abs(a), MathFunction::Abs(b)) => a.eql(b),
-            (MathFunction::Sign(a), MathFunction::Sign(b)) => a.eql(b),
-            (MathFunction::Hypot(a), MathFunction::Hypot(b)) => eql_calc_list(a, b),
-            _ => false,
-        }
-    }
-
-    pub fn deep_clone(&self) -> Self
+    pub(crate) fn deep_clone(&self) -> Self
     where
         V: Clone,
     {
@@ -1392,7 +1217,7 @@ impl<V> MathFunction<V> {
         }
     }
 
-    // Zig `deinit` only freed owned Vec/Calc fields → handled by Drop. No explicit impl.
+    // Owned Vec/Calc fields are freed by Drop. No explicit impl.
 
     pub fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr>
     where
@@ -1470,7 +1295,7 @@ impl<V> MathFunction<V> {
         }
     }
 
-    pub fn is_compatible(&self, browsers: &css::targets::Browsers) -> bool
+    pub(crate) fn is_compatible(&self, browsers: &css::targets::Browsers) -> bool
     where
         V: CalcValue,
     {
@@ -1540,17 +1365,18 @@ pub enum RoundingStrategy {
 }
 
 fn arr2<T>(a: T, b: T) -> Vec<T> {
-    // PERF(port): was arena bulk-free (ArrayList fed input.arena()) — profile if hot
     vec![a, b]
 }
 
-fn round(_: (), value: f32, to: f32, strategy: RoundingStrategy) -> f32 {
-    let v = value / to;
+/// The sign of the step is ignored, and a tie goes up.
+fn round(strategy: RoundingStrategy, value: f32, to: f32) -> f32 {
+    let step = to.abs();
+    let v = value / step;
     match strategy {
-        RoundingStrategy::Down => v.floor() * to,
-        RoundingStrategy::Up => v.ceil() * to,
-        RoundingStrategy::Nearest => v.round() * to,
-        RoundingStrategy::ToZero => v.trunc() * to,
+        RoundingStrategy::Down => v.floor() * step,
+        RoundingStrategy::Up => v.ceil() * step,
+        RoundingStrategy::Nearest => (v + 0.5).floor() * step,
+        RoundingStrategy::ToZero => v.trunc() * step,
     }
 }
 
@@ -1566,7 +1392,7 @@ fn sqrtf32(v: f32) -> f32 {
     v.sqrt()
 }
 
-/// Zig `std.math.sign` — returns -1.0, 0.0, or 1.0 (NOT Rust's `f32::signum`, which
+/// Returns -1.0, 0.0, or 1.0 (NOT Rust's `f32::signum`, which
 /// returns ±1.0 for ±0.0).
 fn std_math_sign(v: f32) -> f32 {
     if v > 0.0 {
@@ -1595,7 +1421,7 @@ pub enum Constant {
 }
 
 impl Constant {
-    pub fn into_f32(self) -> f32 {
+    pub(crate) fn into_f32(self) -> f32 {
         match self {
             Constant::E => core::f32::consts::E,
             Constant::Pi => core::f32::consts::PI,
@@ -1615,7 +1441,7 @@ fn absf(a: f32) -> f32 {
 // numeric-protocol surface (`mul_f32`/`try_sign`/`try_map`/`try_op{,_to}`/
 // `partial_cmp`/`try_from_angle`/`parse`/`to_css`/`is_compatible`) is
 // satisfied via `crate::values::protocol::*` supertraits; only the
-// calc-specific Zig `switch (V)` arms (`intoValue` / `addValue` / `intoCalc`
+// calc-specific methods (`intoValue` / `addValue` / `intoCalc`
 // / `eql`) live here.
 //
 // Any type whose protocol impls don't already exist elsewhere gets them
@@ -1631,16 +1457,15 @@ impl CalcValue for CSSNumber {
     fn into_calc(self) -> Calc<Self> {
         Calc::Value(Box::new(self))
     }
-    fn from_calc(c: Calc<Self>, input: &mut css::Parser) -> CssResult<Self> {
+    fn from_calc<'bump>(
+        c: Calc<Self>,
+        input: &mut css::Parser<'_, 'bump>,
+    ) -> CssResult<'bump, Self> {
         match c {
             Calc::Value(v) => Ok(*v),
             Calc::Number(n) => Ok(n),
             _ => Err(input.new_custom_error(css::ParserError::invalid_value)),
         }
-    }
-    #[inline]
-    fn eql(&self, other: &Self) -> bool {
-        *self == *other
     }
 }
 
@@ -1653,24 +1478,21 @@ impl CalcValue for Angle {
     fn into_calc(self) -> Calc<Self> {
         Calc::Value(Box::new(self))
     }
-    fn from_calc(c: Calc<Self>, input: &mut css::Parser) -> CssResult<Self> {
+    fn from_calc<'bump>(
+        c: Calc<Self>,
+        input: &mut css::Parser<'_, 'bump>,
+    ) -> CssResult<'bump, Self> {
         match c {
             Calc::Value(v) => Ok(*v),
             _ => Err(input.new_custom_error(css::ParserError::invalid_value)),
         }
-    }
-    #[inline]
-    fn eql(&self, other: &Self) -> bool {
-        Angle::eql(*self, *other)
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // `protocol::*` forwarder stamper for `CalcValue` leaf types.
 //
-// Rust analogue of Zig's single comptime dispatcher in `src/css/generics.zig`
-// (`tryFromAngle`/`trySign`/`tryMap`/`tryOp`/`tryOpTo`/`partialCmp`, lines
-// ~489-570), which duck-types via `@hasDecl(T, "sign")` etc. Here each leaf
+// Each leaf
 // opts in per-trait; only the listed arms are stamped — `Parse`/`ToCss`/
 // `IsCompatible` already supplied by `impl_parse_tocss_via_inherent!` /
 // `bridge_is_compatible!` stay out of the invocation.
@@ -1765,12 +1587,12 @@ macro_rules! calc_protocol_forwarders {
         calc_protocol_forwarders!(@ $T; $($r)*);
     };
     (@ $T:ty; parse_to_css: forward, $($r:tt)*) => {
-        impl protocol::Parse for $T { #[inline] fn parse(input: &mut css::Parser) -> CssResult<Self> { <$T>::parse(input) } }
+        impl<'bump> protocol::Parse<'bump> for $T { #[inline] fn parse(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Self> { <$T>::parse(input) } }
         impl protocol::ToCss for $T { #[inline] fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> { <$T>::to_css(self, dest) } }
         calc_protocol_forwarders!(@ $T; $($r)*);
     };
     (@ $T:ty; parse_to_css: forward_copy, $($r:tt)*) => {
-        impl protocol::Parse for $T { #[inline] fn parse(input: &mut css::Parser) -> CssResult<Self> { <$T>::parse(input) } }
+        impl<'bump> protocol::Parse<'bump> for $T { #[inline] fn parse(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Self> { <$T>::parse(input) } }
         impl protocol::ToCss for $T { #[inline] fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> { <$T>::to_css(*self, dest) } }
         calc_protocol_forwarders!(@ $T; $($r)*);
     };
@@ -1796,16 +1618,14 @@ impl CalcValue for Percentage {
     fn into_calc(self) -> Calc<Self> {
         Calc::Value(Box::new(self))
     }
-    fn from_calc(c: Calc<Self>, _input: &mut css::Parser) -> CssResult<Self> {
+    fn from_calc<'bump>(
+        c: Calc<Self>,
+        input: &mut css::Parser<'_, 'bump>,
+    ) -> CssResult<'bump, Self> {
         match c {
             Calc::Value(v) => Ok(*v),
-            // Zig: else → Percentage { v: NaN }
-            _ => Ok(Percentage { v: f32::NAN }),
+            _ => Err(input.new_custom_error(css::ParserError::invalid_value)),
         }
-    }
-    #[inline]
-    fn eql(&self, other: &Self) -> bool {
-        Percentage::eql(*self, *other)
     }
 }
 
@@ -1843,15 +1663,14 @@ impl CalcValue for Time {
     fn into_calc(self) -> Calc<Self> {
         Calc::Value(Box::new(self))
     }
-    fn from_calc(c: Calc<Self>, input: &mut css::Parser) -> CssResult<Self> {
+    fn from_calc<'bump>(
+        c: Calc<Self>,
+        input: &mut css::Parser<'_, 'bump>,
+    ) -> CssResult<'bump, Self> {
         match c {
             Calc::Value(v) => Ok(*v),
             _ => Err(input.new_custom_error(css::ParserError::invalid_value)),
         }
-    }
-    #[inline]
-    fn eql(&self, other: &Self) -> bool {
-        Time::eql(*self, *other)
     }
 }
 
@@ -1861,10 +1680,6 @@ calc_protocol_forwarders!(Length {
     try_sign: forward,
     try_map: forward,
     try_op: |this, rhs, ctx, f| {
-        // Delegate to `protocol::TryOp for LengthValue` (which inlines the
-        // same-unit/px-convert dispatch) rather than the inherent `Length::try_op`
-        // — the inherent takes a 2-arg `Fn` closure, and adapting our 3-arg `f`
-        // to that without `C: Copy` would only yield `FnOnce`.
         if let (Length::Value(a), Length::Value(b)) = (this, rhs) {
             return <LengthValue as protocol::TryOp>::try_op(a, b, ctx, f).map(Length::Value);
         }
@@ -1887,13 +1702,11 @@ impl CalcValue for Length {
     fn into_calc(self) -> Calc<Self> {
         Length::into_calc(self)
     }
-    fn from_calc(c: Calc<Self>, _input: &mut css::Parser) -> CssResult<Self> {
-        // Zig: Length { .calc = Box::new(self) }
+    fn from_calc<'bump>(
+        c: Calc<Self>,
+        _input: &mut css::Parser<'_, 'bump>,
+    ) -> CssResult<'bump, Self> {
         Ok(Length::Calc(Box::new(c)))
-    }
-    #[inline]
-    fn eql(&self, other: &Self) -> bool {
-        self == other
     }
 }
 
@@ -1940,14 +1753,14 @@ macro_rules! dim_pct_protocol {
         impl CalcValue for DimensionPercentage<$D> {
             #[inline] fn add_internal(self, rhs: Self) -> Self { DimensionPercentage::add_internal(self, rhs) }
             #[inline] fn into_calc(self) -> Calc<Self> { DimensionPercentage::into_calc(self) }
-            fn from_calc(c: Calc<Self>, _input: &mut css::Parser) -> CssResult<Self> {
+            fn from_calc<'bump>(
+                c: Calc<Self>,
+                _input: &mut css::Parser<'_, 'bump>,
+            ) -> CssResult<'bump, Self> {
                 Ok(DimensionPercentage::Calc(Box::new(c)))
             }
-            #[inline] fn eql(&self, other: &Self) -> bool { self == other }
         }
     };
 }
 dim_pct_protocol!(LengthValue);
 dim_pct_protocol!(Angle, parse_to_css: forward,);
-
-// ported from: src/css/values/calc.zig

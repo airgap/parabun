@@ -8,24 +8,24 @@ Bun's event loop is built on top of **uSockets** (a cross-platform event loop ba
 
 ## Core Components
 
-### 1. Task Queue (`src/event_loop/Task.zig`)
+### 1. Task Queue (`src/jsc/Task.rs`)
 
-A tagged pointer union containing various async task types (file I/O, network requests, timers, etc.). Tasks are queued by various subsystems and drained by the main event loop.
+A tag and a one-word payload, for various async task types (file I/O, network requests, timers, etc.). Tasks are queued by various subsystems and drained by the main event loop.
 
-### 2. Immediate Tasks (`event_loop.zig:14-15`)
+### 2. Immediate Tasks (`event_loop.rs:14-15`)
 
 Two separate queues for `setImmediate()`:
 
-- **`immediate_tasks`**: Tasks to run on the current tick
-- **`next_immediate_tasks`**: Tasks to run on the next tick
+- **`immediate_tasks`**: What `setImmediate` pushes to, and the next tick takes
+- **`next_immediate_tasks`**: The empty buffer that replaces it then
 
 This prevents infinite loops when `setImmediate` is called within a `setImmediate` callback.
 
-### 3. Concurrent Task Queue (`event_loop.zig:17`)
+### 3. Concurrent Task Queue (`event_loop.rs:17`)
 
 Thread-safe queue for tasks enqueued from worker threads or async operations. These are moved to the main task queue before processing.
 
-### 4. Deferred Task Queue (`src/event_loop/DeferredTaskQueue.zig`)
+### 4. Deferred Task Queue (`src/event_loop/DeferredTaskQueue.rs`)
 
 For operations that should be batched and deferred until after microtasks drain (e.g., buffered HTTP response writes, file sink flushes). This avoids excessive system calls while maintaining responsiveness.
 
@@ -39,7 +39,7 @@ Built-in JSC microtask queue for promises and queueMicrotask.
 
 ## Event Loop Flow
 
-### Main Tick Flow (`event_loop.zig:477-513`)
+### Main Tick Flow (`event_loop.rs:477-513`)
 
 ```
 ┌─────────────────────────────────────┐
@@ -67,7 +67,7 @@ Built-in JSC microtask queue for promises and queueMicrotask.
 └─────────────────────────────────────┘
 ```
 
-### autoTick Flow (`event_loop.zig:349-401`)
+### autoTick Flow (`event_loop.rs:349-401`)
 
 This is called when the event loop is active and needs to wait for I/O:
 
@@ -112,7 +112,7 @@ This is called when the event loop is active and needs to wait for I/O:
 
 ## Task Draining Algorithm
 
-### For Regular Tasks (`Task.zig:97-512`)
+### For Regular Tasks (`Task.rs:97-512`)
 
 For each task dequeued from the task queue:
 
@@ -120,13 +120,13 @@ For each task dequeued from the task queue:
 ┌─────────────────────────────────────────────────────────────┐
 │ FOR EACH TASK in task queue:                                │
 │                                                              │
-│   1. RUN THE TASK (Task.zig:135-506)                        │
+│   1. RUN THE TASK (Task.rs:135-506)                        │
 │      └─> Execute task.runFromJSThread() or equivalent       │
 │                                                              │
-│   2. DRAIN MICROTASKS (Task.zig:508)                        │
+│   2. DRAIN MICROTASKS (Task.rs:508)                        │
 │      └─> drainMicrotasksWithGlobal()                        │
 │          │                                                   │
-│          ├─> RELEASE WEAK REFS (event_loop.zig:129)         │
+│          ├─> RELEASE WEAK REFS (event_loop.rs:129)         │
 │          │   └─> VM.releaseWeakRefs()                       │
 │          │                                                   │
 │          ├─> CALL JSC__JSGlobalObject__drainMicrotasks()    │
@@ -147,7 +147,7 @@ For each task dequeued from the task queue:
 │          │   └─> ALWAYS call vm.drainMicrotasks() again     │
 │          │       (safety net for any remaining microtasks)  │
 │          │                                                   │
-│          └─> RUN DEFERRED TASK QUEUE (event_loop.zig:136-138)│
+│          └─> RUN DEFERRED TASK QUEUE (event_loop.rs:136-138)│
 │              └─> deferred_tasks.run()                       │
 │                  (buffered writes, file sink flushes, etc.) │
 │                                                              │
@@ -218,7 +218,7 @@ function processTicksAndRejections() {
 }
 ```
 
-#### Deferred Task Queue (`DeferredTaskQueue.zig:44-61`)
+#### Deferred Task Queue (`DeferredTaskQueue.rs:44-61`)
 
 Runs after microtasks to batch operations:
 
@@ -227,6 +227,8 @@ Runs after microtasks to batch operations:
 - Balances latency vs. throughput
 
 The queue maintains a map of `(pointer, task_fn)` pairs and runs each task. If a task returns `true`, it remains in the queue for the next drain; if `false`, it's removed.
+
+A task that can call JavaScript sets `vm.deferred_task_called_js` (the HTTP/2 drain of `Bun.serve` resumes a stream's `pull()`). The checkpoint then runs the nextTick callbacks and microtasks once more, so that they do not wait for the next timer or I/O event. A deferred task that is posted during the pass or by those jobs, or that the removal of another task moves, may wait for the next checkpoint. The loop does not block before it.
 
 ## I/O Polling Integration
 
@@ -272,19 +274,17 @@ When I/O becomes ready (socket readable/writable, file descriptor ready):
 3. The callback may:
    - Directly execute JavaScript (must use `EventLoop.enter()/exit()`)
    - Enqueue a task to the concurrent task queue for later processing
-   - Update internal state and return (e.g., `FilePoll.onUpdate()`)
+   - Update internal state and return (e.g., a `BufferedReader` filling its buffer)
 4. If JavaScript is called via `enter()/exit()`, microtasks are drained when `entered_event_loop_count` reaches 0
 
 **Important**: I/O callbacks don't automatically get the microtask draining behavior - they must explicitly wrap JS calls in `enter()/exit()` or use `runCallback()` to ensure proper microtask handling. This is why some I/O operations enqueue tasks to the concurrent queue instead of running JavaScript directly.
 
 ## setTimeout and setInterval Ordering
 
-Timers are handled differently based on platform:
+### Draining (`jsc_hooks.rs`)
 
-### POSIX (`event_loop.zig:396`)
-
-```zig
-ctx.timer.drainTimers(ctx);
+```rust
+ctx.timer.drain_timers(ctx);
 ```
 
 Timers are drained after I/O polling. Each timer callback:
@@ -292,10 +292,6 @@ Timers are drained after I/O polling. Each timer callback:
 1. Is wrapped in `enter()`/`exit()`
 2. Triggers microtask draining after execution
 3. Can enqueue new tasks
-
-### Windows
-
-Uses the uv_timer_t mechanism integrated into the uSockets loop.
 
 ### Timer vs. setImmediate Ordering
 
@@ -318,17 +314,17 @@ This is because:
 
 The event loop uses a counter to track when to drain microtasks:
 
-```zig
-pub fn enter(this: *EventLoop) void {
-    this.entered_event_loop_count += 1;
+```rust
+pub fn enter(&self) {
+    self.entered_event_loop_count.update(|count| count + 1);
 }
 
-pub fn exit(this: *EventLoop) void {
-    const count = this.entered_event_loop_count;
-    if (count == 1 and !this.virtual_machine.is_inside_deferred_task_queue) {
-        this.drainMicrotasksWithGlobal(this.global, this.virtual_machine.jsc_vm) catch {};
+pub fn exit(&self) {
+    let count = self.entered_event_loop_count.get();
+    if count == 1 && !self.vm_ref().is_inside_deferred_task_queue.get() {
+        let _ = self.drain_microtasks();
     }
-    this.entered_event_loop_count -= 1;
+    self.entered_event_loop_count.update(|count| count - 1);
 }
 ```
 

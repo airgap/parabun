@@ -1,1094 +1,230 @@
-//! HTTP/2 frame parser — ported from h2_frame_parser.zig
-#![allow(
-    non_camel_case_types,
-    non_upper_case_globals,
-    clippy::too_many_arguments
-)]
+//! The native session of `node:http2`: the JS binding, the transport and the send half. `h2/` has the protocol state and the receive half.
 
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
+use core::mem::ManuallyDrop;
+use core::ops::RangeInclusive;
 use core::ptr::NonNull;
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::rc::Rc;
 
+use crate::api::h2::connection::{Connection, FeedEnd, Sink, lib_error};
+use crate::api::h2::outbound_fields::{BlockRole, collect_fields, header_value_bytes};
+use crate::api::h2::stream::{
+    PaddingStrategy, PendingFrame, RequestMethod, ResetBy, Stream, update,
+};
 use crate::api::socket::{TCPSocket, TLSSocket};
 use crate::node::{Encoding, StringOrBuffer};
-use crate::socket::NativeCallbacks;
-use crate::webcore::AutoFlusher;
+use crate::socket::{NativeCallbacks, NewSocket};
 use bstr::BStr;
-use bun_collections::{ByteVecExt, HashMap as BunHashMap, HiveArrayFallback, VecExt};
-use bun_core::MutableString;
-use bun_core::String as BunString;
-use bun_http::lshpack;
-use bun_jsc::AbortSignal;
-use bun_jsc::ErrorCode as JscErrorCode;
+use bun_collections::{ByteVecExt, HiveArrayFallback, VecExt, recycle_vec};
+use bun_core::scoped::ScopedFlag as _;
+use bun_event_loop::{ContextId, Task, TaskTag, Taskable, task_tag};
+use bun_hpack::Indexing;
+use bun_http_types::h2::flow_control::{DEFAULT_WINDOW_SIZE, MAX_WINDOW_SIZE};
+use bun_http_types::h2::frame::{
+    CONNECTION_PREFACE, ErrorCode, FRAME_HEADER_SIZE, FrameHeader, FrameType, MAX_STREAM_ID, flags,
+    unparsed_rest,
+};
+use bun_http_types::h2::header_block::HeaderFields;
+use bun_http_types::h2::settings::{self, SettingId, Settings};
+use bun_http_types::h2::stream::{Event as StreamEvent, State};
 use bun_jsc::StringJsc as _;
-use bun_jsc::abort_signal::AbortListener;
 use bun_jsc::array_buffer::BinaryType;
+use bun_jsc::bindgen::{Callable, JsBytes, JsLocal, JsScope, JsStructure, JsWrapper};
+use bun_jsc::rare_data::H2HeaderScratch;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
-    CallFrame, GlobalRef, JSGlobalObject, JSValue, JsCell, JsClass, JsRef, JsResult, StrongOptional,
+    GlobalRef, JSGlobalObject, JSValue, JsCell, JsClass, JsRef, JsResult, Strong, StrongOptional,
 };
-use bun_ptr::IntrusiveRc;
+use bun_ptr::RefPtr;
+use bun_uws_sys::UsIoVec;
+
+use crate::generated_bindgen::h2_frame_parser::{
+    H2FrameParserOptions, H2Handlers, js_H2FrameParser as js,
+};
 
 bun_output::declare_scope!(H2FrameParser, visible);
 
-// ──────────────────────────────────────────────────────────────────────────
-// Codegen modules — `jsc.Codegen.JSH2FrameParser` / `JSTCPSocket` / `JSTLSSocket`.
-// Hand-rolled extern bindings to the C++ shims emitted by generate-classes.ts
-// (see `${TypeName}__fromJS` etc. in build/*/codegen/ZigGeneratedClasses.cpp);
-// replace with the macro-derived modules once the .rs codegen backend lands.
-// ──────────────────────────────────────────────────────────────────────────
-#[allow(non_snake_case, non_camel_case_types)]
-pub mod JSH2FrameParser {
-    use super::{JSGlobalObject, JSValue};
+/// A `js::on_*_get_cached` accessor: reads one handler from the JS wrapper.
+type GetCached = fn(JSValue) -> Option<JSValue>;
 
-    // Per-slot `${snake}_get_cached` / `${snake}_set_cached` wrappers around the
-    // `H2FrameParserPrototype__${prop}{Get,Set}CachedValue` C++ shims (emitted by
-    // generate-classes.ts for every entry in h2.classes.ts `values: [...]`).
-    bun_jsc::codegen_cached_accessors!(
-        "H2FrameParser";
-        context,
-        onError,
-        onWrite,
-        onStreamStart,
-        onStreamHeaders,
-        onStreamEnd,
-        onStreamData,
-        onStreamError,
-        onRemoteSettings,
-        onLocalSettings,
-        onWantTrailers,
-        onPing,
-        onEnd,
-        onGoAway,
-        onAborted,
-        onAltSvc,
-        onOrigin,
-        onFrameError
-    );
-
-    // `Gc` enum + `get`/`set`/`clear` impl — emitted by
-    // `bun_jsc::codegen_cached_accessors!` above.
-
-    // `H2FrameParser__getConstructor` — emitted by generate-classes.ts
-    // (`symbolName(typeName, "getConstructor")`). `*mut JSGlobalObject` to
-    // match `generated_classes.rs` (avoids `clashing_extern_declarations`).
-    bun_jsc::jsc_abi_extern! {
-        #[link_name = "H2FrameParser__getConstructor"]
-        safe fn __get_constructor(global: *mut JSGlobalObject) -> JSValue;
-    }
-
-    /// Lazily fetch the JS constructor from `globalObject` (Zig:
-    /// `JSH2FrameParser.getConstructor`).
-    #[inline]
-    pub fn get_constructor(global: &JSGlobalObject) -> JSValue {
-        __get_constructor(global.as_mut_ptr())
-    }
-}
 // ──────────────────────────────────────────────────────────────────────────
 // Constants
 // ──────────────────────────────────────────────────────────────────────────
 
-const MAX_PAYLOAD_SIZE_WITHOUT_FRAME: usize = 16384 - FrameHeader::BYTE_SIZE - 1;
+const MAX_PAYLOAD_SIZE_WITHOUT_FRAME: usize = 16384 - FRAME_HEADER_SIZE - 1;
 
-#[derive(Default, Clone, Copy)]
+/// `Copy` view of [`NativeSocket`] for call sites to snapshot across re-entrant writes.
+#[derive(Clone, Copy)]
 enum BunSocket {
-    #[default]
     None,
-    // BACKREF — the socket strictly outlives the H2FrameParser while attached:
-    // `Tls`/`Tcp` are kept alive by the `IntrusiveRc<H2FrameParser>` stored in
-    // the socket's `native_callback` slot (released in `detach_native_socket`),
-    // and `*Writeonly` are kept alive by the manual `ref_()`/`deref()` pair in
-    // `attach_to_native_socket` / `detach_native_socket`. `BackRef` makes the
-    // shared-only deref safe at every read site (all `NewSocket` methods used
-    // here take `&self`). LIFETIMES.tsv: SHARED — intrusive refcount, *T
-    // crosses FFI; `NewSocket<SSL>` does not implement `bun_ptr::RefCounted`
-    // (hand-rolled `ref_()/deref()` on a `Cell<u32>`), so `IntrusiveArc` cannot
-    // wrap it.
     Tls(bun_ptr::BackRef<TLSSocket>),
-    TlsWriteonly(bun_ptr::BackRef<TLSSocket>),
     Tcp(bun_ptr::BackRef<TCPSocket>),
-    TcpWriteonly(bun_ptr::BackRef<TCPSocket>),
 }
 
-// TODO(port): move to <area>_sys
+/// What ties the parser to a socket.
+enum Link<const SSL: bool> {
+    /// The parser is the socket's native callback: the socket detaches it before it is freed.
+    Callback(bun_ptr::BackRef<NewSocket<SSL>>),
+    /// That slot was taken, so the parser only writes.
+    WriteOnly(RefPtr<NewSocket<SSL>>),
+}
+
+impl<const SSL: bool> Link<SSL> {
+    fn new(socket: &NewSocket<SSL>, h2: RefPtr<H2FrameParser>) -> Self {
+        if socket.attach_native_callback(NativeCallbacks::H2(h2)) {
+            Self::Callback(bun_ptr::BackRef::new(socket))
+        } else {
+            Self::WriteOnly(socket.ref_guard())
+        }
+    }
+
+    fn socket(&self) -> bun_ptr::BackRef<NewSocket<SSL>> {
+        match self {
+            Self::Callback(socket) => *socket,
+            Self::WriteOnly(socket) => bun_ptr::BackRef::new(socket),
+        }
+    }
+}
+
+impl<const SSL: bool> Drop for Link<SSL> {
+    fn drop(&mut self) {
+        if let Self::Callback(socket) = self {
+            socket.detach_native_callback();
+        }
+    }
+}
+
+enum Attachment {
+    Tls(Link<true>),
+    Tcp(Link<false>),
+}
+
+/// The parser's attachment to a native socket. Readers take a [`BunSocket`] snapshot.
+#[derive(Default)]
+struct NativeSocket {
+    attachment: JsCell<Option<Attachment>>,
+    /// The attached socket closed. Sticky until `attach`; `onWrite` tells the session.
+    closed: Cell<bool>,
+}
+
+impl NativeSocket {
+    #[inline]
+    fn get(&self) -> BunSocket {
+        match self.attachment.get() {
+            Some(Attachment::Tls(link)) => BunSocket::Tls(link.socket()),
+            Some(Attachment::Tcp(link)) => BunSocket::Tcp(link.socket()),
+            None => BunSocket::None,
+        }
+    }
+
+    /// The socket, if its events reach the parser.
+    fn get_if_heard(&self) -> BunSocket {
+        match self.attachment.get() {
+            Some(Attachment::Tls(Link::Callback(socket))) => BunSocket::Tls(*socket),
+            Some(Attachment::Tcp(Link::Callback(socket))) => BunSocket::Tcp(*socket),
+            _ => BunSocket::None,
+        }
+    }
+
+    fn attach(&self, attachment: Attachment) {
+        debug_assert!(self.attachment.get().is_none());
+        self.closed.set(false);
+        self.attachment.set(Some(attachment));
+    }
+
+    fn detach(&self) {
+        self.attachment.set(None);
+    }
+
+    /// The socket released the parser. `detach` gets here too, but with nothing attached.
+    fn note_socket_closed(&self) {
+        if self.attachment.get().is_some() {
+            self.closed.set(true);
+        }
+    }
+}
+
 unsafe extern "C" {
-    safe fn JSC__JSGlobalObject__getHTTP2CommonString(
+    /// One-call materialization of a decoded header block: returns the
+    /// [rawHeadersArray, headersObject, sensitiveArray|undefined] tuple, or a
+    /// zero JSValue with a JS exception pending. See H2HeadersMaterializer.cpp.
+    fn Bun__h2__materializeHeaders(
         global_object: &JSGlobalObject,
-        hpack_index: u32,
+        packed: *const u8,
+        meta: *const u32,
+        field_count: usize,
     ) -> JSValue;
-    safe fn Bun__wrapAbortError(global_object: &JSGlobalObject, cause: JSValue) -> JSValue;
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Local shim for `globalObject.ERR(.HTTP2_INVALID_SETTING_VALUE*, fmt, .{}).throw()`
-// (Zig codegen surfaces these as per-code helper methods on JSGlobalObject; the
-// Rust ErrorCode table exposes them via `JscErrorCode::*` instead.)
-// ──────────────────────────────────────────────────────────────────────────
-pub(crate) struct H2ErrBuilder<'a> {
-    global: &'a JSGlobalObject,
-    code: JscErrorCode,
-    msg: &'static str,
-}
-impl<'a> H2ErrBuilder<'a> {
-    #[inline]
-    pub(crate) fn throw<T>(self) -> JsResult<T> {
-        Err(self.code.throw(self.global, format_args!("{}", self.msg)))
-    }
-}
-pub(crate) trait H2GlobalErrExt {
-    fn err_http2_invalid_setting_value_range_error(&self, msg: &'static str) -> H2ErrBuilder<'_>;
-    fn err_http2_invalid_setting_value(&self, msg: &'static str) -> H2ErrBuilder<'_>;
-    fn err_http2_too_many_custom_settings(&self, msg: &'static str) -> H2ErrBuilder<'_>;
-}
-impl H2GlobalErrExt for JSGlobalObject {
-    #[inline]
-    fn err_http2_invalid_setting_value_range_error(&self, msg: &'static str) -> H2ErrBuilder<'_> {
-        H2ErrBuilder {
-            global: self,
-            code: JscErrorCode::HTTP2_INVALID_SETTING_VALUE_RangeError,
-            msg,
-        }
-    }
-    #[inline]
-    fn err_http2_invalid_setting_value(&self, msg: &'static str) -> H2ErrBuilder<'_> {
-        H2ErrBuilder {
-            global: self,
-            code: JscErrorCode::HTTP2_INVALID_SETTING_VALUE,
-            msg,
-        }
-    }
-    #[inline]
-    fn err_http2_too_many_custom_settings(&self, msg: &'static str) -> H2ErrBuilder<'_> {
-        H2ErrBuilder {
-            global: self,
-            code: JscErrorCode::HTTP2_TOO_MANY_CUSTOM_SETTINGS,
-            msg,
-        }
-    }
-}
-
-pub(crate) fn get_http2_common_string(
-    global_object: &JSGlobalObject,
-    hpack_index: u32,
-) -> Option<JSValue> {
-    if hpack_index == 255 {
-        return None;
-    }
-    let value = JSC__JSGlobalObject__getHTTP2CommonString(global_object, hpack_index);
-    if value.is_empty_or_undefined_or_null() {
-        return None;
-    }
-    Some(value)
-}
-
-const MAX_WINDOW_SIZE: u32 = i32::MAX as u32;
-const MAX_HEADER_TABLE_SIZE: u32 = u32::MAX;
-const MAX_STREAM_ID: u32 = i32::MAX as u32;
-const MAX_FRAME_SIZE: u32 = 0xFF_FFFF; // u24::MAX
-const DEFAULT_WINDOW_SIZE: u64 = u16::MAX as u64;
-// Float versions for range validation before integer conversion
-const MAX_WINDOW_SIZE_F64: f64 = MAX_WINDOW_SIZE as f64;
-const MAX_HEADER_TABLE_SIZE_F64: f64 = MAX_HEADER_TABLE_SIZE as f64;
-const MAX_FRAME_SIZE_F64: f64 = MAX_FRAME_SIZE as f64;
-// RFC 7541 Section 4.1: Each header entry has 32 bytes of overhead
-// for the HPACK dynamic table entry structure
-const HPACK_ENTRY_OVERHEAD: usize = 32;
+// node's kMaxALTSVC: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/http2/core.js#L241
+const MAX_ALTSVC_LENGTH: usize = 16384 - 2;
+// writeStream() return-value flag (bitwise-OR'd with the settled stream state, which is < 8):
+// the data was flushed without queueing and the engine did not invoke the write callback —
+// the JS caller (Http2Stream._write/_writev) completes it asynchronously. Mirrored in
+// src/js/node/http2.ts (kWriteFlushedWithoutCallback).
+const WRITE_FLUSHED_WITHOUT_CALLBACK: u32 = 0x10;
+// https://github.com/nodejs/node/blob/v26.3.0/deps/nghttp2/lib/nghttp2_frame.h#L58
+const NGHTTP2_MAX_HEADERSLEN: u32 = 65536;
 // Maximum number of custom settings (same as Node.js MAX_ADDITIONAL_SETTINGS)
 const MAX_CUSTOM_SETTINGS: usize = 10;
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub enum PaddingStrategy {
-    #[default]
-    None,
-    Aligned,
-    Max,
-}
+// Bits of `H2FrameParser::explicit_settings`: which standard SETTINGS were explicitly provided by
+// JS (only those go on the wire — node never serializes defaults).
+const SETTING_BIT_HEADER_TABLE_SIZE: u8 = 1 << 0;
+const SETTING_BIT_ENABLE_PUSH: u8 = 1 << 1;
+const SETTING_BIT_MAX_CONCURRENT_STREAMS: u8 = 1 << 2;
+const SETTING_BIT_INITIAL_WINDOW_SIZE: u8 = 1 << 3;
+const SETTING_BIT_MAX_FRAME_SIZE: u8 = 1 << 4;
+const SETTING_BIT_MAX_HEADER_LIST_SIZE: u8 = 1 << 5;
+const SETTING_BIT_ENABLE_CONNECT_PROTOCOL: u8 = 1 << 6;
 
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FrameType {
-    HTTP_FRAME_DATA = 0x00,
-    HTTP_FRAME_HEADERS = 0x01,
-    HTTP_FRAME_PRIORITY = 0x02,
-    HTTP_FRAME_RST_STREAM = 0x03,
-    HTTP_FRAME_SETTINGS = 0x04,
-    HTTP_FRAME_PING = 0x06,
-    HTTP_FRAME_GOAWAY = 0x07,
-    HTTP_FRAME_WINDOW_UPDATE = 0x08,
-    HTTP_FRAME_CONTINUATION = 0x09, // RFC 7540 Section 6.10: Continues header block fragments
-    HTTP_FRAME_ALTSVC = 0x0A,       // https://datatracker.ietf.org/doc/html/rfc7838#section-7.2
-    HTTP_FRAME_ORIGIN = 0x0C,       // https://datatracker.ietf.org/doc/html/rfc8336#section-2
-}
+/// Maximum on-wire size of a SETTINGS payload we emit: the 7 standard parameters plus
+/// MAX_CUSTOM_SETTINGS custom entries, 6 bytes each.
+const MAX_SETTINGS_PAYLOAD_SIZE: usize = (7 + MAX_CUSTOM_SETTINGS) * 6;
 
-#[repr(u8)]
-enum PingFrameFlags {
-    ACK = 0x1,
-}
-
-#[repr(u8)]
-enum DataFrameFlags {
-    END_STREAM = 0x1,
-    PADDED = 0x8,
-}
-
-#[repr(u8)]
-enum HeadersFrameFlags {
-    END_STREAM = 0x1,
-    END_HEADERS = 0x4,
-    PADDED = 0x8,
-    PRIORITY = 0x20,
-}
-
-#[repr(u8)]
-enum SettingsFlags {
-    ACK = 0x1,
-}
-
-// Non-exhaustive enum in Zig (`_` catch-all) → newtype over u32
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ErrorCode(u32);
-impl ErrorCode {
-    const NO_ERROR: Self = Self(0x0);
-    const PROTOCOL_ERROR: Self = Self(0x1);
-    const INTERNAL_ERROR: Self = Self(0x2);
-    const FLOW_CONTROL_ERROR: Self = Self(0x3);
-    const FRAME_SIZE_ERROR: Self = Self(0x6);
-    const REFUSED_STREAM: Self = Self(0x7);
-    const CANCEL: Self = Self(0x8);
-    const COMPRESSION_ERROR: Self = Self(0x9);
-    const ENHANCE_YOUR_CALM: Self = Self(0xb);
-    const MAX_PENDING_SETTINGS_ACK: Self = Self(0xe);
-}
-
-// Non-exhaustive enum in Zig → newtype over u16
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct SettingsType(u16);
-impl SettingsType {
-    const SETTINGS_HEADER_TABLE_SIZE: Self = Self(0x1);
-    const SETTINGS_ENABLE_PUSH: Self = Self(0x2);
-    const SETTINGS_MAX_CONCURRENT_STREAMS: Self = Self(0x3);
-    const SETTINGS_INITIAL_WINDOW_SIZE: Self = Self(0x4);
-    const SETTINGS_MAX_FRAME_SIZE: Self = Self(0x5);
-    const SETTINGS_MAX_HEADER_LIST_SIZE: Self = Self(0x6);
-    // non standard extension settings here (we still dont support this ones)
-    const SETTINGS_ENABLE_CONNECT_PROTOCOL: Self = Self(0x8);
-}
-
-#[inline]
-fn u32_from_bytes(src: &[u8]) -> u32 {
-    debug_assert!(src.len() == 4);
-    u32::from_be_bytes(src[0..4].try_into().expect("infallible: size matches"))
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// Packed wire structs
-// ──────────────────────────────────────────────────────────────────────────
-
-#[repr(transparent)]
-#[derive(Clone, Copy, Default)]
-pub struct UInt31WithReserved(u32);
-
-impl UInt31WithReserved {
-    #[inline]
-    fn reserved(self) -> bool {
-        self.0 & 0x8000_0000 != 0
-    }
-    #[inline]
-    fn uint31(self) -> u32 {
-        self.0 & 0x7fff_ffff
-    }
-    #[inline]
-    fn from(value: u32) -> Self {
-        Self(value)
-    }
-    #[inline]
-    fn init(value: u32, reserved: bool) -> Self {
-        Self((value & 0x7fff_ffff) | if reserved { 0x8000_0000 } else { 0 })
-    }
-    /// PORT NOTE (intentional divergence): Zig's `toUInt32()` is `@bitCast` of
-    /// `packed struct(u32){ reserved: bool, uint31: u31 }`, which on little-endian places
-    /// `reserved` in bit 0 and yields `(uint31 << 1) | reserved`. That is a latent RFC 7540
-    /// §6.3 bug in Zig's deprecated PRIORITY path — the wire format wants the reserved/E
-    /// bit at bit 31. We keep the RFC-compliant `(reserved << 31) | uint31` layout here, which
-    /// already matches `from_bytes`/`write` and the on-wire `StreamPriority.stream_identifier`.
-    #[inline]
-    fn to_uint32(self) -> u32 {
-        self.0
-    }
-    #[inline]
-    fn from_bytes(src: &[u8]) -> Self {
-        Self(u32_from_bytes(src))
-    }
-    #[inline]
-    fn write(self, writer: &mut impl WireWriter) -> bool {
-        let mut value: u32 = self.uint31();
-        if self.reserved() {
-            value |= 0x8000_0000;
-        }
-        value = value.swap_bytes();
-        writer.write_all(&value.to_ne_bytes()).is_ok()
-    }
-}
-
-// packed struct(u40): streamIdentifier: u32, weight: u8
-#[repr(C, packed)]
-#[derive(Clone, Copy, Default)]
-struct StreamPriority {
-    stream_identifier: u32,
-    weight: u8,
-}
-// SAFETY: `#[repr(C, packed)]` with `u32 + u8` fields — no padding, no niches,
-// every 5-byte pattern is a valid value.
-unsafe impl bytemuck::Zeroable for StreamPriority {}
-// SAFETY: see `Zeroable` impl above; additionally `Copy + 'static`.
-unsafe impl bytemuck::Pod for StreamPriority {}
-const _: () = assert!(core::mem::size_of::<StreamPriority>() == StreamPriority::BYTE_SIZE);
-impl StreamPriority {
-    pub(crate) const BYTE_SIZE: usize = 5;
-    #[inline]
-    fn write(self, writer: &mut impl WireWriter) -> bool {
-        let mut swap = self;
-        swap.stream_identifier = swap.stream_identifier.swap_bytes();
-        writer.write_all(bytemuck::bytes_of(&swap)).is_ok()
-    }
-    #[inline]
-    fn from(dst: &mut StreamPriority, src: &[u8]) {
-        // SAFETY: src.len() == BYTE_SIZE asserted by caller
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                src.as_ptr(),
-                std::ptr::from_mut(dst).cast::<u8>(),
-                Self::BYTE_SIZE,
-            );
-        }
-        dst.stream_identifier = dst.stream_identifier.swap_bytes();
-    }
-}
-
-// packed struct(u72): length: u24, type: u8, flags: u8, streamIdentifier: u32
-// TODO(port): u24 — represented as u32 here; wire encoding handled in write()/from()
-#[derive(Clone, Copy)]
-pub struct FrameHeader {
-    length: u32, // u24 on the wire
-    type_: u8,
-    flags: u8,
-    stream_identifier: u32,
-}
-impl Default for FrameHeader {
-    fn default() -> Self {
-        Self {
-            length: 0,
-            type_: FrameType::HTTP_FRAME_SETTINGS as u8,
-            flags: 0,
-            stream_identifier: 0,
-        }
-    }
-}
-impl FrameHeader {
-    pub const BYTE_SIZE: usize = 9;
-    #[inline]
-    fn write(&self, writer: &mut impl WireWriter) -> bool {
-        let mut buf = [0u8; Self::BYTE_SIZE];
-        buf[0] = ((self.length >> 16) & 0xFF) as u8;
-        buf[1] = ((self.length >> 8) & 0xFF) as u8;
-        buf[2] = (self.length & 0xFF) as u8;
-        buf[3] = self.type_;
-        buf[4] = self.flags;
-        buf[5..9].copy_from_slice(&self.stream_identifier.to_be_bytes());
-        writer.write_all(&buf).is_ok()
-    }
-    /// Decode a complete 9-byte big-endian frame header.
-    ///
-    /// Zig accumulates raw wire bytes directly into the packed `struct(u72)`
-    /// across two `from()` calls and byte-swaps at the end. `FrameHeader` here
-    /// is not `#[repr(packed)]` (its `length` is a widened `u32`), so the
-    /// caller assembles the 9 raw bytes on the stack and hands us the finished
-    /// buffer instead — no per-instance or thread-local scratch needed.
-    #[inline]
-    fn decode(raw: &[u8; Self::BYTE_SIZE]) -> Self {
-        Self {
-            length: ((raw[0] as u32) << 16) | ((raw[1] as u32) << 8) | (raw[2] as u32),
-            type_: raw[3],
-            flags: raw[4],
-            stream_identifier: u32::from_be_bytes([raw[5], raw[6], raw[7], raw[8]]),
-        }
-    }
-}
-
-// packed struct(u48): type: u16, value: u32
-#[repr(C, packed)]
-#[derive(Clone, Copy, Default)]
-pub struct SettingsPayloadUnit {
-    type_: u16,
-    value: u32,
-}
-impl SettingsPayloadUnit {
-    pub const BYTE_SIZE: usize = 6;
-    #[inline]
-    fn from<const END: bool>(dst: &mut SettingsPayloadUnit, src: &[u8], offset: usize) {
-        // SAFETY: caller guarantees src.len() + offset <= BYTE_SIZE
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                src.as_ptr(),
-                std::ptr::from_mut(dst).cast::<u8>().add(offset),
-                src.len(),
-            );
-        }
-        if END {
-            dst.type_ = u16::swap_bytes(dst.type_);
-            dst.value = u32::swap_bytes(dst.value);
-        }
-    }
-}
-
-// packed struct(u336) — 7 × (u16 type + u32 value) = 42 bytes
-// TODO(port): #[repr(C, packed)] for wire layout; verify byteSwapAllFields equivalence in Phase B
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub(crate) struct FullSettingsPayload {
-    _header_table_size_type: u16,
-    header_table_size: u32,
-    _enable_push_type: u16,
-    enable_push: u32,
-    _max_concurrent_streams_type: u16,
-    max_concurrent_streams: u32,
-    _initial_window_size_type: u16,
-    initial_window_size: u32,
-    _max_frame_size_type: u16,
-    max_frame_size: u32,
-    _max_header_list_size_type: u16,
-    max_header_list_size: u32,
-    _enable_connect_protocol_type: u16,
-    enable_connect_protocol: u32,
-}
-// SAFETY: `#[repr(C, packed)]` with only `u16`/`u32` fields — no padding, no
-// niches, every 42-byte pattern is a valid value.
-unsafe impl bytemuck::Zeroable for FullSettingsPayload {}
-// SAFETY: see `Zeroable` impl above; additionally `Copy + 'static`.
-unsafe impl bytemuck::Pod for FullSettingsPayload {}
-const _: () =
-    assert!(core::mem::size_of::<FullSettingsPayload>() == FullSettingsPayload::BYTE_SIZE);
-impl Default for FullSettingsPayload {
-    fn default() -> Self {
-        Self {
-            _header_table_size_type: SettingsType::SETTINGS_HEADER_TABLE_SIZE.0,
-            header_table_size: 4096,
-            _enable_push_type: SettingsType::SETTINGS_ENABLE_PUSH.0,
-            enable_push: 1,
-            _max_concurrent_streams_type: SettingsType::SETTINGS_MAX_CONCURRENT_STREAMS.0,
-            max_concurrent_streams: 4294967295,
-            _initial_window_size_type: SettingsType::SETTINGS_INITIAL_WINDOW_SIZE.0,
-            initial_window_size: 65535,
-            _max_frame_size_type: SettingsType::SETTINGS_MAX_FRAME_SIZE.0,
-            max_frame_size: 16384,
-            _max_header_list_size_type: SettingsType::SETTINGS_MAX_HEADER_LIST_SIZE.0,
-            max_header_list_size: 65535,
-            _enable_connect_protocol_type: SettingsType::SETTINGS_ENABLE_CONNECT_PROTOCOL.0,
-            enable_connect_protocol: 0,
-        }
-    }
-}
-impl FullSettingsPayload {
-    pub(crate) const BYTE_SIZE: usize = 42;
-
-    pub(crate) fn to_js(&self, global_object: &JSGlobalObject) -> JSValue {
-        let result = JSValue::create_empty_object(global_object, 8);
-        // Packed-field reads are by-value (Copy) → no unaligned-ref hazard.
-        let header_table_size = self.header_table_size;
-        let enable_push = self.enable_push;
-        let max_concurrent_streams = self.max_concurrent_streams;
-        let initial_window_size = self.initial_window_size;
-        let max_frame_size = self.max_frame_size;
-        let max_header_list_size = self.max_header_list_size;
-        let enable_connect_protocol = self.enable_connect_protocol;
-        result.put(
-            global_object,
-            b"headerTableSize",
-            JSValue::js_number(header_table_size as f64),
-        );
-        result.put(global_object, b"enablePush", JSValue::from(enable_push > 0));
-        result.put(
-            global_object,
-            b"maxConcurrentStreams",
-            JSValue::js_number(max_concurrent_streams as f64),
-        );
-        result.put(
-            global_object,
-            b"initialWindowSize",
-            JSValue::js_number(initial_window_size as f64),
-        );
-        result.put(
-            global_object,
-            b"maxFrameSize",
-            JSValue::js_number(max_frame_size as f64),
-        );
-        result.put(
-            global_object,
-            b"maxHeaderListSize",
-            JSValue::js_number(max_header_list_size as f64),
-        );
-        result.put(
-            global_object,
-            b"maxHeaderSize",
-            JSValue::js_number(max_header_list_size as f64),
-        );
-        result.put(
-            global_object,
-            b"enableConnectProtocol",
-            JSValue::from(enable_connect_protocol > 0),
-        );
-        result
-    }
-
-    pub(crate) fn update_with(&mut self, option: SettingsPayloadUnit) {
-        match SettingsType(option.type_) {
-            SettingsType::SETTINGS_HEADER_TABLE_SIZE => self.header_table_size = option.value,
-            SettingsType::SETTINGS_ENABLE_PUSH => self.enable_push = option.value,
-            SettingsType::SETTINGS_MAX_CONCURRENT_STREAMS => {
-                self.max_concurrent_streams = option.value
-            }
-            SettingsType::SETTINGS_INITIAL_WINDOW_SIZE => self.initial_window_size = option.value,
-            SettingsType::SETTINGS_MAX_FRAME_SIZE => self.max_frame_size = option.value,
-            SettingsType::SETTINGS_MAX_HEADER_LIST_SIZE => self.max_header_list_size = option.value,
-            SettingsType::SETTINGS_ENABLE_CONNECT_PROTOCOL => {
-                self.enable_connect_protocol = option.value
-            }
-            _ => {}
-        }
-    }
-
-    pub(crate) fn write(&self, writer: &mut impl WireWriter) -> bool {
-        let mut swap = *self;
-        swap._header_table_size_type = swap._header_table_size_type.swap_bytes();
-        swap.header_table_size = swap.header_table_size.swap_bytes();
-        swap._enable_push_type = swap._enable_push_type.swap_bytes();
-        swap.enable_push = swap.enable_push.swap_bytes();
-        swap._max_concurrent_streams_type = swap._max_concurrent_streams_type.swap_bytes();
-        swap.max_concurrent_streams = swap.max_concurrent_streams.swap_bytes();
-        swap._initial_window_size_type = swap._initial_window_size_type.swap_bytes();
-        swap.initial_window_size = swap.initial_window_size.swap_bytes();
-        swap._max_frame_size_type = swap._max_frame_size_type.swap_bytes();
-        swap.max_frame_size = swap.max_frame_size.swap_bytes();
-        swap._max_header_list_size_type = swap._max_header_list_size_type.swap_bytes();
-        swap.max_header_list_size = swap.max_header_list_size.swap_bytes();
-        swap._enable_connect_protocol_type = swap._enable_connect_protocol_type.swap_bytes();
-        swap.enable_connect_protocol = swap.enable_connect_protocol.swap_bytes();
-        writer.write_all(bytemuck::bytes_of(&swap)).is_ok()
-    }
-}
-
-/// Writer trait used for `(comptime Writer: type, writer: Writer)` params.
-/// All call sites use either a `FixedBufferStream` cursor or `DirectWriterStruct`.
-use bun_io::Write as WireWriter;
-
-// ──────────────────────────────────────────────────────────────────────────
-// Static header maps
-// ──────────────────────────────────────────────────────────────────────────
-
-// PERF(port): was phf::Map<&[u8], ()> used only via .contains_key() on a 1-entry
-// set. A single slice compare is strictly cheaper than a SipHash + compare.
-#[inline]
-fn is_valid_response_pseudo_header(name: &[u8]) -> bool {
-    name == b":status"
-}
-
-// PERF(port): was phf::Map<&[u8], ()> used only via .contains_key() on a 5-entry
-// set. phf hashes the full key (SipHash) before compare; with 5 keys whose
-// lengths are {5,7,7,9,10} a length-gated match rejects most misses on a single
-// usize compare and hits in ≤2 slice compares — cheaper than the hash.
-#[inline]
-fn is_valid_request_pseudo_header(name: &[u8]) -> bool {
-    match name.len() {
-        5 => name == b":path",
-        7 => name == b":method" || name == b":scheme",
-        9 => name == b":protocol",
-        10 => name == b":authority",
-        _ => false,
-    }
-}
-
-#[inline]
-fn is_valid_header_value(value: &[u8]) -> bool {
-    !value.iter().any(|&c| matches!(c, 0 | b'\n' | b'\r'))
-}
-
-#[inline]
-fn is_malformed_field_name(name: &[u8]) -> bool {
-    let rest = match name.split_first() {
-        None => return true,
-        Some((b':', rest)) => rest,
-        Some(_) => name,
+fn settings_to_js(settings: &Settings, global_object: &JSGlobalObject) -> JSValue {
+    let result = JSValue::create_empty_object(global_object, 8);
+    let number = |key: &'static [u8], value: u32| {
+        result.put(global_object, key, JSValue::js_number(value as f64));
     };
-    rest.is_empty()
-        || !rest.iter().all(|&c| {
-            matches!(
-                c,
-                b'a'..=b'z'
-                    | b'0'..=b'9'
-                    | b'!'
-                    | b'#'
-                    | b'$'
-                    | b'%'
-                    | b'&'
-                    | b'\''
-                    | b'*'
-                    | b'+'
-                    | b'-'
-                    | b'.'
-                    | b'^'
-                    | b'_'
-                    | b'`'
-                    | b'|'
-                    | b'~'
+    number(b"headerTableSize", settings.header_table_size);
+    result.put(
+        global_object,
+        b"enablePush",
+        JSValue::from(settings.enable_push),
+    );
+    number(b"maxConcurrentStreams", settings.max_concurrent_streams);
+    number(b"initialWindowSize", settings.initial_window_size);
+    number(b"maxFrameSize", settings.max_frame_size);
+    number(b"maxHeaderListSize", settings.max_header_list_size);
+    number(b"maxHeaderSize", settings.max_header_list_size);
+    result.put(
+        global_object,
+        b"enableConnectProtocol",
+        JSValue::from(settings.enable_connect_protocol),
+    );
+    result
+}
+
+/// A number within `range`, as the value of the setting `name`.
+fn setting_value(
+    global_object: &JSGlobalObject,
+    name: &[u8],
+    value: JSValue,
+    range: RangeInclusive<u32>,
+) -> JsResult<u32> {
+    match value.get_number() {
+        Some(n) if n >= f64::from(*range.start()) && n <= f64::from(*range.end()) => Ok(n as u32),
+        _ => Err(global_object
+            .err(
+                bun_jsc::ErrorCode::HTTP2_INVALID_SETTING_VALUE_RangeError,
+                format_args!("Invalid value for setting \"{}\"", BStr::new(name)),
             )
-        })
-}
-
-#[inline]
-fn is_malformed_field_value(value: &[u8]) -> bool {
-    value.iter().any(|&c| c == 0 || c == b'\r' || c == b'\n')
-}
-
-#[inline]
-fn is_forbidden_connection_specific_header(name: &[u8], value: &[u8]) -> bool {
-    if name == b"te" {
-        return !value.eq_ignore_ascii_case(b"trailers");
+            .throw()),
     }
-    matches!(
-        name,
-        b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade"
-    )
-}
-
-const SINGLE_VALUE_HEADERS_LEN: usize = 40;
-
-/// Returns a stable index in `0..SINGLE_VALUE_HEADERS_LEN` for headers that
-/// must carry only a single value, or `None` otherwise. The index is used
-/// solely to address a per-request `[bool; SINGLE_VALUE_HEADERS_LEN]` bitset
-/// for duplicate detection — the concrete numeric value has no other meaning.
-///
-/// PERF(port): Zig used `ComptimeStringMap.indexOf`, which compiles to a
-/// length-gated switch. The Phase-A draft used a `phf::Map` but, because phf
-/// does not expose stable indices, had to fall back to a *linear*
-/// `.entries().position()` scan — 40 slice compares per header per HTTP/2
-/// request. The hand-rolled match below restores the Zig dispatch shape: one
-/// `usize` length compare rejects every miss whose length has no entries, and
-/// the largest same-length bucket is 5 entries (len 7), so a hit costs at
-/// most 5 short slice compares and a miss typically costs 0–2.
-fn single_value_headers_index_of(name: &[u8]) -> Option<usize> {
-    match name.len() {
-        2 => match name {
-            b"tk" => Some(36),
-            _ => None,
-        },
-        3 => match name {
-            b"age" => Some(9),
-            b"dnt" => Some(19),
-            _ => None,
-        },
-        4 => match name {
-            b"date" => Some(18),
-            b"etag" => Some(20),
-            b"from" => Some(22),
-            b"host" => Some(23),
-            _ => None,
-        },
-        5 => match name {
-            b":path" => Some(4),
-            b"range" => Some(33),
-            _ => None,
-        },
-        7 => match name {
-            b":status" => Some(0),
-            b":method" => Some(1),
-            b":scheme" => Some(3),
-            b"expires" => Some(21),
-            b"referer" => Some(34),
-            _ => None,
-        },
-        8 => match name {
-            b"if-match" => Some(24),
-            b"if-range" => Some(27),
-            b"location" => Some(30),
-            _ => None,
-        },
-        9 => match name {
-            b":protocol" => Some(5),
-            _ => None,
-        },
-        10 => match name {
-            b":authority" => Some(2),
-            b"user-agent" => Some(38),
-            _ => None,
-        },
-        11 => match name {
-            b"content-md5" => Some(15),
-            b"retry-after" => Some(35),
-            _ => None,
-        },
-        12 => match name {
-            b"content-type" => Some(17),
-            b"max-forwards" => Some(31),
-            _ => None,
-        },
-        13 => match name {
-            b"authorization" => Some(10),
-            b"content-range" => Some(16),
-            b"if-none-match" => Some(26),
-            b"last-modified" => Some(29),
-            _ => None,
-        },
-        14 => match name {
-            b"content-length" => Some(13),
-            _ => None,
-        },
-        16 => match name {
-            b"content-encoding" => Some(11),
-            b"content-language" => Some(12),
-            b"content-location" => Some(14),
-            _ => None,
-        },
-        17 => match name {
-            b"if-modified-since" => Some(25),
-            _ => None,
-        },
-        19 => match name {
-            b"if-unmodified-since" => Some(28),
-            b"proxy-authorization" => Some(32),
-            _ => None,
-        },
-        22 => match name {
-            b"access-control-max-age" => Some(7),
-            b"x-content-type-options" => Some(39),
-            _ => None,
-        },
-        25 => match name {
-            b"upgrade-insecure-requests" => Some(37),
-            _ => None,
-        },
-        29 => match name {
-            b"access-control-request-method" => Some(8),
-            _ => None,
-        },
-        32 => match name {
-            b"access-control-allow-credentials" => Some(6),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// Standalone host functions
-// ──────────────────────────────────────────────────────────────────────────
-
-#[bun_jsc::host_fn]
-pub fn js_get_unpacked_settings(
-    global_object: &JSGlobalObject,
-    callframe: &CallFrame,
-) -> JsResult<JSValue> {
-    let mut settings = FullSettingsPayload::default();
-
-    let args_list = callframe.arguments_old::<1>();
-    if args_list.len < 1 {
-        return Ok(settings.to_js(global_object));
-    }
-
-    let data_arg = args_list.ptr[0];
-
-    if let Some(array_buffer) = data_arg.as_array_buffer(global_object) {
-        let payload = array_buffer.byte_slice();
-        let setting_byte_size = SettingsPayloadUnit::BYTE_SIZE;
-        if payload.len() < setting_byte_size || payload.len() % setting_byte_size != 0 {
-            return Err(global_object.throw(format_args!(
-                "Expected buf to be a Buffer of at least 6 bytes and a multiple of 6 bytes"
-            )));
-        }
-
-        let mut i: usize = 0;
-        while i < payload.len() {
-            let mut unit = SettingsPayloadUnit::default();
-            SettingsPayloadUnit::from::<true>(&mut unit, &payload[i..i + setting_byte_size], 0);
-            settings.update_with(unit);
-            i += setting_byte_size;
-        }
-        Ok(settings.to_js(global_object))
-    } else if !data_arg.is_empty_or_undefined_or_null() {
-        Err(global_object.throw(format_args!("Expected buf to be a Buffer")))
-    } else {
-        Ok(settings.to_js(global_object))
-    }
-}
-
-#[bun_jsc::host_fn]
-pub fn js_assert_settings(
-    global_object: &JSGlobalObject,
-    callframe: &CallFrame,
-) -> JsResult<JSValue> {
-    let args_list = callframe.arguments_old::<1>();
-    if args_list.len < 1 {
-        return Err(global_object.throw(format_args!("Expected settings to be a object")));
-    }
-
-    if args_list.len > 0 && !args_list.ptr[0].is_empty_or_undefined_or_null() {
-        let options = args_list.ptr[0];
-        if !options.is_object() {
-            return Err(global_object.throw(format_args!("Expected settings to be a object")));
-        }
-
-        if let Some(header_table_size) = options.get(global_object, "headerTableSize")? {
-            if header_table_size.is_number() {
-                let value = header_table_size.as_number();
-                if value < 0.0 || value > MAX_HEADER_TABLE_SIZE_F64 {
-                    return global_object
-                        .err_http2_invalid_setting_value_range_error(
-                            "Expected headerTableSize to be a number between 0 and 2^32-1",
-                        )
-                        .throw();
-                }
-            } else if !header_table_size.is_empty_or_undefined_or_null() {
-                return global_object
-                    .err_http2_invalid_setting_value_range_error(
-                        "Expected headerTableSize to be a number",
-                    )
-                    .throw();
-            }
-        }
-
-        if let Some(enable_push) = options.get(global_object, "enablePush")? {
-            if !enable_push.is_boolean() && !enable_push.is_undefined() {
-                return global_object
-                    .err_http2_invalid_setting_value("Expected enablePush to be a boolean")
-                    .throw();
-            }
-        }
-
-        if let Some(initial_window_size) = options.get(global_object, "initialWindowSize")? {
-            if initial_window_size.is_number() {
-                let value = initial_window_size.as_number();
-                if value < 0.0 || value > MAX_WINDOW_SIZE_F64 {
-                    return global_object
-                        .err_http2_invalid_setting_value_range_error(
-                            "Expected initialWindowSize to be a number between 0 and 2^32-1",
-                        )
-                        .throw();
-                }
-            } else if !initial_window_size.is_empty_or_undefined_or_null() {
-                return global_object
-                    .err_http2_invalid_setting_value_range_error(
-                        "Expected initialWindowSize to be a number",
-                    )
-                    .throw();
-            }
-        }
-
-        if let Some(max_frame_size) = options.get(global_object, "maxFrameSize")? {
-            if max_frame_size.is_number() {
-                let value = max_frame_size.as_number();
-                if value < 16384.0 || value > MAX_FRAME_SIZE_F64 {
-                    return global_object
-                        .err_http2_invalid_setting_value_range_error(
-                            "Expected maxFrameSize to be a number between 16,384 and 2^24-1",
-                        )
-                        .throw();
-                }
-            } else if !max_frame_size.is_empty_or_undefined_or_null() {
-                return global_object
-                    .err_http2_invalid_setting_value_range_error(
-                        "Expected maxFrameSize to be a number",
-                    )
-                    .throw();
-            }
-        }
-
-        if let Some(max_concurrent_streams) = options.get(global_object, "maxConcurrentStreams")? {
-            if max_concurrent_streams.is_number() {
-                let value = max_concurrent_streams.as_number();
-                if value < 0.0 || value > MAX_HEADER_TABLE_SIZE_F64 {
-                    return global_object
-                        .err_http2_invalid_setting_value_range_error(
-                            "Expected maxConcurrentStreams to be a number between 0 and 2^32-1",
-                        )
-                        .throw();
-                }
-            } else if !max_concurrent_streams.is_empty_or_undefined_or_null() {
-                return global_object
-                    .err_http2_invalid_setting_value_range_error(
-                        "Expected maxConcurrentStreams to be a number",
-                    )
-                    .throw();
-            }
-        }
-
-        if let Some(max_header_list_size) = options.get(global_object, "maxHeaderListSize")? {
-            if max_header_list_size.is_number() {
-                let value = max_header_list_size.as_number();
-                if value < 0.0 || value > MAX_HEADER_TABLE_SIZE_F64 {
-                    return global_object
-                        .err_http2_invalid_setting_value_range_error(
-                            "Expected maxHeaderListSize to be a number between 0 and 2^32-1",
-                        )
-                        .throw();
-                }
-            } else if !max_header_list_size.is_empty_or_undefined_or_null() {
-                return global_object
-                    .err_http2_invalid_setting_value_range_error(
-                        "Expected maxHeaderListSize to be a number",
-                    )
-                    .throw();
-            }
-        }
-
-        if let Some(max_header_size) = options.get(global_object, "maxHeaderSize")? {
-            if max_header_size.is_number() {
-                let value = max_header_size.as_number();
-                if value < 0.0 || value > MAX_HEADER_TABLE_SIZE_F64 {
-                    return global_object
-                        .err_http2_invalid_setting_value_range_error(
-                            "Expected maxHeaderSize to be a number between 0 and 2^32-1",
-                        )
-                        .throw();
-                }
-            } else if !max_header_size.is_empty_or_undefined_or_null() {
-                return global_object
-                    .err_http2_invalid_setting_value_range_error(
-                        "Expected maxHeaderSize to be a number",
-                    )
-                    .throw();
-            }
-        }
-    }
-    Ok(JSValue::UNDEFINED)
-}
-
-#[bun_jsc::host_fn]
-pub fn js_get_packed_settings(
-    global_object: &JSGlobalObject,
-    callframe: &CallFrame,
-) -> JsResult<JSValue> {
-    let mut settings = FullSettingsPayload::default();
-    let args_list = callframe.arguments_old::<1>();
-
-    if args_list.len > 0 && !args_list.ptr[0].is_empty_or_undefined_or_null() {
-        let options = args_list.ptr[0];
-
-        if !options.is_object() {
-            return Err(global_object.throw(format_args!("Expected settings to be a object")));
-        }
-
-        if let Some(header_table_size) = options.get(global_object, "headerTableSize")? {
-            if header_table_size.is_number() {
-                let v = header_table_size.to_int32();
-                if v < 0 {
-                    return Err(global_object.throw(format_args!(
-                        "Expected headerTableSize to be a number between 0 and 2^32-1"
-                    )));
-                }
-                settings.header_table_size = u32::try_from(v).expect("int cast");
-            } else if !header_table_size.is_empty_or_undefined_or_null() {
-                return Err(
-                    global_object.throw(format_args!("Expected headerTableSize to be a number"))
-                );
-            }
-        }
-
-        if let Some(enable_push) = options.get(global_object, "enablePush")? {
-            if enable_push.is_boolean() {
-                settings.enable_push = if enable_push.as_boolean() { 1 } else { 0 };
-            } else if !enable_push.is_empty_or_undefined_or_null() {
-                return Err(
-                    global_object.throw(format_args!("Expected enablePush to be a boolean"))
-                );
-            }
-        }
-
-        if let Some(initial_window_size) = options.get(global_object, "initialWindowSize")? {
-            if initial_window_size.is_number() {
-                let v = initial_window_size.to_int32();
-                if v < 0 {
-                    return Err(global_object.throw(format_args!(
-                        "Expected initialWindowSize to be a number between 0 and 2^32-1"
-                    )));
-                }
-                settings.initial_window_size = u32::try_from(v).expect("int cast");
-            } else if !initial_window_size.is_empty_or_undefined_or_null() {
-                return Err(
-                    global_object.throw(format_args!("Expected initialWindowSize to be a number"))
-                );
-            }
-        }
-
-        if let Some(max_frame_size) = options.get(global_object, "maxFrameSize")? {
-            if max_frame_size.is_number() {
-                let v = max_frame_size.to_int32();
-                if v as u32 > MAX_FRAME_SIZE || v < 16384 {
-                    return Err(global_object.throw(format_args!(
-                        "Expected maxFrameSize to be a number between 16,384 and 2^24-1"
-                    )));
-                }
-                settings.max_frame_size = u32::try_from(v).expect("int cast");
-            } else if !max_frame_size.is_empty_or_undefined_or_null() {
-                return Err(
-                    global_object.throw(format_args!("Expected maxFrameSize to be a number"))
-                );
-            }
-        }
-
-        if let Some(max_concurrent_streams) = options.get(global_object, "maxConcurrentStreams")? {
-            if max_concurrent_streams.is_number() {
-                let v = max_concurrent_streams.to_int32();
-                if v < 0 {
-                    return Err(global_object.throw(format_args!(
-                        "Expected maxConcurrentStreams to be a number between 0 and 2^32-1"
-                    )));
-                }
-                settings.max_concurrent_streams = u32::try_from(v).expect("int cast");
-            } else if !max_concurrent_streams.is_empty_or_undefined_or_null() {
-                return Err(global_object
-                    .throw(format_args!("Expected maxConcurrentStreams to be a number")));
-            }
-        }
-
-        if let Some(max_header_list_size) = options.get(global_object, "maxHeaderListSize")? {
-            if max_header_list_size.is_number() {
-                let v = max_header_list_size.to_int32();
-                if v < 0 {
-                    return Err(global_object.throw(format_args!(
-                        "Expected maxHeaderListSize to be a number between 0 and 2^32-1"
-                    )));
-                }
-                settings.max_header_list_size = u32::try_from(v).expect("int cast");
-            } else if !max_header_list_size.is_empty_or_undefined_or_null() {
-                return Err(
-                    global_object.throw(format_args!("Expected maxHeaderListSize to be a number"))
-                );
-            }
-        }
-
-        if let Some(max_header_size) = options.get(global_object, "maxHeaderSize")? {
-            if max_header_size.is_number() {
-                let v = max_header_size.to_int32();
-                if v < 0 {
-                    return Err(global_object.throw(format_args!(
-                        "Expected maxHeaderSize to be a number between 0 and 2^32-1"
-                    )));
-                }
-                settings.max_header_list_size = u32::try_from(v).expect("int cast");
-            } else if !max_header_size.is_empty_or_undefined_or_null() {
-                return Err(
-                    global_object.throw(format_args!("Expected maxHeaderSize to be a number"))
-                );
-            }
-        }
-    }
-
-    let mut buf = [0u8; FullSettingsPayload::BYTE_SIZE];
-    let mut cursor = FixedBufferStream::new(&mut buf);
-    let _ = settings.write(&mut cursor);
-    let binary_type = BinaryType::Buffer;
-    binary_type.to_js(&buf, global_object)
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -1096,7 +232,6 @@ pub fn js_get_packed_settings(
 // ──────────────────────────────────────────────────────────────────────────
 
 struct Handlers {
-    binary_type: BinaryType,
     vm: &'static VirtualMachine,
     global_object: GlobalRef, // JSC_BORROW
 }
@@ -1108,19 +243,36 @@ impl Handlers {
         self.global_object
     }
 
+    /// A zero/empty arg means a value failed to materialize (e.g. a header
+    /// materializer bailed); skip the callback rather than passing it to JS.
+    /// The pending-termination-exception guard lives in `run_callback`.
+    fn should_skip_dispatch(&self, data: &[JSValue]) -> bool {
+        data.contains(&JSValue::ZERO)
+    }
+
     pub(crate) fn call_event_handler(
         &self,
-        event: JSH2FrameParser::Gc,
+        event: GetCached,
         this_value: JSValue,
         context: JSValue,
         data: &[JSValue],
     ) -> bool {
-        let Some(callback) = event.get(this_value) else {
+        let Some(callback) = event(this_value) else {
             return false;
         };
-        self.vm
-            .event_loop_ref()
-            .run_callback(callback, &self.global(), context, data);
+        // A zero/empty arg means a value failed to materialize (e.g. the VM is
+        // terminating); skip the callback rather than passing it to JS, which
+        // asserts/crashes in Bun__JSValue__call.
+        if self.should_skip_dispatch(data) {
+            return false;
+        }
+        self.vm.event_loop().run_callback(
+            bun_event_loop::ContextId::NONE,
+            callback,
+            &self.global(),
+            context,
+            data,
+        );
         true
     }
 
@@ -1128,22 +280,33 @@ impl Handlers {
         if !callback.is_callable() {
             return false;
         }
-        self.vm
-            .event_loop_ref()
-            .run_callback(callback, &self.global(), JSValue::UNDEFINED, data);
+        if self.should_skip_dispatch(data) {
+            return false;
+        }
+        self.vm.event_loop().run_callback(
+            bun_event_loop::ContextId::NONE,
+            callback,
+            &self.global(),
+            JSValue::UNDEFINED,
+            data,
+        );
         true
     }
 
     pub(crate) fn call_event_handler_with_result(
         &self,
-        event: JSH2FrameParser::Gc,
+        event: GetCached,
         this_value: JSValue,
         data: &[JSValue],
     ) -> JSValue {
-        let Some(callback) = event.get(this_value) else {
+        let Some(callback) = event(this_value) else {
             return JSValue::ZERO;
         };
-        self.vm.event_loop_ref().run_callback_with_result(
+        if self.should_skip_dispatch(data) {
+            return JSValue::ZERO;
+        }
+        self.vm.event_loop().run_callback_with_result(
+            bun_event_loop::ContextId::NONE,
             callback,
             &self.global(),
             this_value,
@@ -1151,112 +314,53 @@ impl Handlers {
         )
     }
 
-    pub(crate) fn from_js(
-        global_object: &JSGlobalObject,
-        opts: JSValue,
-        this_value: JSValue,
-    ) -> JsResult<Handlers> {
-        let mut handlers = Handlers {
-            binary_type: BinaryType::Buffer,
+    fn new(global_object: &JSGlobalObject) -> Handlers {
+        Handlers {
             // SAFETY: bun_vm() never returns null; VM outlives every JS object (effectively 'static).
             vm: global_object.bun_vm(),
             global_object: GlobalRef::from(global_object),
-        };
-
-        if opts.is_empty_or_undefined_or_null() || opts.is_boolean() || !opts.is_object() {
-            return Err(global_object
-                .throw_invalid_arguments(format_args!("Expected \"handlers\" to be an object")));
         }
+    }
 
-        macro_rules! handler_pair {
-            ($field:ident, $key:literal) => {{
-                if let Some(callback_value) = opts.get_truthy(global_object, $key)? {
-                    if !callback_value.is_cell() || !callback_value.is_callable() {
-                        return Err(global_object.throw_invalid_arguments(format_args!(
-                            "Expected \"{}\" callback to be a function",
-                            $key
-                        )));
-                    }
-                    JSH2FrameParser::Gc::$field.set(
+    /// Keeps the callbacks on the wrapper.
+    fn install(global_object: &JSGlobalObject, handlers: &H2Handlers<'_>, this_value: JSValue) {
+        macro_rules! install {
+            ($set_cached:ident, $callback:expr) => {{
+                if let Some(callback) = $callback {
+                    js::$set_cached(
                         this_value,
                         global_object,
-                        callback_value.with_async_context_if_needed(global_object),
+                        callback.to_js().with_async_context_if_needed(global_object),
                     );
                 }
             }};
         }
-        handler_pair!(onStreamStart, "streamStart");
-        handler_pair!(onStreamHeaders, "streamHeaders");
-        handler_pair!(onStreamEnd, "streamEnd");
-        handler_pair!(onStreamData, "streamData");
-        handler_pair!(onStreamError, "streamError");
-        handler_pair!(onRemoteSettings, "remoteSettings");
-        handler_pair!(onLocalSettings, "localSettings");
-        handler_pair!(onWantTrailers, "wantTrailers");
-        handler_pair!(onPing, "ping");
-        handler_pair!(onEnd, "end");
-        // .{ "onError", "error" } using fastGet(.error) now
-        handler_pair!(onGoAway, "goaway");
-        handler_pair!(onAborted, "aborted");
-        handler_pair!(onWrite, "write");
-        handler_pair!(onAltSvc, "altsvc");
-        handler_pair!(onOrigin, "origin");
-        handler_pair!(onFrameError, "frameError");
-
-        if let Some(callback_value) = opts.fast_get(global_object, bun_jsc::BuiltinName::Error)? {
-            if !callback_value.is_cell() || !callback_value.is_callable() {
-                return Err(global_object.throw_invalid_arguments(format_args!(
-                    "Expected \"error\" callback to be a function"
-                )));
-            }
-            JSH2FrameParser::Gc::onError.set(
-                this_value,
-                global_object,
-                callback_value.with_async_context_if_needed(global_object),
-            );
-        }
-
-        // onWrite is required for duplex support or if more than 1 parser is attached to the same socket (unliked)
-        if JSH2FrameParser::Gc::onWrite.get(this_value) == Some(JSValue::ZERO)
-            || JSH2FrameParser::Gc::onWrite.get(this_value).is_none()
-        {
-            return Err(global_object
-                .throw_invalid_arguments(format_args!("Expected at least \"write\" callback")));
-        }
-
-        if let Some(binary_type_value) = opts.get_truthy(global_object, "binaryType")? {
-            if !binary_type_value.is_string() {
-                return Err(global_object.throw_invalid_arguments(format_args!(
-                    "Expected \"binaryType\" to be a string"
-                )));
-            }
-            handlers.binary_type =
-                match BinaryType::from_js_value(global_object, binary_type_value)? {
-                    Some(bt) => bt,
-                    None => {
-                        return Err(global_object.throw_invalid_arguments(format_args!(
-                            "Expected 'binaryType' to be 'ArrayBuffer', 'Uint8Array', or 'Buffer'",
-                        )));
-                    }
-                };
-        }
-
-        Ok(handlers)
+        install!(on_stream_start_set_cached, handlers.stream_start);
+        install!(on_stream_headers_set_cached, handlers.stream_headers);
+        install!(on_stream_end_set_cached, handlers.stream_end);
+        install!(on_stream_data_set_cached, handlers.stream_data);
+        install!(on_stream_error_set_cached, handlers.stream_error);
+        install!(on_remote_settings_set_cached, handlers.remote_settings);
+        install!(on_local_settings_set_cached, handlers.local_settings);
+        install!(on_want_trailers_set_cached, handlers.want_trailers);
+        install!(on_ping_set_cached, handlers.ping);
+        install!(on_end_set_cached, handlers.end);
+        install!(on_error_set_cached, handlers.error);
+        install!(on_go_away_set_cached, handlers.goaway);
+        install!(on_aborted_set_cached, handlers.aborted);
+        install!(on_write_set_cached, Some(handlers.write));
+        install!(on_alt_svc_set_cached, handlers.altsvc);
+        install!(on_origin_set_cached, handlers.origin);
+        install!(on_frame_error_set_cached, handlers.frame_error);
+        install!(on_stream_push_set_cached, handlers.stream_push);
     }
 }
-
-pub use JSH2FrameParser::get_constructor as H2FrameParserConstructor;
-/// snake_case alias for the codegen'd `$zig(h2_frame_parser.zig, H2FrameParserConstructor)`
-/// thunk in `generated_js2native.rs` (the generator snake-cases the Zig export name).
-pub use JSH2FrameParser::get_constructor as h2_frame_parser_constructor;
-
-use bun_io::FixedBufferStream;
 
 // ──────────────────────────────────────────────────────────────────────────
 // H2FrameParser
 // ──────────────────────────────────────────────────────────────────────────
 
-const ENABLE_AUTO_CORK: bool = false; // ENABLE CORK OPTIMIZATION
+const ENABLE_AUTO_CORK: bool = true;
 const ENABLE_ALLOCATOR_POOL: bool = true; // ENABLE HIVE ALLOCATOR OPTIMIZATION
 const MAX_BUFFER_SIZE: u32 = 32768;
 
@@ -1265,97 +369,316 @@ const MAX_BUFFER_SIZE: u32 = 32768;
 /// array is ~tens of KB and would otherwise sit in every thread's TLS).
 type H2FrameParserHiveAllocator = HiveArrayFallback<H2FrameParser, 256>;
 
+// Exactly one max-size TLS record of plaintext: every full-buffer flush is one SSL_write
+// producing one full 16 KB record (uSockets' BIO sends per record, so corking beyond a
+// record adds memcpy without saving syscalls). write() fills to this boundary and keeps
+// corking the remainder, so frame headers corked ahead of a DATA payload no longer force
+// a tiny flush of their own.
+const H2_CORK_BUFFER_SIZE: usize = 16384;
+
 thread_local! {
-    // Boxed so only a pointer lives in static TLS — these two buffers are 32 KB
-    // combined and would otherwise dominate PT_TLS MemSiz on every thread
-    // (see test/js/bun/binary/tls-segment-size). Lazily allocated on first
-    // HTTP/2 access; threads that never touch h2 pay nothing.
-    static CORK_BUFFER: RefCell<Box<[u8; 16386]>> = RefCell::new(Box::new([0u8; 16386]));
+    // Boxed so only a pointer lives in static TLS — a 16 KB buffer would otherwise
+    // dominate PT_TLS MemSiz on every thread (see test/js/bun/binary/tls-segment-size).
+    // Lazily allocated on first HTTP/2 access; threads that never touch h2 pay nothing.
+    static CORK_BUFFER: RefCell<Box<[u8; H2_CORK_BUFFER_SIZE]>> =
+        RefCell::new(Box::new([0u8; H2_CORK_BUFFER_SIZE]));
     static CORK_OFFSET: Cell<u16> = const { Cell::new(0) };
-    static CORKED_H2: Cell<Option<*mut H2FrameParser>> = const { Cell::new(None) };
-    static POOL: RefCell<Option<Box<H2FrameParserHiveAllocator>>> = const { RefCell::new(None) };
-    static SHARED_REQUEST_BUFFER: RefCell<Box<[u8; 16384]>> = RefCell::new(Box::new([0u8; 16384]));
+    // Multi-frame DATA batches (send_data): all frame headers + payload slices of one
+    // write are serialized here and hit the socket in a single _write, instead of one
+    // cork flush per 16 KB frame. Reused across calls; capacity is capped after use.
+    static BATCH_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    // Always empty: only the allocations are kept.
+    static BATCH_SEGMENTS: Cell<Vec<BatchSegment<'static>>> = const { Cell::new(Vec::new()) };
+    static BATCH_IOVECS: Cell<Vec<UsIoVec<'static>>> = const { Cell::new(Vec::new()) };
+    /// The parser whose frames `CORK_BUFFER` holds; the slot keeps a ref on it.
+    /// `ManuallyDrop` so the slot needs no TLS destructor (a bare
+    /// `#[thread_local]`, and nothing derefs a parser at thread exit).
+    static CORKED_H2: Cell<ManuallyDrop<Option<RefPtr<H2FrameParser>>>> =
+        const { Cell::new(ManuallyDrop::new(None)) };
+    // `ManuallyDrop` inside the `Box`: the TLS destructor runs after
+    // `WebWorker::destroy` has raw-deallocated the VM, so `HiveArray::Drop`
+    // on any leaked parser would touch freed JSC/uws state. Skip slot
+    // teardown (a leaked parser is a bug anyway) while still freeing the
+    // pool allocation itself.
+    static POOL: RefCell<Option<Box<ManuallyDrop<H2FrameParserHiveAllocator>>>> =
+        const { RefCell::new(None) };
+}
+
+/// One wire-order piece of a multi-frame send_data batch.
+#[derive(Clone, Copy)]
+enum BatchSegment<'a> {
+    /// Bytes inside BATCH_BUFFER (frame headers, padded frames, corked prefix).
+    Batch { off: u32, len: u32 },
+    /// A slice of the payload, which a plain-TCP flush hands to writev without copying it.
+    Payload(&'a [u8]),
+}
+
+impl<'a> BatchSegment<'a> {
+    #[inline(always)]
+    fn bytes(self, batch: &'a [u8]) -> &'a [u8] {
+        match self {
+            BatchSegment::Batch { off, len } => &batch[off as usize..][..len as usize],
+            BatchSegment::Payload(bytes) => bytes,
+        }
+    }
+}
+
+/// Flags for one `H2FrameParser::send_data` call.
+#[derive(Clone, Copy)]
+struct SendDataOptions {
+    close: bool,
+    /// Report a HALF_CLOSED_LOCAL transition through the return value instead of onStreamEnd.
+    suppress_half_closed_local_dispatch: bool,
+    /// Hand an unqueued payload's write callback back to the caller instead of invoking it here.
+    defer_write_callback: bool,
+}
+
+/// Frames count as sent once serialized, so `detach(true)` keeps the parser attached until the socket has taken them.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Draining {
+    #[default]
+    No,
+    /// Attached only to write the buffered output. No streams, no JS context, no inbound frames.
+    Output,
+    /// Also sends the FIN the socket asked for in the meantime (`defer_shutdown`).
+    OutputThenFin,
+}
+
+struct FlagGuard<'a>(&'a Cell<bool>);
+
+impl<'a> FlagGuard<'a> {
+    fn set(flag: &'a Cell<bool>) -> Self {
+        flag.set(true);
+        FlagGuard(flag)
+    }
+}
+
+impl Drop for FlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+/// A callback queued while `engine.receive()` runs, so that JS only runs between frames. `receive` calls it.
+enum Deferred {
+    /// `handlers.<event>(ctx, args...)`
+    Event {
+        event: GetCached,
+        args: [DeferredArg; 4],
+        argc: u8,
+    },
+    WriteCallback(Strong),
+    /// Runs all of `Sink::on_stream_end`. It changes stream state JS can observe, so it must stay behind earlier callbacks.
+    StreamEnd(Rc<Stream>),
+    /// Runs all of `Sink::on_stream_reset`, queued for the same reason.
+    StreamReset {
+        stream: Rc<Stream>,
+        code: u32,
+    },
+}
+
+enum DeferredArg {
+    Immediate(JSValue),
+    Cell(Strong),
+    /// The stream's JS context, looked up at delivery like an inline dispatch does.
+    StreamCtx(u32),
+}
+
+/// The first argument of an event: a value, or the stream whose JS context to pass.
+#[derive(Clone, Copy)]
+enum Target {
+    Value(JSValue),
+    Stream(u32),
+}
+
+/// Follows the byte stream `write()` emits over a JS-backed transport and reports when it
+/// sits at a point where another frame may legally begin: between frames, and not inside a
+/// header block (HEADERS / PUSH_PROMISE without END_HEADERS up to the CONTINUATION that carries
+/// it, RFC 9113 §4.3). See `write_to_js_transport`.
+#[derive(Clone, Copy, Default)]
+struct TxFrameTracker {
+    /// Payload bytes still owed on the current frame.
+    remaining: u32,
+    /// A frame header split across chunks is collected here until all 9 bytes are known.
+    header: [u8; FRAME_HEADER_SIZE],
+    header_len: u8,
+    /// A HEADERS/PUSH_PROMISE/CONTINUATION without END_HEADERS went out; the block is open.
+    header_block_open: bool,
+}
+
+impl TxFrameTracker {
+    fn at_boundary(&self) -> bool {
+        self.remaining == 0 && self.header_len == 0 && !self.header_block_open
+    }
+
+    fn advance(&mut self, mut chunk: &[u8]) {
+        while !chunk.is_empty() {
+            if self.remaining > 0 {
+                let take = (self.remaining as usize).min(chunk.len());
+                self.remaining -= take as u32;
+                chunk = &chunk[take..];
+                continue;
+            }
+            if self.header_len == 0 && chunk.starts_with(CONNECTION_PREFACE) {
+                // The client magic precedes the first SETTINGS frame; it is not a frame.
+                chunk = &chunk[CONNECTION_PREFACE.len()..];
+                continue;
+            }
+            let have = self.header_len as usize;
+            let take = (FRAME_HEADER_SIZE - have).min(chunk.len());
+            self.header[have..have + take].copy_from_slice(&chunk[..take]);
+            self.header_len += take as u8;
+            chunk = &chunk[take..];
+            if self.header_len as usize == FRAME_HEADER_SIZE {
+                let header = FrameHeader::parse(&self.header);
+                self.header_len = 0;
+                self.remaining = header.length;
+                if matches!(
+                    FrameType::from_u8(header.frame_type),
+                    Some(FrameType::Headers | FrameType::PushPromise | FrameType::Continuation)
+                ) {
+                    self.header_block_open = !header.has(flags::END_HEADERS);
+                }
+            }
+        }
+    }
+}
+
+/// The `+1` a native frame holds on the parser while it runs code that can free it (an inbound
+/// dispatch, a write that re-enters JS). Live guards are counted in
+/// `H2FrameParser::native_keepalives` so `finalize` can release the ones whose frame will never
+/// return — see `release_refs_stranded_by_exit`.
+struct Keepalive(RefPtr<H2FrameParser>);
+
+impl Drop for Keepalive {
+    fn drop(&mut self) {
+        let live = &self.0.native_keepalives;
+        debug_assert!(live.get() > 0);
+        live.set(live.get() - 1);
+    }
 }
 
 // R-2 (host-fn re-entrancy): every JS-exposed method takes `&self`; per-field
-// interior mutability via `Cell` (Copy) / `JsCell` (non-Copy). The codegen
-// shim still emits `this: &mut H2FrameParser` until Phase 1 lands —
-// `&mut T` auto-derefs to `&T` so the impls below compile against either.
-#[bun_jsc::JsClass]
+// interior mutability via `Cell` (Copy) / `JsCell` (non-Copy).
 #[derive(bun_ptr::RefCounted)]
-#[ref_count(destroy = Self::deinit_raw)]
-pub struct H2FrameParser {
-    strong_this: JsCell<JsRef>,
+#[ref_count(destroy = Self::release)]
+pub(crate) struct H2FrameParser {
+    /// A session is closed from script (`detach_from_js`, when its socket closes). The script of a
+    /// `Bun.ModuleGraph` that was disposed is told nothing, so the graph's context closes it.
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
+    pub(crate) strong_this: JsCell<JsRef>,
     global_this: GlobalRef, // JSC_BORROW — read-only after construction
     // allocator field dropped — global mimalloc
-    handlers: JsCell<Handlers>,
-    native_socket: Cell<BunSocket>,
-    local_settings: Cell<FullSettingsPayload>,
-    // only available after receiving settings or ACK
-    remote_settings: Cell<Option<FullSettingsPayload>>,
-    // current frame being read
-    current_frame: Cell<Option<FrameHeader>>,
-    // remaining bytes to read for the current frame
-    remaining_length: Cell<i32>,
-    // buffer if more data is needed for the current frame
-    read_buffer: JsCell<MutableString>,
+    handlers: Handlers,
+    native_socket: NativeSocket,
+    /// Bitmask (SETTING_BIT_*) of standard SETTINGS explicitly provided by JS. node only
+    /// serializes explicitly submitted settings — defaults are never put on the wire, so the
+    /// initial SETTINGS frame for default options is empty.
+    explicit_settings: Cell<u8>,
+    /// Custom (non-standard id) settings provided by JS, accumulated across every settings()
+    /// call. Reported on localSettings.customSettings (node's Http2Settings::Update reads the
+    /// session-level custom_settings_state, which is cumulative).
+    custom_settings: JsCell<Vec<(u16, u32)>>,
+    /// Custom settings carried by the most recent settings() call only. Node's
+    /// updateSettingsBuffer resets numCustomSettings per call, so the wire SETTINGS frame must
+    /// carry only this submission's keys.
+    wire_custom_settings: JsCell<Vec<(u16, u32)>>,
+    /// Setting ids from the remoteCustomSettings option: received SETTINGS entries with these
+    /// (non-standard) ids are exposed on remoteSettings.customSettings.
+    remote_custom_settings_filter: JsCell<Vec<u16>>,
+    /// Captured (id, value) pairs for the ids in remote_custom_settings_filter.
+    remote_custom_settings: JsCell<Vec<(u16, u32)>>,
 
     // local Window limits the download of data
     // current window size for the connection
     window_size: Cell<u64>,
-    // used window size for the connection
-    used_window_size: Cell<u64>,
 
-    // remote Window limits the upload of data
-    // remote window size for the connection
-    remote_window_size: Cell<u64>,
-    // remote used window size for the connection
-    remote_used_window_size: Cell<u64>,
-
-    max_header_list_pairs: Cell<u32>,
     max_rejected_streams: Cell<u32>,
-    max_outstanding_settings: Cell<u32>,
-    outstanding_settings: Cell<u32>,
     rejected_streams: Cell<u32>,
-    max_session_memory: Cell<u32>, // this limit is in MB
-    queued_data_size: Cell<u64>,   // this is in bytes
+    queued_data_size: Cell<u64>, // this is in bytes
     max_outstanding_pings: Cell<u64>,
     out_standing_pings: Cell<u64>,
     max_send_header_block_length: Cell<u32>,
-    last_stream_id: Cell<u32>,
-    // Stream id whose header block is awaiting CONTINUATION frames
-    // (RFC 9113 §4.3); 0 when none.
-    expecting_continuation: Cell<u32>,
-    is_server: Cell<bool>,
-    preface_received_len: Cell<u8>,
+    /// node strictSingleValueFields session option (default true): when false, duplicate
+    /// single-value headers and array values for them are encoded as-is instead of rejected.
+    strict_single_value_fields: Cell<bool>,
+    /// A frame callback left an exception pending in this batch (`Sink::should_stop`).
+    left_exception: Cell<bool>,
     // we buffer requests until we get the first settings ACK
     write_buffer: JsCell<Vec<u8>>,
     write_buffer_offset: Cell<usize>,
+    /// True while flush_stream_queue() is on the stack.
+    flushing_stream_queue: Cell<bool>,
     // TODO: this will be removed when I re-add header and data priorization
     outbound_queue_size: Cell<usize>,
 
-    streams: JsCell<BunHashMap<u32, *mut Stream>>,
-
-    hpack: JsCell<Option<lshpack::HpackHandle>>,
-
     has_nonnative_backpressure: Cell<bool>,
+    /// The JS-backed socket's `write()` returned false, so it gets nothing more until its 'drain'.
+    js_socket_is_full: Cell<bool>,
+    /// True while flush() has bytes out in an onWrite dispatch to a JS-backed socket.
+    js_socket_flushing: Cell<bool>,
+    /// A native write returned a terminal result (socket closed, shut down, or the kernel
+    /// rejected the send). Latched once; the deferred tick closes the transport.
+    transport_write_fatal: Cell<bool>,
+    draining: Cell<Draining>,
+    /// An outbound header block the HPACK encoder could not emit. Latched once; the deferred
+    /// tick reports it, because it is detected inside a user submit call.
+    pending_header_compression_error: Cell<bool>,
+    /// Where the bytes emitted through `write()` over a JS-backed transport stand relative to
+    /// frame and header-block boundaries.
+    tx_tracker: Cell<TxFrameTracker>,
     ref_count: bun_ptr::RefCount<Self>, // intrusive — bun.ptr.RefCount(@This(), "ref_count", deinit, .{})
+    /// Number of live `Keepalive` guards: the `+1`s held by native frames currently on the stack.
+    /// Read only by `release_refs_stranded_by_exit()`.
+    native_keepalives: Cell<u32>,
 
-    auto_flusher: JsCell<AutoFlusher>,
-    padding_strategy: Cell<PaddingStrategy>,
+    /// Held while the deferred flush is registered.
+    auto_flush_ref: JsCell<Option<RefPtr<Self>>>,
+
+    engine: Connection,
+    /// Frames written, for the perf_hooks session entry.
+    frames_sent: Cell<u64>,
+    /// Unconsumed inbound tail (the engine holds no reassembly buffer — design B): bytes after the
+    /// last complete frame are kept here and prepended to the next read().
+    inbound_tail: JsCell<Vec<u8>>,
+    /// Read cursor into `inbound_tail` while a batch has its remainder parked there, otherwise 0.
+    inbound_tail_pos: Cell<usize>,
+    /// `DeferredTaskQueue::passes` at the last `hold_answers_until_caller_returns`.
+    asked_in_pass: Cell<Option<u32>>,
+    /// `inbound_tail` has bytes that wait for `read_held_input`, whose task is queued.
+    holds_input: Cell<bool>,
+    held_input_read_in_drain: Cell<u64>,
+    /// `engine.receive()` is on the stack, so events go to `deferred`.
+    receiving: Cell<bool>,
+    deferred: JsCell<VecDeque<Deferred>>,
+    /// Promised stream id whose PUSH_PROMISE header block is being delivered by the engine (its
+    /// on_headers_complete dispatches onStreamPush instead of onStreamHeaders).
+    pending_push: Cell<u32>,
+    /// In-progress decoded header array + sensitive-name array, accumulated across on_header.
+    /// Packed name/value bytes of the header block being decoded (reused per block).
+    hdr_block: JsCell<Vec<u8>>,
+    /// Per-field metadata for `hdr_block`: [nameLen | (sensitive << 31), valueLen].
+    hdr_meta: JsCell<Vec<u32>>,
 }
 
 impl H2FrameParser {
-    /// `RefCounted` destructor thunk: `deinit` takes `&self`, not `*mut Self`.
-    ///
-    /// Safe fn: only reachable via the `#[ref_count(destroy = …)]` derive,
-    /// whose generated trait `destroy` upholds the sole-owner contract
-    /// (refcount hit zero; `this` is the sole owner of the `heap::alloc`
-    /// allocation). `deinit` frees `this` via `heap::take`.
-    #[inline]
-    fn deinit_raw(this: *mut Self) {
-        // SAFETY: refcount hit zero; sole owner.
-        unsafe { (*this).deinit() };
+    /// `RefCounted` destructor (and the constructor's error path): drop in
+    /// place, then return the slot to the pool (or free the Box).
+    fn release(this: *mut Self) {
+        if ENABLE_ALLOCATOR_POOL {
+            POOL.with_borrow_mut(|pool| {
+                // SAFETY: `this` is a live, fully-initialised allocation we exclusively
+                // own; `put` drops it in place and recycles the storage.
+                unsafe {
+                    pool.as_mut()
+                        .expect("H2FrameParser released before constructor initialised pool")
+                        .put(this)
+                }
+            });
+        } else {
+            // SAFETY: `this` was `heap::alloc`'d in `constructor`.
+            unsafe { bun_core::heap::destroy(this) };
+        }
     }
 
     /// Safe accessor for the JSC_BORROW global.
@@ -1373,798 +696,250 @@ impl H2FrameParser {
         std::ptr::from_ref::<Self>(self).cast_mut()
     }
 
-    pub(crate) fn ref_(&self) {
-        // SAFETY: `self` is live; `RefCount::ref_` only reads/writes the
-        // embedded `ref_count` Cell (interior-mutable), so `&self`→`*mut`
-        // is sound for that single field access.
-        unsafe { bun_ptr::RefCount::<Self>::ref_(self.as_ctx_ptr()) };
+    /// Hold a `+1` for the extent of a native frame that can re-enter JS (and therefore free the
+    /// parser). Counted, so `finalize` can release it if `process.exit()` strands the frame.
+    fn keepalive(&self) -> Keepalive {
+        self.native_keepalives.set(self.native_keepalives.get() + 1);
+        Keepalive(self.ref_guard())
     }
-    // R-2: `&self` — `RefCount` is `Cell`-backed and every other field is
-    // `Cell`/`JsCell`, so `destructor()` (→ `deinit()`) writes only through
-    // `UnsafeCell`-derived pointers; the `*mut` cast is signature-only.
-    pub(crate) fn deref(&self) {
-        // SAFETY: `self` is live; `deref` decrements the intrusive count and,
-        // on zero, calls `destructor(this)` which frees via `heap::take`.
-        // The caller must not touch `self` after this returns when count was 1.
-        unsafe { bun_ptr::RefCount::<Self>::deref(self.as_ctx_ptr()) };
-    }
-}
 
-/// The streams hashmap may mutate when growing we use this when we need to make sure its safe to iterate over it
-///
-/// Zig walks the raw bucket array by index so a rehash mid-loop can't
-/// invalidate the iterator. `bun_collections::HashMap` is backed by
-/// `std::collections::HashMap`, which exposes no bucket index and randomises
-/// iteration order on every mutation, so the bucket trick can't be ported
-/// faithfully. Instead we snapshot the stream IDs at `init` and re-look-up
-/// each one on demand: streams removed mid-loop are skipped, streams added
-/// mid-loop are not visited, and nothing is yielded twice. That's the
-/// guarantee the call sites actually rely on (flush / emit-to-all / detach).
-pub(crate) struct StreamResumableIterator {
-    // PORT NOTE: Zig's `parser: *H2FrameParser` freely aliases. R-2: `streams`
-    // is now `JsCell`-backed, so a shared backref suffices and the in-loop
-    // body can keep its own `&H2FrameParser` without provenance gymnastics.
-    // `ParentRef` encapsulates the back-pointer invariant (parser outlives the
-    // iterator — every call site constructs the iterator from a live `&Self`
-    // and drains it in the same scope) so `next()` derefs through safe `Deref`.
-    parser: bun_ptr::ParentRef<H2FrameParser>,
-    ids: Vec<u32>,
-    index: usize,
-}
-impl StreamResumableIterator {
-    pub(crate) fn init(parser: &H2FrameParser) -> Self {
-        let ids = parser.streams.get().keys().copied().collect();
-        Self {
-            parser: bun_ptr::ParentRef::new(parser),
-            ids,
-            index: 0,
-        }
-    }
-    pub(crate) fn next(&mut self) -> Option<*mut Stream> {
-        // R-2: `streams` is `JsCell`-backed (UnsafeCell), so the shared backref
-        // read here coexists soundly with the loop body's own `&self` accesses.
-        let streams = self.parser.streams.get();
-        while let Some(&id) = self.ids.get(self.index) {
-            self.index += 1;
-            if let Some(&stream) = streams.get(&id) {
-                return Some(stream);
-            }
-        }
-        None
+    /// Hold a ref on `self` for the guard's lifetime (across re-entrant calls).
+    #[inline]
+    pub(crate) fn ref_guard(&self) -> RefPtr<Self> {
+        // SAFETY: `self` is the live heap allocation.
+        unsafe { RefPtr::init_ref(self.as_ctx_ptr()) }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum FlushState {
+enum FlushState {
     NoAction,
     Flushed,
     Backpressure,
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StreamState {
-    IDLE = 1,
-    OPEN = 2,
-    HALF_CLOSED_LOCAL = 5,
-    HALF_CLOSED_REMOTE = 6,
-    CLOSED = 7,
-}
-
-pub struct Stream {
-    id: u32,
-    state: StreamState,
-    js_context: StrongOptional, // jsc.Strong.Optional
-    wait_for_trailers: bool,
-    end_after_headers: bool,
-    is_waiting_more_headers: bool,
-    header_block_size: usize,
-    header_block_count: usize,
-    // Header block fragments buffered across HEADERS + CONTINUATION until
-    // END_HEADERS arrives (RFC 9113 §4.3); capped at `max_header_list_size`.
-    pending_header_block: Vec<u8>,
-    // Flags from the HEADERS frame that started `pending_header_block`;
-    // CONTINUATION frames only carry END_HEADERS.
-    pending_header_flags: u8,
-    padding: Option<u8>,
-    padding_strategy: PaddingStrategy,
-    rst_code: u32,
-    stream_dependency: u32,
-    exclusive: bool,
-    weight: u16,
-    // current window size for the stream
-    window_size: u64,
-    // used window size for the stream
-    used_window_size: u64,
-    // remote window size for the stream
-    remote_window_size: u64,
-    // remote used window size for the stream
-    remote_used_window_size: u64,
-    signal: Option<Box<SignalRef>>,
-
-    // when we have backpressure we queue the data e round robin the Streams
-    data_frame_queue: PendingQueue,
-}
-
-pub(crate) struct SignalRef {
-    // LIFETIMES.tsv: SHARED — AbortSignal is intrusively refcounted across FFI/codegen.
-    // `AbortSignal` is an opaque C++ type whose ref/unref go through
-    // `WebCore__AbortSignal__ref/unref`; it does not (and cannot) implement
-    // `bun_ptr::RefCounted`, so balance refs by hand in `attach_signal` / `Drop`
-    // (mirrors Zig `*AbortSignal`). `BackRef` captures the backref invariant
-    // (signal is `ref_()`'d in `attach_signal` and outlives this struct until
-    // `Drop` calls `detach()`/`unref()`), so reads go through safe `Deref`.
-    // TODO(port): wrap in a dedicated smart-pointer once AbortSignal grows one.
-    signal: bun_ptr::BackRef<AbortSignal>,
-    // LIFETIMES.tsv: SHARED — H2FrameParser carries an intrusive RefCount and is
-    // recovered via `from_field_ptr!` from the auto-flusher. It uses a hand-rolled
-    // `Cell<u32>` ref count (not `bun_ptr::RefCount<Self>`), so `IntrusiveRc`'s
-    // `RefCounted` bound is unsatisfiable. `ParentRef` captures the backref
-    // invariant (parser is `ref_()`'d in `attach_signal` and outlives the
-    // `SignalRef` until `Drop` calls `deref()`), so reads go through safe
-    // `Deref`; the explicit `ref_()/deref()` balancing stays (mirrors Zig
-    // `*H2FrameParser`).
-    parser: bun_ptr::ParentRef<H2FrameParser>,
-    stream_id: u32,
-}
-
-impl SignalRef {
-    pub(crate) fn is_aborted(&self) -> bool {
-        // BackRef invariant: signal kept alive via .ref_() in attach_signal.
-        self.signal.aborted()
+impl H2FrameParser {
+    /// Takes a DATA frame's payload out of both send windows (RFC 9113 §6.9.1).
+    fn consume_send_windows(&self, stream: &Stream, payload_size: usize) {
+        update(&stream.send_window, |w| w.consume(payload_size));
+        update(&self.engine.send_window, |w| w.consume(payload_size));
     }
 
-    pub(crate) fn abort_listener(this: &mut SignalRef, reason: JSValue) {
-        bun_output::scoped_log!(H2FrameParser, "abortListener");
-        reason.ensure_still_alive();
-        // ParentRef backref — ref()'d in `attach_signal`, valid until detach/deinit.
-        // R-2: shared deref — `abort_stream` takes `&self`.
-        let parser = this.parser.get();
-        let Some(stream) = parser.streams.get().get(&this.stream_id).copied() else {
-            return;
-        };
-        // SAFETY: stream is a *mut Stream from self.streams (heap::alloc); valid while the map entry exists
-        let stream = unsafe { &mut *stream };
-        if stream.state != StreamState::CLOSED {
-            let wrapped = Bun__wrapAbortError(&parser.global_this, reason);
-            parser.abort_stream(stream, wrapped);
-        }
-    }
-}
-
-impl Drop for SignalRef {
-    fn drop(&mut self) {
-        // BackRef invariant: `signal` is the C++-refcounted AbortSignal we
-        // ref_()'d in `attach_signal`; valid until this `detach` releases our
-        // listener and unrefs. Copy the `BackRef` out first so the `&mut self`
-        // taken by `from_mut` doesn't overlap the receiver borrow.
-        let signal = self.signal;
-        signal.detach(std::ptr::from_mut(self).cast::<c_void>());
-        // ParentRef backref — parser outlives every SignalRef (ref()'d in
-        // `attach_signal`); release that ref now via the inherent `deref()`.
-        H2FrameParser::deref(self.parser.get());
-        // bun.destroy(this) handled by Box drop
-    }
-}
-
-#[derive(Default)]
-struct PendingQueue {
-    data: Vec<PendingFrame>,
-    front: usize,
-    len: usize,
-}
-
-impl PendingQueue {
-    pub(crate) fn enqueue(&mut self, value: PendingFrame) {
-        self.data.push(value);
-        self.len += 1;
-        bun_output::scoped_log!(H2FrameParser, "PendingQueue.enqueue {}", self.len);
-    }
-
-    pub(crate) fn peek_last(&mut self) -> Option<&mut PendingFrame> {
-        if self.len == 0 {
-            return None;
-        }
-        let last = self.data.len() - 1;
-        Some(&mut self.data[last])
-    }
-
-    pub(crate) fn peek_front(&mut self) -> Option<&mut PendingFrame> {
-        if self.len == 0 {
-            return None;
-        }
-        Some(&mut self.data[self.front])
-    }
-
-    pub(crate) fn dequeue(&mut self) -> Option<PendingFrame> {
-        if self.len == 0 {
-            bun_output::scoped_log!(H2FrameParser, "PendingQueue.dequeue null");
-            return None;
-        }
-        let value = core::mem::take(&mut self.data[self.front]);
-        self.len -= 1;
-        if self.len == 0 {
-            self.front = 0;
-            self.data.clear();
-        } else {
-            self.front += 1;
-        }
-        bun_output::scoped_log!(H2FrameParser, "PendingQueue.dequeue {}", self.len);
-        Some(value)
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
-// PendingQueue::deinit handled by Drop on Vec<PendingFrame>
-
-#[derive(Default)]
-struct PendingFrame {
-    end_stream: bool,         // end_stream flag
-    len: u32,                 // actually payload size
-    offset: u32,              // offset into the buffer (if partial flush due to flow control)
-    buffer: Vec<u8>,          // allocated buffer if len > 0
-    callback: StrongOptional, // JSCallback for done
-}
-
-impl PendingFrame {
-    pub(crate) fn slice(&self) -> &[u8] {
-        &self.buffer[self.offset as usize..self.len as usize]
-    }
-}
-
-// PendingFrame::deinit handled by Drop (Vec frees, Strong deinits)
-
-impl Stream {
-    pub fn get_padding(&self, frame_len: usize, max_len: usize) -> u8 {
-        match self.padding_strategy {
-            PaddingStrategy::None => 0,
-            PaddingStrategy::Aligned => {
-                let diff = (frame_len + 9) % 8;
-                // already multiple of 8
-                if diff == 0 {
-                    return 0;
-                }
-                let mut padded_len = frame_len + (8 - diff);
-                // limit to maxLen
-                padded_len = padded_len.min(max_len);
-                padded_len.saturating_sub(frame_len).min(255) as u8
-            }
-            PaddingStrategy::Max => max_len.saturating_sub(frame_len).min(255) as u8,
-        }
-    }
-
-    pub fn flush_queue(&mut self, client: &H2FrameParser, written: &mut usize) -> FlushState {
-        if !self.can_send_data() {
-            // empty or cannot send data
+    /// Sends the first queued frame of `stream`, or as much of it as the send windows allow.
+    fn flush_queue(&self, stream: &Stream, written: &mut usize) -> FlushState {
+        if !stream.takes_data() {
             return FlushState::NoAction;
         }
-        // try to flush one frame
-        let Some(front) = self.data_frame_queue.peek_front() else {
+        let Some((is_empty_frame, unsent)) = stream
+            .queue
+            .get()
+            .front()
+            .map(|frame| (frame.buffer.is_empty(), frame.unsent().len()))
+        else {
             return FlushState::NoAction;
         };
-        let frame_len = front.len;
-        let frame_remaining = front.slice().len();
-
-        let mut owned_frame: Option<PendingFrame> = None;
-        let no_backpressure: bool = 'brk: {
-            let mut writer = client.to_writer();
-
-            if frame_len == 0 {
-                // flush a zero payload frame
-                let Some(frame) = self.data_frame_queue.dequeue() else {
-                    return FlushState::NoAction;
-                };
-                let data_header = FrameHeader {
-                    type_: FrameType::HTTP_FRAME_DATA as u8,
-                    flags: if frame.end_stream && !self.wait_for_trailers {
-                        DataFrameFlags::END_STREAM as u8
-                    } else {
-                        0
-                    },
-                    stream_identifier: self.id,
-                    length: 0,
-                };
-                owned_frame = Some(frame);
-                break 'brk data_header.write(&mut writer);
+        let max_size = unsent.min(self.sendable_data_size(stream));
+        if !is_empty_frame && max_size == 0 {
+            // An empty connection window stops every stream, so the caller can stop looking.
+            return if self.engine.send_window.get().available() == 0 {
+                FlushState::Backpressure
             } else {
-                let max_size = frame_remaining
-                    .min(
-                        (self
-                            .remote_window_size
-                            .saturating_sub(self.remote_used_window_size))
-                            as usize,
-                    )
-                    .min(
-                        (client
-                            .remote_window_size
-                            .get()
-                            .saturating_sub(client.remote_used_window_size.get()))
-                            as usize,
-                    )
-                    .min(MAX_PAYLOAD_SIZE_WITHOUT_FRAME);
-                if max_size == 0 {
-                    bun_output::scoped_log!(
-                        H2FrameParser,
-                        "dataFrame flow control limited {} {} {} {} {} {}",
-                        frame_remaining,
-                        self.remote_window_size,
-                        self.remote_used_window_size,
-                        client.remote_window_size.get(),
-                        client.remote_used_window_size.get(),
-                        max_size
-                    );
-                    // we are flow control limited lets return backpressure if is limited in the connection so we short circuit the flush
-                    return if client.remote_window_size.get()
-                        == client.remote_used_window_size.get()
-                    {
-                        FlushState::Backpressure
-                    } else {
-                        FlushState::NoAction
-                    };
-                }
-                if max_size < frame_remaining {
-                    // we need to break the frame into smaller chunks
-                    let Some(frame) = self.data_frame_queue.peek_front() else {
-                        return FlushState::NoAction;
-                    };
-                    let able_to_send = frame.slice()[0..max_size].to_vec();
-                    frame.offset += u32::try_from(max_size).expect("int cast");
-                    client
-                        .queued_data_size
-                        .set(client.queued_data_size.get() - able_to_send.len() as u64);
-                    *written += able_to_send.len();
+                FlushState::NoAction
+            };
+        }
+        if Self::corked() != Some(self.as_ctx_ptr()) {
+            self.cork();
+            return self.flush_queue(stream, written);
+        }
+        self.queued_data_size
+            .set(self.queued_data_size.get() - max_size as u64);
+        *written += max_size;
+        self.consume_send_windows(stream, max_size);
 
-                    let padding = self.get_padding(able_to_send.len(), max_size - 1);
-                    let payload_size = able_to_send.len()
-                        + if padding != 0 {
-                            padding as usize + 1
-                        } else {
-                            0
-                        };
-                    bun_output::scoped_log!(
-                        H2FrameParser,
-                        "padding: {} size: {} max_size: {} payload_size: {}",
-                        padding,
-                        able_to_send.len(),
-                        max_size,
-                        payload_size
-                    );
-                    self.remote_used_window_size += payload_size as u64;
-                    client
-                        .remote_used_window_size
-                        .set(client.remote_used_window_size.get() + payload_size as u64);
-
-                    let mut flags: u8 = 0; // we ignore end_stream for now because we know we have more data to send
-                    if padding != 0 {
-                        flags |= DataFrameFlags::PADDED as u8;
-                    }
-                    let data_header = FrameHeader {
-                        type_: FrameType::HTTP_FRAME_DATA as u8,
-                        flags,
-                        stream_identifier: self.id,
-                        length: u32::try_from(payload_size).expect("int cast"),
-                    };
-                    let _ = data_header.write(&mut writer);
-                    if padding != 0 {
-                        break 'brk SHARED_REQUEST_BUFFER.with_borrow_mut(|buffer| {
-                            // SAFETY: src/dst may overlap — use ptr::copy (memmove)
-                            unsafe {
-                                core::ptr::copy(
-                                    able_to_send.as_ptr(),
-                                    buffer.as_mut_ptr().add(1),
-                                    able_to_send.len(),
-                                );
-                            }
-                            buffer[0] = padding;
-                            buffer[1 + able_to_send.len()..payload_size].fill(0);
-                            writer.write_all(&buffer[0..payload_size]).is_ok()
-                        });
-                    } else {
-                        break 'brk writer.write_all(&able_to_send).is_ok();
-                    }
-                } else {
-                    // flush with some payload
-                    owned_frame = self.data_frame_queue.dequeue();
-                    let Some(frame) = owned_frame.as_ref() else {
-                        return FlushState::NoAction;
-                    };
-                    let frame_slice: &[u8] = frame.slice();
-                    client
-                        .queued_data_size
-                        .set(client.queued_data_size.get() - frame_slice.len() as u64);
-                    *written += frame_slice.len();
-
-                    let padding = self.get_padding(frame_slice.len(), max_size - 1);
-                    let payload_size = frame_slice.len()
-                        + if padding != 0 {
-                            padding as usize + 1
-                        } else {
-                            0
-                        };
-                    bun_output::scoped_log!(
-                        H2FrameParser,
-                        "padding: {} size: {} max_size: {} payload_size: {}",
-                        padding,
-                        frame_slice.len(),
-                        max_size,
-                        payload_size
-                    );
-                    self.remote_used_window_size += payload_size as u64;
-                    client
-                        .remote_used_window_size
-                        .set(client.remote_used_window_size.get() + payload_size as u64);
-                    let mut flags: u8 = if frame.end_stream && !self.wait_for_trailers {
-                        DataFrameFlags::END_STREAM as u8
-                    } else {
-                        0
-                    };
-                    if padding != 0 {
-                        flags |= DataFrameFlags::PADDED as u8;
-                    }
-                    let data_header = FrameHeader {
-                        type_: FrameType::HTTP_FRAME_DATA as u8,
-                        flags,
-                        stream_identifier: self.id,
-                        length: u32::try_from(payload_size).expect("int cast"),
-                    };
-                    let _ = data_header.write(&mut writer);
-                    if padding != 0 {
-                        break 'brk SHARED_REQUEST_BUFFER.with_borrow_mut(|buffer| {
-                            // SAFETY: src/dst may overlap — ptr::copy is memmove; dst capacity covers payload_size
-                            unsafe {
-                                core::ptr::copy(
-                                    frame_slice.as_ptr(),
-                                    buffer.as_mut_ptr().add(1),
-                                    frame_slice.len(),
-                                );
-                            }
-                            buffer[0] = padding;
-                            buffer[1 + frame_slice.len()..payload_size].fill(0);
-                            writer.write_all(&buffer[0..payload_size]).is_ok()
-                        });
-                    } else {
-                        break 'brk writer.write_all(frame_slice).is_ok();
-                    }
-                }
-            }
-        };
-
-        // defer block from Zig (only when the full frame was flushed)
-        if let Some(_frame) = owned_frame {
-            // only call the callback + free the frame if we write to the socket the full frame
-            client
-                .outbound_queue_size
-                .set(client.outbound_queue_size.get() - 1);
-
-            if let Some(callback_value) = _frame.callback.get() {
-                client.dispatch_write_callback(callback_value);
-            }
-            if self.data_frame_queue.is_empty() {
-                if _frame.end_stream {
-                    if self.wait_for_trailers {
-                        client.dispatch(JSH2FrameParser::Gc::onWantTrailers, self.get_identifier());
-                    } else {
-                        let identifier = self.get_identifier();
-                        identifier.ensure_still_alive();
-                        if self.state == StreamState::HALF_CLOSED_REMOTE {
-                            self.state = StreamState::CLOSED;
-                        } else {
-                            self.state = StreamState::HALF_CLOSED_LOCAL;
-                        }
-                        client.dispatch_with_extra(
-                            JSH2FrameParser::Gc::onStreamEnd,
-                            identifier,
-                            JSValue::js_number(self.state as u8 as f64),
-                        );
-                    }
-                }
-            }
-            drop(_frame);
+        if max_size < unsent {
+            // Copied out, because JS under the write can queue more on this stream.
+            let chunk = stream.queue.with_mut(|queue| {
+                let frame = queue.front_mut()?;
+                let chunk = frame.unsent()[..max_size].to_vec();
+                frame.offset += max_size;
+                Some(chunk)
+            });
+            let sent = chunk
+                .is_none_or(|chunk| self.write_frame(FrameType::Data, 0, stream.id, &[&chunk]));
+            return if sent {
+                FlushState::Flushed
+            } else {
+                FlushState::Backpressure
+            };
         }
 
-        if no_backpressure {
+        let Some(frame) = stream.queue.with_mut(VecDeque::pop_front) else {
+            return FlushState::NoAction;
+        };
+        let end_stream = frame.end_stream && !stream.wait_for_trailers.get();
+        // Peers count an empty DATA frame without END_STREAM as a flood, so never send one.
+        let sent = (is_empty_frame && !end_stream)
+            || self.write_frame(
+                FrameType::Data,
+                if end_stream { flags::END_STREAM } else { 0 },
+                stream.id,
+                &[frame.unsent()],
+            );
+        self.outbound_queue_size
+            .set(self.outbound_queue_size.get() - 1);
+        if let Some(callback) = frame.callback.get() {
+            self.dispatch_write_callback(callback);
+        }
+        if frame.end_stream && stream.queue.get().is_empty() {
+            if stream.wait_for_trailers.get() {
+                self.dispatch(js::on_want_trailers_get_cached, stream.context());
+            } else {
+                self.sent_end_stream(stream, false);
+            }
+        }
+        if sent {
             FlushState::Flushed
         } else {
             FlushState::Backpressure
         }
     }
 
-    pub fn queue_frame(
-        &mut self,
-        client: &H2FrameParser,
-        bytes: &[u8],
-        callback: JSValue,
-        end_stream: bool,
-    ) {
-        let global_this = client.global_this;
-
-        // PORT NOTE: `dispatch_write_callback()` below re-enters JS, which can
-        // call back into `H2FrameParser` host-fns (e.g. `writeStream`) that
-        // look this `Stream` up by id from `client.streams` and reach
-        // `queue_frame()` again with a fresh `&mut Stream` aliasing this one.
-        // R-2: `client` is now `&H2FrameParser` (UnsafeCell-backed fields), so
-        // the parser-side noalias miscompile is structurally impossible. The
-        // `Stream`-side `&mut self` alias across re-entry remains; keep the
-        // `black_box` launder on `self`/`last_frame` as defense-in-depth until
-        // `Stream` itself is celled.
-        let this: *mut Self = core::hint::black_box(core::ptr::from_mut(self));
-        // SAFETY: `this` is the live `&mut self` payload; no other `&` to
-        // `*this` exists between here and the dispatch call.
-        if let Some(last_frame_ref) = unsafe { (*this).data_frame_queue.peek_last() } {
-            // Raw, opaque-provenance pointer for post-dispatch accesses.
-            let last_frame: *mut PendingFrame =
-                core::hint::black_box(core::ptr::from_mut(last_frame_ref));
-            // SAFETY: helper for the pre-dispatch accesses below; `last_frame`
-            // is the unique tail slot in `self.data_frame_queue.data`, valid
-            // until the dispatch call (after which we re-`black_box` before
-            // every access — see PORT NOTE above).
-            macro_rules! lf {
-                () => {
-                    // SAFETY: `last_frame` points at the live tail slot of
-                    // `self.data_frame_queue`; provenance is re-laundered via
-                    // `black_box` before each post-dispatch expansion so no
-                    // other `&mut` to the slot is live here (see PORT NOTE).
-                    unsafe { &mut *last_frame }
-                };
+    /// Queues DATA that can't go out now. Writes are merged into full frames. No JS runs until `bytes` is copied.
+    fn queue_data(&self, stream: &Stream, bytes: &[u8], callback: JSValue, end_stream: bool) {
+        let global = self.global_this;
+        let callback = if callback.is_callable() {
+            StrongOptional::create(callback, &global)
+        } else {
+            StrongOptional::empty()
+        };
+        // Top up the last queued frame first.
+        let mut rest = bytes;
+        let mut callback = Some(callback);
+        let superseded = stream.queue.with_mut(|queue| {
+            let last = queue.back_mut()?;
+            if last.buffer.is_empty() && !rest.is_empty() {
+                last.buffer = Vec::with_capacity(MAX_PAYLOAD_SIZE_WITHOUT_FRAME);
             }
-            if bytes.is_empty() {
-                // just merge the end_stream
-                lf!().end_stream = end_stream;
-                // we can only hold 1 callback at a time so we conclude the last one, and keep the last one as pending
-                // this is fine is like a per-stream CORKING in a frame level
-                let old_callback = core::mem::replace(
-                    &mut lf!().callback,
-                    StrongOptional::create(callback, &global_this),
-                );
-                if let Some(old_callback_value) = old_callback.get() {
-                    // Escape `this` so a self-derived address is observable
-                    // across the opaque JS call (belt-and-suspenders; either
-                    // launder alone defeats the caching).
-                    core::hint::black_box(this);
-                    client.dispatch_write_callback(old_callback_value);
-                }
-                drop(old_callback);
+            let room = MAX_PAYLOAD_SIZE_WITHOUT_FRAME - last.buffer.len();
+            let (merged, after) = rest.split_at(rest.len().min(room));
+            last.buffer.extend_from_slice(merged);
+            rest = after;
+            if !rest.is_empty() {
+                return None;
+            }
+            last.end_stream = end_stream;
+            Some(core::mem::replace(&mut last.callback, callback.take()?))
+        });
+        self.queued_data_size
+            .set(self.queued_data_size.get() + bytes.len() as u64);
+        // A frame holds one callback, so the one it had is called now.
+        if let Some(superseded) = superseded {
+            if let Some(superseded) = superseded.get() {
+                self.dispatch_write_callback(superseded);
+            }
+            return;
+        }
+
+        global.vm().deprecated_report_extra_memory(rest.len());
+        loop {
+            let (chunk, after) = rest.split_at(rest.len().min(MAX_PAYLOAD_SIZE_WITHOUT_FRAME));
+            rest = after;
+            let mut buffer = Vec::new();
+            if !chunk.is_empty() {
+                // Room for a full frame, so later writes merge into this one without reallocating.
+                buffer.reserve_exact(MAX_PAYLOAD_SIZE_WITHOUT_FRAME);
+                buffer.extend_from_slice(chunk);
+            }
+            let is_last = rest.is_empty();
+            stream.queue.with_mut(|queue| {
+                queue.push_back(PendingFrame {
+                    end_stream: end_stream && is_last,
+                    offset: 0,
+                    buffer,
+                    callback: callback.take_if(|_| is_last).unwrap_or_default(),
+                })
+            });
+            self.outbound_queue_size
+                .set(self.outbound_queue_size.get() + 1);
+            if is_last {
                 return;
             }
-            if lf!().len == 0 {
-                // we have an empty frame with means we can just use this frame with a new buffer
-                lf!().buffer = vec![0u8; MAX_PAYLOAD_SIZE_WITHOUT_FRAME];
-            }
-            let max_size = MAX_PAYLOAD_SIZE_WITHOUT_FRAME as u32;
-            let remaining = max_size - lf!().len;
-            if remaining > 0 {
-                // ok we can cork frames
-                let consumed_len = (remaining as usize).min(bytes.len());
-                let merge = &bytes[0..consumed_len];
-                let len = lf!().len as usize;
-                lf!().buffer[len..len + consumed_len].copy_from_slice(merge);
-                lf!().len += u32::try_from(consumed_len).expect("int cast");
-                bun_output::scoped_log!(H2FrameParser, "dataFrame merged {}", consumed_len);
+        }
+    }
 
-                client
-                    .queued_data_size
-                    .set(client.queued_data_size.get() + consumed_len as u64);
-                // lets fallthrough if we still have some data
-                let more_data = &bytes[consumed_len..];
-                if more_data.is_empty() {
-                    lf!().end_stream = end_stream;
-                    // we can only hold 1 callback at a time so we conclude the last one, and keep the last one as pending
-                    // this is fine is like a per-stream CORKING in a frame level
-                    let old_callback = core::mem::replace(
-                        &mut lf!().callback,
-                        StrongOptional::create(callback, &global_this),
-                    );
-                    if let Some(old_callback_value) = old_callback.get() {
-                        core::hint::black_box(this);
-                        client.dispatch_write_callback(old_callback_value);
-                    }
-                    drop(old_callback);
-                    return;
-                }
-                // we keep the old callback because the new will be part of another frame
-                // SAFETY: `this` is the live `&mut self`; no borrow of `*this`
-                // is held here (the `last_frame` raw pointer is unused past
-                // this point).
-                return unsafe { (*this).queue_frame(client, more_data, callback, end_stream) };
+    /// Drops the DATA a closed stream still had queued and calls the write callbacks.
+    fn drop_queued_data(&self, stream: &Stream) {
+        // A write callback can destroy the session and drop the socket's ref on this parser.
+        let _keepalive = self.keepalive();
+        for frame in stream.queue.take() {
+            self.queued_data_size
+                .set(self.queued_data_size.get() - frame.unsent().len() as u64);
+            self.outbound_queue_size
+                .set(self.outbound_queue_size.get() - 1);
+            if let Some(callback) = frame.callback.get() {
+                self.dispatch_write_callback(callback);
             }
         }
-        bun_output::scoped_log!(
-            H2FrameParser,
-            "{} queued {} {}",
-            if client.is_server.get() {
-                "server"
-            } else {
-                "client"
-            },
-            bytes.len(),
-            end_stream
-        );
+    }
 
-        let mut frame = PendingFrame {
-            end_stream,
-            len: u32::try_from(bytes.len()).expect("int cast"),
-            offset: 0,
-            // we need to clone this data to send it later
-            buffer: if bytes.is_empty() {
-                Vec::new()
-            } else {
-                vec![0u8; MAX_PAYLOAD_SIZE_WITHOUT_FRAME]
-            },
-            callback: if callback.is_callable() {
-                StrongOptional::create(callback, &global_this)
-            } else {
-                StrongOptional::empty()
-            },
-        };
-        if !bytes.is_empty() {
-            frame.buffer[0..bytes.len()].copy_from_slice(bytes);
-            global_this.vm().deprecated_report_extra_memory(bytes.len());
+    /// We sent END_STREAM. Tells JS the state the stream is in now and returns it. `quiet` skips that for half-closed (local).
+    fn sent_end_stream(&self, stream: &Stream, quiet: bool) -> State {
+        let context = stream.context();
+        context.ensure_still_alive();
+        let _ = self
+            .engine
+            .streams
+            .apply(stream, StreamEvent::SendEndStream);
+        let state = stream.state();
+        if state == State::Closed {
+            stream.close_delivered.set(true);
+            self.drop_queued_data(stream);
         }
-        bun_output::scoped_log!(H2FrameParser, "dataFrame enqueued {}", frame.len);
-        self.data_frame_queue.enqueue(frame);
-        client
-            .outbound_queue_size
-            .set(client.outbound_queue_size.get() + 1);
-        client
-            .queued_data_size
-            .set(client.queued_data_size.get() + bytes.len() as u64);
-    }
-
-    pub fn init(
-        stream_identifier: u32,
-        initial_window_size: u32,
-        remote_window_size: u32,
-        padding_strategy: PaddingStrategy,
-    ) -> Stream {
-        Stream {
-            id: stream_identifier,
-            state: StreamState::OPEN,
-            js_context: StrongOptional::empty(),
-            wait_for_trailers: false,
-            end_after_headers: false,
-            is_waiting_more_headers: false,
-            header_block_size: 0,
-            header_block_count: 0,
-            pending_header_block: Vec::new(),
-            pending_header_flags: 0,
-            padding: None,
-            padding_strategy,
-            rst_code: 0,
-            stream_dependency: 0,
-            exclusive: false,
-            weight: 36,
-            window_size: initial_window_size as u64,
-            used_window_size: 0,
-            remote_window_size: remote_window_size as u64,
-            remote_used_window_size: 0,
-            signal: None,
-            data_frame_queue: PendingQueue::default(),
+        if !(quiet && state == State::HalfClosedLocal) {
+            self.dispatch_with_extra(
+                js::on_stream_end_get_cached,
+                context,
+                JSValue::js_number(state as u8 as f64),
+            );
         }
+        state
     }
+}
 
-    /// Returns true if the stream can still receive data from the remote peer.
-    /// Per RFC 7540 Section 5.1:
-    /// - OPEN: both endpoints can send and receive
-    /// - HALF_CLOSED_LOCAL: local sent END_STREAM, but can still receive from remote
-    /// - HALF_CLOSED_REMOTE: remote sent END_STREAM, no more data to receive
-    /// - CLOSED: stream is finished
-    pub fn can_receive_data(&self) -> bool {
-        matches!(
-            self.state,
-            StreamState::IDLE | StreamState::OPEN | StreamState::HALF_CLOSED_LOCAL
-        )
-    }
+/// The per-VM header scratch, held for one outbound header call and put back on drop.
+struct HeaderScratch<'a> {
+    global: &'a JSGlobalObject,
+    scratch: H2HeaderScratch,
+}
 
-    pub fn can_send_data(&self) -> bool {
-        matches!(
-            self.state,
-            StreamState::IDLE | StreamState::OPEN | StreamState::HALF_CLOSED_REMOTE
-        )
-    }
-
-    pub fn set_context(&mut self, value: JSValue, global_object: &JSGlobalObject) {
-        let old = core::mem::replace(
-            &mut self.js_context,
-            StrongOptional::create(value, global_object),
-        );
-        drop(old);
-    }
-
-    pub fn get_identifier(&self) -> JSValue {
-        self.js_context
-            .get()
-            .unwrap_or_else(|| JSValue::js_number(self.id as f64))
-    }
-
-    pub fn attach_signal(&mut self, parser: &H2FrameParser, signal: &mut AbortSignal) {
-        // `ref_()` bumps the C++ intrusive refcount and returns the same live
-        // `self` pointer with FFI (wildcard) provenance — store *that* in the
-        // `BackRef` so its validity is tied to the refcount, not to the
-        // borrowed `&mut AbortSignal` parameter's lifetime.
-        let refed = core::ptr::NonNull::new(signal.ref_()).expect("AbortSignal::ref_");
-        // we need a stable pointer to know what signal points to what stream_id + parser
-        let mut signal_ref = Box::new(SignalRef {
-            signal: bun_ptr::BackRef::from(refed),
-            parser: bun_ptr::ParentRef::new(parser),
-            stream_id: self.id,
-        });
-        // `signal_ref` is heap-allocated and outlives the listener registration
-        // (cleared via `detach` in `Drop for SignalRef`).
-        signal.listen(&raw mut *signal_ref);
-        // TODO: We should not need this ref counting here, since Parser owns Stream
-        parser.ref_();
-        self.signal = Some(signal_ref);
-    }
-
-    pub fn detach_context(&mut self) {
-        self.js_context.deinit();
-    }
-
-    fn clean_queue<const FINALIZING: bool>(&mut self, client: &H2FrameParser) {
-        bun_output::scoped_log!(
-            H2FrameParser,
-            "cleanQueue len: {} front: {} outboundQueueSize: {}",
-            self.data_frame_queue.len,
-            self.data_frame_queue.front,
-            client.outbound_queue_size.get()
-        );
-
-        let mut queue = core::mem::take(&mut self.data_frame_queue);
-        while let Some(item) = queue.dequeue() {
-            let frame = item;
-            let len = frame.slice().len();
-            bun_output::scoped_log!(H2FrameParser, "dataFrame dropped {}", len);
-            client
-                .queued_data_size
-                .set(client.queued_data_size.get() - len as u64);
-            if !FINALIZING {
-                if let Some(callback_value) = frame.callback.get() {
-                    client.dispatch_write_callback(callback_value);
-                }
-            }
-            drop(frame);
-            client
-                .outbound_queue_size
-                .set(client.outbound_queue_size.get() - 1);
-        }
-        // queue dropped here
-    }
-
-    /// this can be called multiple times
-    pub fn free_resources<const FINALIZING: bool>(&mut self, client: &H2FrameParser) {
-        self.detach_context();
-        self.clean_queue::<FINALIZING>(client);
-        if let Some(signal) = self.signal.take() {
-            drop(signal);
-        }
-        // unsafe to ask GC to run if we are already inside GC
-        if !FINALIZING {
-            VirtualMachine::get().event_loop_mut().process_gc_timer();
+impl<'a> HeaderScratch<'a> {
+    fn take(global: &'a JSGlobalObject) -> Self {
+        Self {
+            global,
+            scratch: global.bun_vm().rare_data().take_h2_header_scratch(),
         }
     }
 }
 
-// Route AbortSignal callbacks through the Rust trait — the Zig spec passes a
-// fn pointer; `bun_jsc::abort_signal::listen` instead expects `*mut C: AbortListener`.
-impl AbortListener for SignalRef {
-    fn on_abort(&mut self, reason: JSValue) {
-        SignalRef::abort_listener(self, reason);
+impl Drop for HeaderScratch<'_> {
+    fn drop(&mut self) {
+        self.global
+            .bun_vm()
+            .rare_data()
+            .put_back_h2_header_scratch(core::mem::take(&mut self.scratch));
     }
 }
 
-type HeaderValue = lshpack::DecodeResult;
+impl core::ops::Deref for HeaderScratch<'_> {
+    type Target = H2HeaderScratch;
+    fn deref(&self) -> &H2HeaderScratch {
+        &self.scratch
+    }
+}
 
-// PORT NOTE: `lshpack::HpackError` does not yet impl `From` for `bun_core::Error`
-// (see TODO in lshpack.rs). Map variants 1:1 to interned error names so Zig
-// callers that match on `error.UnableToDecode` etc. keep their semantics.
-fn hpack_error_to_core(e: &lshpack::HpackError) -> bun_core::Error {
-    match e {
-        lshpack::HpackError::UnableToDecode => bun_core::err!("UnableToDecode"),
-        lshpack::HpackError::EmptyHeaderName => bun_core::err!("EmptyHeaderName"),
-        lshpack::HpackError::UnableToEncode => bun_core::err!("UnableToEncode"),
+impl core::ops::DerefMut for HeaderScratch<'_> {
+    fn deref_mut(&mut self) -> &mut H2HeaderScratch {
+        &mut self.scratch
     }
 }
 
@@ -2173,329 +948,154 @@ fn hpack_error_to_core(e: &lshpack::HpackError) -> bun_core::Error {
 // ──────────────────────────────────────────────────────────────────────────
 
 impl H2FrameParser {
-    /// Encodes a single header into the ArrayList, growing if needed.
-    /// Returns the number of bytes written, or error on failure.
-    ///
-    /// Capacity estimation: name.len + value.len + HPACK_ENTRY_OVERHEAD
-    fn encode_header_into_list(
-        &self,
-        encoded_headers: &mut Vec<u8>,
-        name: &[u8],
-        value: &[u8],
-        never_index: bool,
-    ) -> Result<usize, bun_core::Error> {
-        // TODO(port): narrow error set
-        let old_len = encoded_headers.len();
-        let required = old_len + name.len() + value.len() + HPACK_ENTRY_OVERHEAD;
-        // PORT NOTE: Zig wrote into `allocatedSlice()` past `.len` then bumped `.len` on
-        // success. In Rust, materializing `&mut [u8]` over uninitialized capacity is UB and
-        // hpack.encode() needs `&mut [u8]` (not `&mut [MaybeUninit<u8>]`), so zero-extend to
-        // `required` first. On both Ok and Err we truncate so `len` never exposes scratch
-        // bytes — the `?` early-return / corrupted-len hazard from the original port is gone.
-        encoded_headers.resize(required, 0);
-        match self.encode(
-            encoded_headers.as_mut_slice(),
-            old_len,
-            name,
-            value,
-            never_index,
-        ) {
-            Ok(bytes_written) => {
-                encoded_headers.truncate(old_len + bytes_written);
-                Ok(bytes_written)
-            }
-            Err(e) => {
-                encoded_headers.truncate(old_len);
-                Err(e)
-            }
-        }
+    /// nghttp2 counts the priority bytes of every HEADERS frame: https://github.com/nodejs/node/blob/v26.3.0/deps/nghttp2/lib/nghttp2_session.c#L2095-L2101
+    fn is_over_send_limit(&self, block: &HeaderFields) -> bool {
+        const PRIORITY_SPEC_LEN: usize = 5;
+        block.deflate_bound() + PRIORITY_SPEC_LEN > self.max_send_header_block_length.get() as usize
     }
 
-    pub(crate) fn decode(&self, src_buffer: &[u8]) -> Result<HeaderValue, bun_core::Error> {
-        self.hpack.with_mut(|hpack| {
-            if let Some(hpack) = hpack.as_mut() {
-                return hpack
-                    .decode(src_buffer)
-                    .map_err(|e| hpack_error_to_core(&e));
-            }
-            Err(bun_core::err!("UnableToDecode"))
-        })
-    }
-
-    pub(crate) fn encode(
-        &self,
-        dst_buffer: &mut [u8],
-        dst_offset: usize,
-        name: &[u8],
-        value: &[u8],
-        never_index: bool,
-    ) -> Result<usize, bun_core::Error> {
-        self.hpack.with_mut(|hpack| {
-            if let Some(hpack) = hpack.as_mut() {
-                // lets make sure the name is lowercase
-                return hpack
-                    .encode(name, value, never_index, dst_buffer, dst_offset)
-                    .map_err(|e| hpack_error_to_core(&e));
-            }
-            Err(bun_core::err!("UnableToEncode"))
-        })
-    }
-
-    /// Calculate the new window size for the connection and the stream
-    /// https://datatracker.ietf.org/doc/html/rfc7540#section-6.9.1
-    fn adjust_window_size(&self, stream: Option<&mut Stream>, payload_size: u32) {
-        self.used_window_size.set(
-            self.used_window_size
-                .get()
-                .saturating_add(payload_size as u64),
-        );
-        bun_output::scoped_log!(
-            H2FrameParser,
-            "adjustWindowSize {} {} {} {}",
-            self.used_window_size.get(),
-            self.window_size.get(),
-            self.is_server.get(),
-            payload_size
-        );
-        if self.used_window_size.get() > self.window_size.get() {
-            // we are receiving more data than we are allowed to
-            self.send_go_away(
-                0,
-                ErrorCode::FLOW_CONTROL_ERROR,
-                b"Window size overflow",
-                self.last_stream_id.get(),
-                true,
-            );
-            self.used_window_size
-                .set(self.used_window_size.get() - payload_size as u64);
-        }
-
-        if let Some(s) = stream {
-            s.used_window_size += payload_size as u64;
-            if s.used_window_size > s.window_size {
-                // we are receiving more data than we are allowed to
-                self.send_go_away(
-                    s.id,
-                    ErrorCode::FLOW_CONTROL_ERROR,
-                    b"Window size overflow",
-                    self.last_stream_id.get(),
-                    true,
-                );
-                s.used_window_size -= payload_size as u64;
-            }
-        }
-    }
-
-    fn increment_window_size_if_needed(&self) {
-        // PORT NOTE: reshaped for borrowck — collect actions then apply
-        let mut updates: Vec<(u32, u64)> = Vec::new();
-        for (_, item) in self.streams.get().iter() {
-            // SAFETY: item is &*mut Stream from streams.iter(); the boxed Stream outlives the iteration
-            let stream = unsafe { &mut **item };
-            bun_output::scoped_log!(
-                H2FrameParser,
-                "incrementWindowSizeIfNeeded stream {} {} {} {}",
-                stream.id,
-                stream.used_window_size,
-                stream.window_size,
-                self.is_server.get()
-            );
-            if stream.used_window_size >= stream.window_size / 2 && stream.used_window_size > 0 {
-                let consumed = stream.used_window_size;
-                stream.used_window_size = 0;
-                bun_output::scoped_log!(
-                    H2FrameParser,
-                    "incrementWindowSizeIfNeeded stream {} {} {}",
-                    stream.id,
-                    stream.window_size,
-                    self.is_server.get()
-                );
-                updates.push((stream.id, consumed));
-            }
-        }
-        for (id, consumed) in updates {
-            self.send_window_update(id, UInt31WithReserved::init(consumed as u32, false));
-        }
-        bun_output::scoped_log!(
-            H2FrameParser,
-            "incrementWindowSizeIfNeeded connection {} {} {}",
-            self.used_window_size.get(),
-            self.window_size.get(),
-            self.is_server.get()
-        );
-        if self.used_window_size.get() >= self.window_size.get() / 2
-            && self.used_window_size.get() > 0
+    /// Encodes `scratch.block` into `scratch.encoded`. Returns false, with the HPACK table unchanged, if a field is too long.
+    fn encode_header_list(&self, scratch: &mut H2HeaderScratch) -> bool {
+        let H2HeaderScratch { block, encoded } = scratch;
+        if block
+            .iter()
+            .any(|(name, value, _)| name.len() + value.len() > bun_hpack::MAX_FIELD_LEN)
         {
-            let consumed = self.used_window_size.get();
-            self.used_window_size.set(0);
-            self.send_window_update(0, UInt31WithReserved::init(consumed as u32, false));
-        }
-    }
-
-    pub(crate) fn set_settings(&self, settings: FullSettingsPayload) -> bool {
-        bun_output::scoped_log!(H2FrameParser, "HTTP_FRAME_SETTINGS ack false");
-
-        if self.outstanding_settings.get() >= self.max_outstanding_settings.get() {
-            self.send_go_away(
-                0,
-                ErrorCode::MAX_PENDING_SETTINGS_ACK,
-                b"Maximum number of pending settings acknowledgements",
-                self.last_stream_id.get(),
-                true,
-            );
             return false;
         }
-
-        let mut buffer = [0u8; FrameHeader::BYTE_SIZE + FullSettingsPayload::BYTE_SIZE];
-        let mut stream = FixedBufferStream::new(&mut buffer);
-        let settings_header = FrameHeader {
-            type_: FrameType::HTTP_FRAME_SETTINGS as u8,
-            flags: 0,
-            stream_identifier: 0,
-            length: FullSettingsPayload::BYTE_SIZE as u32,
-        };
-        let _ = settings_header.write(&mut stream);
-
-        self.outstanding_settings
-            .set(self.outstanding_settings.get() + 1);
-
-        self.local_settings.set(settings);
-        let _ = self.local_settings.get().write(&mut stream);
-        let _ = self.write(&buffer);
+        bun_output::scoped_log!(H2FrameParser, "encode header block: {} fields", block.len());
+        encoded.clear();
+        encoded.reserve(block.deflate_bound());
+        self.engine.encoder.with_mut(|encoder| {
+            let mut out = encoder.block(encoded);
+            for (name, value, never_index) in block.iter() {
+                let indexing = if never_index {
+                    Indexing::Never
+                } else {
+                    Indexing::Allowed
+                };
+                out.field(name, value, indexing);
+            }
+        });
         true
     }
 
-    pub(crate) fn abort_stream(&self, stream: &mut Stream, abort_reason: JSValue) {
-        bun_output::scoped_log!(
-            H2FrameParser,
-            "HTTP_FRAME_RST_STREAM id: {} code: CANCEL",
-            stream.id
-        );
-
-        abort_reason.ensure_still_alive();
-        let mut buffer = [0u8; FrameHeader::BYTE_SIZE + 4];
-        let mut writer_stream = FixedBufferStream::new(&mut buffer);
-
-        let frame = FrameHeader {
-            type_: FrameType::HTTP_FRAME_RST_STREAM as u8,
-            flags: 0,
-            stream_identifier: stream.id,
-            length: 4,
+    /// Serialize the SETTINGS entries that go on the wire: only the standard parameters JS set
+    /// explicitly plus any custom settings (node never serializes defaults — a session created
+    /// with default options sends an empty SETTINGS frame). Returns the payload length.
+    fn write_settings_payload(&self, out: &mut [u8; MAX_SETTINGS_PAYLOAD_SIZE]) -> usize {
+        let s = self.engine.local_settings.get();
+        let mask = self.explicit_settings.get();
+        let mut off = 0usize;
+        let mut put = |out: &mut [u8; MAX_SETTINGS_PAYLOAD_SIZE], id: u16, value: u32| {
+            out[off..off + settings::ENTRY_SIZE].copy_from_slice(&settings::entry(id, value));
+            off += settings::ENTRY_SIZE;
         };
-        let _ = frame.write(&mut writer_stream);
-        let mut value: u32 = ErrorCode::CANCEL.0;
-        stream.rst_code = value;
-        value = value.swap_bytes();
-        let _ = writer_stream.write_all(&value.to_ne_bytes());
-        let old_state = stream.state;
-        stream.state = StreamState::CLOSED;
-        let identifier = stream.get_identifier();
-        identifier.ensure_still_alive();
-        stream.free_resources::<false>(self);
-        self.dispatch_with_2_extra(
-            JSH2FrameParser::Gc::onAborted,
-            identifier,
-            abort_reason,
-            JSValue::js_number(old_state as u8 as f64),
-        );
-        let _ = self.write(&buffer);
+        let standard = [
+            (
+                SETTING_BIT_HEADER_TABLE_SIZE,
+                SettingId::HeaderTableSize,
+                s.header_table_size,
+            ),
+            (
+                SETTING_BIT_ENABLE_PUSH,
+                SettingId::EnablePush,
+                u32::from(s.enable_push),
+            ),
+            (
+                SETTING_BIT_MAX_CONCURRENT_STREAMS,
+                SettingId::MaxConcurrentStreams,
+                s.max_concurrent_streams,
+            ),
+            (
+                SETTING_BIT_INITIAL_WINDOW_SIZE,
+                SettingId::InitialWindowSize,
+                s.initial_window_size,
+            ),
+            (
+                SETTING_BIT_MAX_FRAME_SIZE,
+                SettingId::MaxFrameSize,
+                s.max_frame_size,
+            ),
+            (
+                SETTING_BIT_MAX_HEADER_LIST_SIZE,
+                SettingId::MaxHeaderListSize,
+                s.max_header_list_size,
+            ),
+            (
+                SETTING_BIT_ENABLE_CONNECT_PROTOCOL,
+                SettingId::EnableConnectProtocol,
+                u32::from(s.enable_connect_protocol),
+            ),
+        ];
+        for (bit, id, value) in standard {
+            if mask & bit != 0 {
+                put(out, id as u16, value);
+            }
+        }
+        for (id, value) in self.wire_custom_settings.get().iter() {
+            put(out, *id, *value);
+        }
+        off
     }
 
-    pub(crate) fn end_stream(&self, stream: &mut Stream, rst_code: ErrorCode) {
-        bun_output::scoped_log!(
-            H2FrameParser,
-            "HTTP_FRAME_RST_STREAM id: {} code: {}",
-            stream.id,
-            rst_code.0
-        );
-        if stream.state == StreamState::CLOSED {
+    fn send_settings(&self) {
+        self.cork();
+        let mut payload = [0u8; MAX_SETTINGS_PAYLOAD_SIZE];
+        let payload_len = self.write_settings_payload(&mut payload);
+        self.engine
+            .note_settings_sent(self.explicit_settings.get() & SETTING_BIT_HEADER_TABLE_SIZE != 0);
+        self.write_frame(FrameType::Settings, 0, 0, &[&payload[..payload_len]]);
+    }
+
+    /// Resets a stream that is still open and tells JS. `on_wire` is false if the peer never heard of the stream or the session is over.
+    fn reset_stream(&self, stream: &Stream, rst_code: ErrorCode, on_wire: bool) {
+        if !self.engine.streams.close(stream) {
             return;
         }
-        let mut buffer = [0u8; FrameHeader::BYTE_SIZE + 4];
-        let mut writer_stream = FixedBufferStream::new(&mut buffer);
-
-        let frame = FrameHeader {
-            type_: FrameType::HTTP_FRAME_RST_STREAM as u8,
-            flags: 0,
-            stream_identifier: stream.id,
-            length: 4,
-        };
-        let _ = frame.write(&mut writer_stream);
-        let mut value: u32 = rst_code.0;
-        stream.rst_code = value;
-        value = value.swap_bytes();
-        let _ = writer_stream.write_all(&value.to_ne_bytes());
-
-        stream.state = StreamState::CLOSED;
-        let identifier = stream.get_identifier();
-        identifier.ensure_still_alive();
-        stream.free_resources::<false>(self);
-        if rst_code == ErrorCode::NO_ERROR {
+        stream.reset.set(Some(ResetBy::Us));
+        stream.close_delivered.set(true);
+        let context = stream.context();
+        context.ensure_still_alive();
+        self.drop_queued_data(stream);
+        if on_wire {
+            // Written before the handler runs: it can submit a queued request, whose HEADERS must follow this frame.
+            self.write_frame(
+                FrameType::RstStream,
+                0,
+                stream.id,
+                &[&rst_code.0.to_be_bytes()],
+            );
+        }
+        if on_wire && rst_code == ErrorCode::NO_ERROR {
             self.dispatch_with_extra(
-                JSH2FrameParser::Gc::onStreamEnd,
-                identifier,
-                JSValue::js_number(stream.state as u8 as f64),
+                js::on_stream_end_get_cached,
+                context,
+                JSValue::js_number(State::Closed as u8 as f64),
             );
         } else {
             self.dispatch_with_extra(
-                JSH2FrameParser::Gc::onStreamError,
-                identifier,
+                js::on_stream_error_get_cached,
+                context,
                 JSValue::js_number(rst_code.0 as f64),
             );
         }
-
-        let _ = self.write(&buffer);
     }
 
     pub(crate) fn send_go_away(
         &self,
-        triggering_stream_id: u32,
         rst_code: ErrorCode,
         debug_data: &[u8],
         last_stream_id: u32,
         emit_error: bool,
     ) {
-        bun_output::scoped_log!(
-            H2FrameParser,
-            "HTTP_FRAME_GOAWAY {} code {} debug_data {} emitError {}",
-            triggering_stream_id,
-            rst_code.0,
-            BStr::new(debug_data),
-            emit_error
-        );
-        let mut buffer = [0u8; FrameHeader::BYTE_SIZE + 8];
-        let mut stream = FixedBufferStream::new(&mut buffer);
-
-        // RFC 9113 section 6.8: GOAWAY frames are always sent on stream 0. A
-        // GOAWAY with a non-zero stream identifier is itself a connection
-        // error of type PROTOCOL_ERROR. The stream that triggered the GOAWAY
-        // is only used for logging above; the last processed stream id goes in
-        // the payload below.
-        let frame = FrameHeader {
-            type_: FrameType::HTTP_FRAME_GOAWAY as u8,
-            flags: 0,
-            stream_identifier: 0,
-            length: u32::try_from(8 + debug_data.len()).expect("int cast"),
-        };
-        let _ = frame.write(&mut stream);
-        let last_id = UInt31WithReserved::init(last_stream_id, false);
-        let _ = last_id.write(&mut stream);
-        let mut value: u32 = rst_code.0;
-        value = value.swap_bytes();
-        let _ = stream.write_all(&value.to_ne_bytes());
-
-        let _ = self.write(&buffer);
-        if !debug_data.is_empty() {
-            let _ = self.write(debug_data);
-        }
-        let global = self.handlers.get().global();
-        let chunk = match self.handlers.get().binary_type.to_js(debug_data, &global) {
+        self.engine
+            .write_go_away(self, last_stream_id, rst_code, debug_data);
+        let global = self.global();
+        let chunk = match BinaryType::Buffer.to_js(debug_data, &global) {
             Ok(v) => v,
             Err(err) => {
-                self.dispatch(
-                    JSH2FrameParser::Gc::onError,
-                    self.global().take_exception(err),
-                );
+                self.dispatch(js::on_error_get_cached, self.global().take_exception(err));
                 return;
             }
         };
@@ -2503,15 +1103,15 @@ impl H2FrameParser {
         if emit_error {
             if rst_code != ErrorCode::NO_ERROR {
                 self.dispatch_with_2_extra(
-                    JSH2FrameParser::Gc::onError,
+                    js::on_error_get_cached,
                     JSValue::js_number(rst_code.0 as f64),
-                    JSValue::js_number(self.last_stream_id.get() as f64),
+                    JSValue::js_number(self.engine.last_stream_id.get() as f64),
                     chunk,
                 );
             }
             self.dispatch_with_extra(
-                JSH2FrameParser::Gc::onEnd,
-                JSValue::js_number(self.last_stream_id.get() as f64),
+                js::on_end_get_cached,
+                JSValue::js_number(self.engine.last_stream_id.get() as f64),
                 chunk,
             );
         }
@@ -2526,243 +1126,250 @@ impl H2FrameParser {
             BStr::new(alt)
         );
 
-        let mut buffer = [0u8; FrameHeader::BYTE_SIZE + 2];
-        let mut stream = FixedBufferStream::new(&mut buffer);
-
-        let frame = FrameHeader {
-            type_: FrameType::HTTP_FRAME_ALTSVC as u8,
-            flags: 0,
+        let origin_len = u16::try_from(origin_str.len()).expect("int cast");
+        self.write_frame(
+            FrameType::AltSvc,
+            0,
             stream_identifier,
-            length: u32::try_from(origin_str.len() + alt.len() + 2).expect("int cast"),
-        };
-        let _ = frame.write(&mut stream);
-        let _ = stream.write_all(
-            &u16::try_from(origin_str.len())
-                .expect("int cast")
-                .to_be_bytes(),
+            &[&origin_len.to_be_bytes(), origin_str, alt],
         );
-        let _ = self.write(&buffer);
-        if !origin_str.is_empty() {
-            let _ = self.write(origin_str);
-        }
-        if !alt.is_empty() {
-            let _ = self.write(alt);
-        }
     }
 
-    pub(crate) fn send_ping(&self, ack: bool, payload: &[u8]) {
-        bun_output::scoped_log!(
-            H2FrameParser,
-            "HTTP_FRAME_PING ack {} payload {}",
-            ack,
-            BStr::new(payload)
-        );
-
-        let mut buffer = [0u8; FrameHeader::BYTE_SIZE + 8];
-        let mut stream = FixedBufferStream::new(&mut buffer);
-        if !ack {
-            self.out_standing_pings
-                .set(self.out_standing_pings.get() + 1);
-        }
-        let frame = FrameHeader {
-            type_: FrameType::HTTP_FRAME_PING as u8,
-            flags: if ack { PingFrameFlags::ACK as u8 } else { 0 },
-            stream_identifier: 0,
-            length: 8,
-        };
-        let _ = frame.write(&mut stream);
-        let _ = stream.write_all(payload);
-        let _ = self.write(&buffer);
+    fn send_ping(&self, payload: &[u8]) {
+        self.out_standing_pings
+            .set(self.out_standing_pings.get() + 1);
+        self.write_frame(FrameType::Ping, 0, 0, &[payload]);
     }
 
-    pub(crate) fn send_preface_and_settings(&self) {
-        bun_output::scoped_log!(H2FrameParser, "sendPrefaceAndSettings");
-        // PREFACE + Settings Frame
-        let mut preface_buffer =
-            [0u8; 24 + FrameHeader::BYTE_SIZE + FullSettingsPayload::BYTE_SIZE];
-        let mut preface_stream = FixedBufferStream::new(&mut preface_buffer);
-        let _ = preface_stream.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
-        let settings_header = FrameHeader {
-            type_: FrameType::HTTP_FRAME_SETTINGS as u8,
-            flags: 0,
-            stream_identifier: 0,
-            length: FullSettingsPayload::BYTE_SIZE as u32,
-        };
-        self.outstanding_settings
-            .set(self.outstanding_settings.get() + 1);
-        let _ = settings_header.write(&mut preface_stream);
-        let _ = self.local_settings.get().write(&mut preface_stream);
-        let _ = self.write(&preface_buffer);
-    }
-
-    pub(crate) fn send_settings_ack(&self) {
-        bun_output::scoped_log!(H2FrameParser, "send HTTP_FRAME_SETTINGS ack true");
-        let mut buffer = [0u8; FrameHeader::BYTE_SIZE];
-        let mut stream = FixedBufferStream::new(&mut buffer);
-        let settings_header = FrameHeader {
-            type_: FrameType::HTTP_FRAME_SETTINGS as u8,
-            flags: SettingsFlags::ACK as u8,
-            stream_identifier: 0,
-            length: 0,
-        };
-        let _ = settings_header.write(&mut stream);
-        let _ = self.write(&buffer);
-    }
-
-    pub(crate) fn send_window_update(
-        &self,
-        stream_identifier: u32,
-        window_size: UInt31WithReserved,
-    ) {
-        bun_output::scoped_log!(
-            H2FrameParser,
-            "HTTP_FRAME_WINDOW_UPDATE stream {} size {}",
-            stream_identifier,
-            window_size.uint31()
-        );
-        let mut buffer = [0u8; FrameHeader::BYTE_SIZE + 4];
-        let mut stream = FixedBufferStream::new(&mut buffer);
-        let settings_header = FrameHeader {
-            type_: FrameType::HTTP_FRAME_WINDOW_UPDATE as u8,
-            flags: 0,
-            stream_identifier,
-            length: 4,
-        };
-        let _ = settings_header.write(&mut stream);
-        let _ = window_size.write(&mut stream);
-        let _ = self.write(&buffer);
-    }
-
-    pub(crate) fn dispatch(&self, event: JSH2FrameParser::Gc, value: JSValue) {
-        value.ensure_still_alive();
+    /// Calls `handlers.<event>(ctx, args...)` now.
+    fn deliver(&self, event: GetCached, args: &[JSValue]) {
         let Some(this_value) = self.strong_this.get().try_get() else {
             return;
         };
-        let Some(ctx_value) = JSH2FrameParser::Gc::context.get(this_value) else {
+        let Some(ctx_value) = js::context_get_cached(this_value) else {
             return;
         };
-        let _ = self.handlers.get().call_event_handler(
-            event,
+        let mut argv = [ctx_value; 5];
+        argv[1..=args.len()].copy_from_slice(args);
+        let _ =
+            self.handlers
+                .call_event_handler(event, this_value, ctx_value, &argv[..=args.len()]);
+    }
+
+    /// Delivers an event, or queues it while `receive()` is on the stack.
+    fn dispatch_event(&self, event: GetCached, target: Target, extra: &[JSValue]) {
+        for value in extra {
+            value.ensure_still_alive();
+        }
+        if !self.receiving.get() {
+            let mut args = [JSValue::UNDEFINED; 4];
+            args[0] = match target {
+                Target::Value(value) => value,
+                Target::Stream(stream_id) => self.stream_context(stream_id),
+            };
+            args[0].ensure_still_alive();
+            args[1..=extra.len()].copy_from_slice(extra);
+            return self.deliver(event, &args[..=extra.len()]);
+        }
+        // An empty value failed to materialize. `should_skip_dispatch` would drop the event, and a `Strong` can't hold it.
+        if extra.contains(&JSValue::ZERO)
+            || matches!(target, Target::Value(v) if v == JSValue::ZERO)
+        {
+            return;
+        }
+        let global = self.global();
+        let root = |value: JSValue| {
+            if value.is_cell() {
+                DeferredArg::Cell(Strong::create(value, &global))
+            } else {
+                DeferredArg::Immediate(value)
+            }
+        };
+        let mut args = [const { DeferredArg::Immediate(JSValue::UNDEFINED) }; 4];
+        args[0] = match target {
+            Target::Value(value) => root(value),
+            Target::Stream(stream_id) => DeferredArg::StreamCtx(stream_id),
+        };
+        for (slot, value) in args[1..].iter_mut().zip(extra) {
+            *slot = root(*value);
+        }
+        let argc = 1 + extra.len() as u8;
+        self.deferred
+            .with_mut(|q| q.push_back(Deferred::Event { event, args, argc }));
+    }
+
+    /// Runs the callbacks the last `receive()` queued. A callback can re-enter `receive`, which drains the same queue.
+    fn run_deferred(&self) {
+        while let Some(entry) = self.deferred.with_mut(|q| q.pop_front()) {
+            match entry {
+                Deferred::Event { event, args, argc } => {
+                    let mut values = [JSValue::UNDEFINED; 4];
+                    for (value, arg) in values.iter_mut().zip(&args[..argc as usize]) {
+                        *value = match arg {
+                            DeferredArg::Immediate(v) => *v,
+                            DeferredArg::Cell(strong) => strong.get(),
+                            DeferredArg::StreamCtx(id) => self.stream_context(*id),
+                        };
+                    }
+                    self.deliver(event, &values[..argc as usize]);
+                }
+                Deferred::WriteCallback(callback) => self.dispatch_write_callback(callback.get()),
+                Deferred::StreamEnd(stream) => self.stream_end_now(&stream),
+                Deferred::StreamReset { stream, code } => self.stream_reset_now(&stream, code),
+            }
+        }
+    }
+
+    pub(crate) fn dispatch(&self, event: GetCached, value: JSValue) {
+        self.dispatch_event(event, Target::Value(value), &[]);
+    }
+
+    /// `onWrite(context, bytes, transportClosed)`. The flag is true once the native socket closed.
+    fn call_on_write(&self, bytes: JSValue) -> JSValue {
+        let Some(this_value) = self.strong_this.get().try_get() else {
+            return JSValue::ZERO;
+        };
+        let Some(ctx_value) = js::context_get_cached(this_value) else {
+            return JSValue::ZERO;
+        };
+        bytes.ensure_still_alive();
+        self.handlers.call_event_handler_with_result(
+            js::on_write_get_cached,
             this_value,
-            ctx_value,
-            &[ctx_value, value],
-        );
-    }
-
-    pub(crate) fn call(&self, event: JSH2FrameParser::Gc, value: JSValue) -> JSValue {
-        let Some(this_value) = self.strong_this.get().try_get() else {
-            return JSValue::ZERO;
-        };
-        let Some(ctx_value) = JSH2FrameParser::Gc::context.get(this_value) else {
-            return JSValue::ZERO;
-        };
-        value.ensure_still_alive();
-        self.handlers
-            .get()
-            .call_event_handler_with_result(event, this_value, &[ctx_value, value])
+            &[
+                ctx_value,
+                bytes,
+                JSValue::from(self.native_socket.closed.get()),
+            ],
+        )
     }
 
     pub(crate) fn dispatch_write_callback(&self, callback: JSValue) {
-        let _ = self.handlers.get().call_write_callback(callback, &[]);
+        if self.receiving.get() {
+            if callback.is_callable() {
+                let callback = Strong::create(callback, &self.global());
+                self.deferred
+                    .with_mut(|q| q.push_back(Deferred::WriteCallback(callback)));
+            }
+            return;
+        }
+        let _ = self.handlers.call_write_callback(callback, &[]);
     }
 
-    pub(crate) fn dispatch_with_extra(
-        &self,
-        event: JSH2FrameParser::Gc,
-        value: JSValue,
-        extra: JSValue,
-    ) {
-        let Some(this_value) = self.strong_this.get().try_get() else {
-            return;
-        };
-        let Some(ctx_value) = JSH2FrameParser::Gc::context.get(this_value) else {
-            return;
-        };
-        value.ensure_still_alive();
-        extra.ensure_still_alive();
-        let _ = self.handlers.get().call_event_handler(
-            event,
-            this_value,
-            ctx_value,
-            &[ctx_value, value, extra],
-        );
+    pub(crate) fn dispatch_with_extra(&self, event: GetCached, value: JSValue, extra: JSValue) {
+        self.dispatch_event(event, Target::Value(value), &[extra]);
     }
 
     pub(crate) fn dispatch_with_2_extra(
         &self,
-        event: JSH2FrameParser::Gc,
+        event: GetCached,
         value: JSValue,
         extra: JSValue,
         extra2: JSValue,
     ) {
-        let Some(this_value) = self.strong_this.get().try_get() else {
-            return;
-        };
-        let Some(ctx_value) = JSH2FrameParser::Gc::context.get(this_value) else {
-            return;
-        };
-        value.ensure_still_alive();
-        extra.ensure_still_alive();
-        extra2.ensure_still_alive();
-        let _ = self.handlers.get().call_event_handler(
-            event,
-            this_value,
-            ctx_value,
-            &[ctx_value, value, extra, extra2],
-        );
+        self.dispatch_event(event, Target::Value(value), &[extra, extra2]);
     }
 
-    pub(crate) fn dispatch_with_3_extra(
-        &self,
-        event: JSH2FrameParser::Gc,
-        value: JSValue,
-        extra: JSValue,
-        extra2: JSValue,
-        extra3: JSValue,
-    ) {
-        let Some(this_value) = self.strong_this.get().try_get() else {
+    /// A header block the HPACK encoder cannot emit fails the whole session in nghttp2, so node
+    /// reports ERR_HTTP2_SESSION_ERROR (COMPRESSION_ERROR) rather than resetting the stream.
+    /// The stream is left open for the session teardown to error, matching node's request error.
+    fn schedule_header_compression_session_error(&self) {
+        if self.pending_header_compression_error.get() {
             return;
-        };
-        let Some(ctx_value) = JSH2FrameParser::Gc::context.get(this_value) else {
-            return;
-        };
-        value.ensure_still_alive();
-        extra.ensure_still_alive();
-        extra2.ensure_still_alive();
-        extra3.ensure_still_alive();
-        let _ = self.handlers.get().call_event_handler(
-            event,
-            this_value,
-            ctx_value,
-            &[ctx_value, value, extra, extra2, extra3],
-        );
+        }
+        // Detected inside the caller's own submit(): node delivers session errors from the
+        // event loop, so that call still returns with its stream usable for the rest of the tick.
+        self.pending_header_compression_error.set(true);
+        self.register_auto_flush();
     }
 
+    fn set_corked(parser: Option<RefPtr<H2FrameParser>>) -> Option<RefPtr<H2FrameParser>> {
+        CORKED_H2.with(|c| ManuallyDrop::into_inner(c.replace(ManuallyDrop::new(parser))))
+    }
+
+    /// The parser holding the cork slot, if any.
+    fn corked() -> Option<*mut H2FrameParser> {
+        // SAFETY: JS-thread-local; peeks without moving the ref out.
+        CORKED_H2.with(|c| unsafe { (**c.as_ptr()).as_ref().map(RefPtr::as_ptr) })
+    }
+
+    /// Runs JS if another session with a JS transport has the slot, so take it before anything whose order on the wire matters.
     fn cork(&self) {
-        if let Some(corked) = CORKED_H2.with(|c| c.get()) {
+        // That JS can cork again, for any session.
+        while let Some(corked) = Self::corked() {
             if std::ptr::eq(corked, self.as_ctx_ptr()) {
                 // already corked
                 return;
             }
             // force uncork
-            // SAFETY: CORKED_H2 holds a ref()'d *mut H2FrameParser; valid until matching deref() in uncork
+            // SAFETY: CORKED_H2 holds a ref until `uncork` releases it.
             unsafe { (*corked.cast_const()).uncork() };
         }
         // cork
-        CORKED_H2.with(|c| c.set(Some(self.as_ctx_ptr())));
-        self.ref_();
+        Self::set_corked(Some(self.ref_guard()));
         self.register_auto_flush();
         bun_output::scoped_log!(H2FrameParser, "cork {:p}", self);
         CORK_OFFSET.with(|c| c.set(0));
     }
 
-    pub(crate) fn _generic_flush<S: NativeSocketWrite>(&self, mut socket: S) -> usize {
+    /// Takes the pending bytes out for the write: JS re-entering under it would send them again.
+    fn write_pending_through_js<S: NativeSocketWrite>(
+        &self,
+        mut socket: S,
+        bytes: &[u8],
+    ) -> (usize, usize) {
+        let offset = self.write_buffer_offset.replace(0);
+        let mut pending = self.write_buffer.take();
+        let _ = pending.write(bytes);
+        let result: i32 = socket.write_maybe_corked(&pending[offset..]);
+        self.restore_unwritten_pending(pending, offset, bytes.len(), result)
+    }
+
+    fn restore_unwritten_pending(
+        &self,
+        pending: Vec<u8>,
+        offset: usize,
+        appended: usize,
+        result: i32,
+    ) -> (usize, usize) {
+        let total = pending.len() - offset;
+        let written: usize = if result < 0 {
+            if Self::is_transport_fatal_write_result(result) {
+                self.note_transport_write_fatal();
+            }
+            0
+        } else {
+            usize::try_from(result).expect("int cast")
+        };
+        if written < total {
+            // The rest goes back in front of whatever a re-entrant write buffered meanwhile.
+            let reentrant_offset = self.write_buffer_offset.replace(offset + written);
+            let reentrant = self.write_buffer.replace(pending);
+            let _ = self
+                .write_buffer
+                .with_mut(|wb| wb.write(&reentrant[reentrant_offset..]));
+            self.global()
+                .vm()
+                .deprecated_report_extra_memory(appended.min(total - written));
+        }
+        (written, total)
+    }
+
+    pub(crate) fn generic_flush<S: NativeSocketWrite>(&self, mut socket: S) -> usize {
         let buffer_len = self.write_buffer.get().slice()[self.write_buffer_offset.get()..].len();
         if buffer_len > 0 {
+            if self.transport_write_runs_js() {
+                let (written, _) = self.write_pending_through_js(socket, b"");
+                bun_output::scoped_log!(H2FrameParser, "_genericFlush {}", written);
+                return written;
+            }
             let result: i32 = socket.write_maybe_corked(
                 &self.write_buffer.get().slice()[self.write_buffer_offset.get()..],
             );
             let written: u32 = if result < 0 {
+                if Self::is_transport_fatal_write_result(result) {
+                    self.note_transport_write_fatal();
+                }
                 0
             } else {
                 u32::try_from(result).expect("int cast")
@@ -2791,17 +1398,24 @@ impl H2FrameParser {
         buffer_len
     }
 
-    pub(crate) fn _generic_write<S: NativeSocketWrite>(&self, mut socket: S, bytes: &[u8]) -> bool {
+    pub(crate) fn generic_write<S: NativeSocketWrite>(&self, mut socket: S, bytes: &[u8]) -> bool {
         bun_output::scoped_log!(H2FrameParser, "_genericWrite {}", bytes.len());
 
         let global = self.global();
         let buffered_len = self.write_buffer.get().slice()[self.write_buffer_offset.get()..].len();
         if buffered_len > 0 {
+            if self.transport_write_runs_js() {
+                let (written, total) = self.write_pending_through_js(socket, bytes);
+                return written == total;
+            }
             {
                 let result: i32 = socket.write_maybe_corked(
                     &self.write_buffer.get().slice()[self.write_buffer_offset.get()..],
                 );
                 let written: u32 = if result < 0 {
+                    if Self::is_transport_fatal_write_result(result) {
+                        self.note_transport_write_fatal();
+                    }
                     0
                 } else {
                     u32::try_from(result).expect("int cast")
@@ -2829,6 +1443,9 @@ impl H2FrameParser {
             {
                 let result: i32 = socket.write_maybe_corked(bytes);
                 let written: u32 = if result < 0 {
+                    if Self::is_transport_fatal_write_result(result) {
+                        self.note_transport_write_fatal();
+                    }
                     0
                 } else {
                     u32::try_from(result).expect("int cast")
@@ -2857,6 +1474,9 @@ impl H2FrameParser {
         }
         let result: i32 = socket.write_maybe_corked(bytes);
         let written: u32 = if result < 0 {
+            if Self::is_transport_fatal_write_result(result) {
+                self.note_transport_write_fatal();
+            }
             0
         } else {
             u32::try_from(result).expect("int cast")
@@ -2873,6 +1493,11 @@ impl H2FrameParser {
 
     /// be sure that we dont have any backpressure/data queued on writerBuffer before calling this
     fn flush_stream_queue(&self) -> usize {
+        // A write callback that calls flush() would nest one level per queued stream. The loop below picks up its frames.
+        if self.flushing_stream_queue.get() {
+            return 0;
+        }
+        let _flushing = FlagGuard::set(&self.flushing_stream_queue);
         bun_output::scoped_log!(
             H2FrameParser,
             "flushStreamQueue {}",
@@ -2883,18 +1508,16 @@ impl H2FrameParser {
 
         // try to send as much as we can until we reach backpressure or until we can't flush anymore
         while self.outbound_queue_size.get() > 0 && something_was_flushed {
-            let mut it = StreamResumableIterator::init(self);
             something_was_flushed = false;
-            while let Some(stream) = it.next() {
-                // SAFETY: stream is a *mut Stream from self.streams (heap::alloc); valid while the
-                // map entry exists. Separate heap allocation from `self`, so no aliasing.
-                let stream = unsafe { &mut *stream };
-                // reach backpressure
-                let result = stream.flush_queue(self, &mut written);
-                match result {
+            for stream in self.engine.streams.snapshot() {
+                // The cork hides a refused write from flush_queue() until a write callback flushes it.
+                if self.has_backpressure() {
+                    return written;
+                }
+                match self.flush_queue(&stream, &mut written) {
                     FlushState::Flushed => something_was_flushed = true,
-                    FlushState::NoAction => continue, // we can continue
-                    FlushState::Backpressure => return written, // backpressure we need to return
+                    FlushState::NoAction => {}
+                    FlushState::Backpressure => return written,
                 }
             }
         }
@@ -2903,47 +1526,79 @@ impl H2FrameParser {
 
     pub(crate) fn flush(&self) -> usize {
         bun_output::scoped_log!(H2FrameParser, "flush");
-        // Zig: `this.ref(); defer this.deref();` — keep `self` alive across the
-        // re-entrant JS calls below. ScopedRef stores a raw pointer so it does
-        // not borrow `self`.
-        // SAFETY: `self` is live; all mutation goes through `Cell`/`JsCell`
-        // (UnsafeCell-backed), so the `*mut` cast is signature-only.
-        let _keepalive = unsafe { bun_ptr::ScopedRef::new(self.as_ctx_ptr()) };
+        // onWrite re-enters JS; a synchronous transport (duplexPair) can re-enter flush():
+        // bail so in-flight bytes are not sent twice (through any arm — a connect callback
+        // inside the dispatch may have attached a native socket).
+        if self.js_socket_flushing.get() {
+            return 0;
+        }
+        if !self.tx_tracker.get().at_boundary() {
+            // Mid-frame or mid-header-block (see write_to_js_transport): flushing now would
+            // put the cork or write_buffer inside that unit. It completes synchronously and
+            // the cork's auto-flush is already registered.
+            return 0;
+        }
+        // Keep `self` alive across the re-entrant JS calls below.
+        let _keepalive = self.keepalive();
 
-        self.uncork();
-        let mut written = match self.native_socket.get() {
-            BunSocket::TlsWriteonly(socket) | BunSocket::Tls(socket) => {
-                self._generic_flush(socket.get())
-            }
-            BunSocket::TcpWriteonly(socket) | BunSocket::Tcp(socket) => {
-                self._generic_flush(socket.get())
-            }
+        let mut written = self.uncork();
+        written += match self.native_socket.get() {
+            BunSocket::Tls(socket) => self.generic_flush(&*socket.ref_guard()),
+            BunSocket::Tcp(socket) => self.generic_flush(&*socket.ref_guard()),
             BunSocket::None => {
+                if self.js_socket_is_full.get() {
+                    return 0;
+                }
                 // consider that backpressure is gone and flush data queue
                 self.has_nonnative_backpressure.set(false);
-                let bytes_len = self.write_buffer.get().slice().len();
+                let offset = self.write_buffer_offset.get();
+                let bytes_len = self.write_buffer.get().slice()[offset..].len();
                 if bytes_len > 0 {
-                    let global = self.handlers.get().global();
-                    let output_value = self
-                        .handlers
-                        .get()
-                        .binary_type
-                        .to_js(self.write_buffer.get().slice(), &global)
-                        .unwrap_or(JSValue::ZERO);
-                    // TODO: properly propagate exception upwards
-                    let result = self.call(JSH2FrameParser::Gc::onWrite, output_value);
+                    let global = self.global();
+                    // A failed conversion means the VM is terminating (or OOM): report
+                    // nothing flushed instead of calling JS with an empty value.
+                    let Ok(output_value) = BinaryType::Buffer
+                        .to_js(&self.write_buffer.get().slice()[offset..], &global)
+                    else {
+                        return 0;
+                    };
+                    let result = {
+                        let _flushing = self.js_socket_flushing.raise_for_scope();
+                        self.call_on_write(output_value)
+                    };
 
-                    // defer block
-                    self.write_buffer_offset.set(0);
-                    self.write_buffer.with_mut(|wb| {
-                        wb.clear();
-                        if wb.capacity() > MAX_BUFFER_SIZE as usize {
-                            wb.shrink_to(MAX_BUFFER_SIZE as usize);
-                        }
-                    });
-
-                    if result.is_boolean() && !result.to_boolean() {
+                    // Same contract as _write: -1 dropped, 0 queued by the socket, else sent.
+                    let code = if result.is_number() {
+                        result.to_int32()
+                    } else {
+                        -1
+                    };
+                    if code == -1 {
+                        // JS did not take the bytes (socket not ready). Keep them queued;
+                        // clearing here loses the connection preface when peer frames arrive
+                        // before the connect callback has run.
                         self.has_nonnative_backpressure.set(true);
+                        return 0;
+                    }
+
+                    // Consume exactly what was handed to JS; re-entrant writes during dispatch
+                    // sit after it and wait for the next flush. `>=` also covers the buffer
+                    // being cleared (detach) mid-dispatch, where advancing would strand the offset.
+                    if offset + bytes_len >= self.write_buffer.get().slice().len() {
+                        self.write_buffer_offset.set(0);
+                        self.write_buffer.with_mut(|wb| {
+                            wb.clear();
+                            if wb.capacity() > MAX_BUFFER_SIZE as usize {
+                                wb.shrink_to(MAX_BUFFER_SIZE as usize);
+                            }
+                        });
+                    } else {
+                        self.write_buffer_offset.set(offset + bytes_len);
+                    }
+
+                    if code == 0 {
+                        self.has_nonnative_backpressure.set(true);
+                        self.js_socket_is_full.set(true);
                         return bytes_len;
                     }
                 }
@@ -2959,36 +1614,32 @@ impl H2FrameParser {
     }
 
     pub(crate) fn _write(&self, bytes: &[u8]) -> bool {
-        self.ref_();
-        let result = match self.native_socket.get() {
-            BunSocket::TlsWriteonly(socket) | BunSocket::Tls(socket) => {
-                self._generic_write(socket.get(), bytes)
-            }
-            BunSocket::TcpWriteonly(socket) | BunSocket::Tcp(socket) => {
-                self._generic_write(socket.get(), bytes)
-            }
+        let _keepalive = self.keepalive();
+        // JS under the write can close the socket.
+        match self.native_socket.get() {
+            BunSocket::Tls(socket) => self.generic_write(&*socket.ref_guard(), bytes),
+            BunSocket::Tcp(socket) => self.generic_write(&*socket.ref_guard(), bytes),
             BunSocket::None => {
                 let global = self.global();
                 if self.has_nonnative_backpressure.get() {
                     // we should not invoke JS when we have backpressure is cheaper to keep it queued here
                     let _ = self.write_buffer.with_mut(|wb| wb.write(bytes));
                     global.vm().deprecated_report_extra_memory(bytes.len());
-                    self.deref();
                     return false;
                 }
                 // fallback to onWrite non-native callback
-                let output_value = self
-                    .handlers
-                    .get()
-                    .binary_type
-                    .to_js(bytes, &self.handlers.get().global())
-                    .unwrap_or(JSValue::ZERO);
-                // TODO: properly propagate exception upwards
-                let result = self.call(JSH2FrameParser::Gc::onWrite, output_value);
-                let code = if result.is_number() {
-                    result.to_int32()
-                } else {
-                    -1
+                let code = match BinaryType::Buffer.to_js(bytes, &self.global()) {
+                    Ok(output_value) => {
+                        let result = self.call_on_write(output_value);
+                        if result.is_number() {
+                            result.to_int32()
+                        } else {
+                            -1
+                        }
+                    }
+                    // VM terminating (or OOM): treat as dropped — the -1 arm queues the
+                    // bytes and flags backpressure without entering JS.
+                    Err(_) => -1,
                 };
                 let r = match code {
                     -1 => {
@@ -3001,6 +1652,7 @@ impl H2FrameParser {
                     0 => {
                         // queued
                         self.has_nonnative_backpressure.set(true);
+                        self.js_socket_is_full.set(true);
                         false
                     }
                     _ => {
@@ -3008,147 +1660,472 @@ impl H2FrameParser {
                         true
                     }
                 };
-                self.deref();
                 return r;
             }
-        };
-        self.deref();
-        result
+        }
     }
 
     fn has_backpressure(&self) -> bool {
         self.write_buffer.get().len_u32() > 0 || self.has_nonnative_backpressure.get()
     }
 
-    fn uncork(&self) {
-        if let Some(corked_ptr) = CORKED_H2.with(|c| c.get()) {
-            // SAFETY: CORKED_H2 holds a ref()'d *mut H2FrameParser, valid until the matching
-            // deref() below. R-2: deref as shared (`&*const`) — every method below takes `&self`.
-            let corked: &H2FrameParser = unsafe { &*corked_ptr.cast_const() };
-            corked.unregister_auto_flush();
-            bun_output::scoped_log!(H2FrameParser, "uncork {:p}", corked_ptr);
+    /// Checks this stream's queue only. Another stream's queue can wait on its own window forever.
+    fn must_queue_data(&self, stream: &Stream) -> bool {
+        self.has_backpressure() || !stream.queue.get().is_empty()
+    }
 
-            let off = CORK_OFFSET.with(|c| c.get()) as usize;
-            CORK_OFFSET.with(|c| c.set(0));
-            CORKED_H2.with(|c| c.set(None));
-
-            if off > 0 {
-                CORK_BUFFER.with_borrow(|buf| {
-                    let _ = corked._write(&buf[0..off]);
-                });
-            }
-            corked.deref();
+    /// Whether a write to this session's transport synchronously runs user JS: a JS-backed
+    /// socket's onWrite is the user's Duplex, and a socket upgraded from a JS Duplex
+    /// (`tls.connect({ socket })`) writes its records through that Duplex.
+    fn transport_write_runs_js(&self) -> bool {
+        match self.native_socket.get() {
+            BunSocket::None => true,
+            BunSocket::Tls(s) => s.get().socket.get().write_runs_js(),
+            BunSocket::Tcp(s) => s.get().socket.get().write_runs_js(),
         }
     }
 
+    /// A payload borrowed from a JS ArrayBuffer has to be copied before a send whenever JS
+    /// can run before the send has consumed it, because that JS can `transfer()` or
+    /// `resize()` the buffer: under this session's own transport writes, or when taking the
+    /// cork slot first flushes another such session's corked bytes through its transport.
+    fn stable_payload<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
+        let foreign_cork_runs_js = || match Self::corked() {
+            Some(other) if !std::ptr::eq(other, self.as_ctx_ptr()) => {
+                CORK_OFFSET.with(|c| c.get()) > 0
+                    // SAFETY: CORKED_H2 holds a ref()'d parser until that parser's uncork().
+                    && unsafe { (*other).transport_write_runs_js() }
+            }
+            _ => false,
+        };
+        if !bytes.is_empty() && (self.transport_write_runs_js() || foreign_cork_runs_js()) {
+            Cow::Owned(bytes.to_vec())
+        } else {
+            Cow::Borrowed(bytes)
+        }
+    }
+
+    fn uncork(&self) -> usize {
+        let Some(corked_ptr) = Self::corked() else {
+            return 0;
+        };
+        if !std::ptr::eq(corked_ptr, self.as_ctx_ptr()) {
+            // Another parser owns the cork slot; its own auto_flush /
+            // on_native_writable will drain it. Draining it here writes to a
+            // foreign fd from inside self's writable callback and tears down
+            // the other parser's auto-flush registration. cork()'s
+            // force-uncork already handles slot handover when a new owner
+            // takes it.
+            return 0;
+        }
+        self.unregister_auto_flush();
+        bun_output::scoped_log!(H2FrameParser, "uncork {:p}", corked_ptr);
+        let _keepalive = self.keepalive();
+        Self::set_corked(None);
+
+        // _write can re-enter JS (JS-stream-backed sockets, h2-over-h2 tunnels),
+        // so no thread-local borrow may be held across it: move the corked bytes
+        // into a taken scratch Vec first.
+        let mut data = BATCH_BUFFER.with_borrow_mut(core::mem::take);
+        data.clear();
+        self.drain_cork_into(&mut data);
+        let n = data.len();
+        if n != 0 {
+            let _ = self._write(&data);
+            data.clear();
+        }
+        BATCH_BUFFER.with_borrow_mut(|b| {
+            if b.capacity() == 0 {
+                *b = data;
+            }
+        });
+        n
+    }
+
     fn register_auto_flush(&self) {
-        if self.auto_flusher.get().registered.get() {
+        if self.auto_flush_ref.get().is_some() {
             return;
         }
-        self.ref_();
-        // R-2: inlined so the path is `&self` + extra `self.ref_()` (matches
-        // NodeHTTPResponse f1e506c8). `HasAutoFlusher` is now `&self` too.
-        debug_assert!(!self.auto_flusher.get().registered.get());
-        self.auto_flusher.get().registered.set(true);
+        self.auto_flush_ref.set(Some(self.ref_guard()));
         let ctx = NonNull::new(self.as_ctx_ptr().cast::<c_void>());
         let found_existing = self
             .global_this
             .bun_vm()
-            .event_loop_mut()
+            .event_loop()
             .deferred_tasks
             .post_task(ctx, on_auto_flush_trampoline);
         debug_assert!(!found_existing);
     }
 
     fn unregister_auto_flush(&self) {
-        if !self.auto_flusher.get().registered.get() {
+        if self.auto_flush_ref.get().is_none() {
             return;
         }
-        debug_assert!(self.auto_flusher.get().registered.get());
+        // A write that drains the buffer must not cancel the deferred tick that a pending session
+        // error or the close of a rejected transport is waiting on; on_auto_flush releases the
+        // registration.
+        if self.pending_header_compression_error.get() || self.transport_write_fatal.get() {
+            return;
+        }
         let ctx = NonNull::new(self.as_ctx_ptr().cast::<c_void>());
         let removed = self
             .global_this
             .bun_vm()
-            .event_loop_mut()
+            .event_loop()
             .deferred_tasks
             .unregister_task(ctx);
         debug_assert!(removed);
-        self.auto_flusher.get().registered.set(false);
-        self.deref();
+        self.auto_flush_ref.set(None);
+    }
+
+    /// A `write_maybe_corked` in `generic_write`/`generic_flush` returned a fatal
+    /// errno (< -1: the kernel rejected the send - peer gone). No retry can succeed,
+    /// and when the failure is only visible on the write side (a peer reset the read
+    /// path has not observed yet - routine on Windows, where the RST completes the
+    /// send first), nothing else ever closes the socket: the parser would re-buffer
+    /// and wait forever for a drain (observed as the http2 flood tests hanging on the
+    /// Windows CI agents). -1 (socket closed/shut down/not writable yet) is NOT
+    /// latched: those are routine during setup and teardown and the close path that
+    /// produced them owns the lifecycle. Latch the fatal and let the deferred tick
+    /// close the transport - the failing write can be deep inside frame emission, so
+    /// the close must not run under the caller's stack.
+    /// Errno classification lives in `us_socket_write_check_error` (socket.c):
+    /// would-block/transient errnos re-arm writable and are never reported
+    /// here, known peer-gone errnos are reported immediately, and every other
+    /// errno gets a bounded retry window through the same rearm machinery
+    /// before it is reported (this is what keeps macOS's racy EPROTOTYPE from
+    /// killing healthy sessions). So any `result < -1` that reaches this
+    /// function is a send failure the socket layer has already decided cannot
+    /// succeed - re-buffering it would wait forever for a writable event that
+    /// the socket layer deliberately stopped polling for (observed as an h2
+    /// session that never writes again and never errors). Windows fatal codes
+    /// arrive as raw negated WSA values and mean the same thing.
+    fn is_transport_fatal_write_result(result: i32) -> bool {
+        result < -1
+    }
+
+    fn note_transport_write_fatal(&self) {
+        if !self.transport_write_fatal.get() {
+            self.transport_write_fatal.set(true);
+            self.register_auto_flush();
+        }
+    }
+
+    /// Runs from the deferred tick (never under a write): closes the native socket so the
+    /// normal socket-close teardown runs (native callback detach, JS 'close', session
+    /// destroy) - the same path a peer disconnect takes. Closes WITHOUT detaching: a
+    /// close_and_detach here severed the JS wrapper before on_close could dispatch, so
+    /// the session saw neither 'error' nor 'close' and callers waiting on the failure
+    /// hung (grpc-js against a refused server). Not-yet-established sockets are left
+    /// alone entirely - the connect-error path owns their failure delivery.
+    fn close_transport_after_fatal_write(&self) {
+        match self.native_socket.get() {
+            BunSocket::Tls(socket) => {
+                Self::close_socket_for_dead_transport::<true>(socket.get());
+            }
+            BunSocket::Tcp(socket) => {
+                Self::close_socket_for_dead_transport::<false>(socket.get());
+            }
+            BunSocket::None => {}
+        }
+    }
+
+    /// The kernel rejected a send of the session's socket, which closes once what the peer sent before has been read.
+    pub(crate) fn has_rejected_send(&self) -> bool {
+        if self.transport_write_fatal.get() {
+            return true;
+        }
+        match self.native_socket.get() {
+            // The TLS layer sends its records later than `write` returns.
+            BunSocket::Tls(socket) => socket.get().socket.get().rejected_send_error() != 0,
+            _ => false,
+        }
+    }
+
+    fn close_socket_for_dead_transport<const SSL: bool>(socket: &crate::socket::NewSocket<SSL>) {
+        let handler = socket.socket.get();
+        if !handler.is_established() {
+            return;
+        }
+        handler.close(bun_uws::CloseCode::Normal);
     }
 
     pub(crate) fn on_auto_flush(&self) -> bool {
-        self.ref_();
+        let _keepalive = self.keepalive();
+        // Flushing can call JS (a JS transport's write, write callbacks, the socket's 'close').
+        self.global_this.bun_vm().deferred_task_called_js.set(true);
+        // An empty write buffer here means a later write in the same flush()
+        // cycle already drained the bytes the failing send left behind (racy
+        // one-off errnos, e.g. macOS EPROTOTYPE) - the transport recovered, and
+        // the tick goes on to what else waits for it.
+        if self.transport_write_fatal.get() && !self.has_backpressure() {
+            self.transport_write_fatal.set(false);
+        }
+        if self.transport_write_fatal.get() {
+            // The close cancels open streams, so deliver the rest of this frame (its END_STREAM) first.
+            if !self.deferred.get().is_empty() {
+                return true;
+            }
+            // Returning `false` makes DeferredTaskQueue::run remove the entry, so only the registration's ref is released here.
+            self.auto_flush_ref.set(None);
+            // It is already clear, so the detach() this re-enters leaves run()'s map entry alone.
+            self.close_transport_after_fatal_write();
+            return false;
+        }
+        if self.pending_header_compression_error.get() {
+            // Keep the pending latch set across dispatch+flush: re-entrant detach() ->
+            // uncork()/unregister_auto_flush() must early-return at the guard instead of
+            // mutating the task map run() iterates. Cleared once back here.
+            self.dispatch_with_2_extra(
+                js::on_error_get_cached,
+                JSValue::js_number(ErrorCode::COMPRESSION_ERROR.0 as f64),
+                JSValue::js_number(self.engine.last_stream_id.get() as f64),
+                JSValue::UNDEFINED,
+            );
+            let _ = self.flush();
+            self.pending_header_compression_error.set(false);
+            // Terminal: release the registration's ref so the retained
+            // parser ref does not persist. Returning false lets run() drop the
+            // map entry it owns.
+            self.auto_flush_ref.set(None);
+            return false;
+        }
         let _ = self.flush();
-        self.deref();
         // we will unregister ourselves when the buffer is empty
+        if Self::corked() != Some(self.as_ctx_ptr()) {
+            self.unregister_auto_flush();
+        }
         true
     }
 
-    pub(crate) fn write(&self, bytes: &[u8]) -> bool {
-        bun_output::scoped_log!(H2FrameParser, "write {}", bytes.len());
-        if ENABLE_AUTO_CORK {
-            self.cork();
-            let off = CORK_OFFSET.with(|c| c.get()) as usize;
-            let avail = 16386 - off;
-            if bytes.len() > avail {
-                // not worth corking
-                if off != 0 {
-                    // clean already corked data
-                    self.uncork();
+    /// Move the cork buffer's current contents to the front of `out` without flushing
+    /// to the socket, so a multi-frame batch carries the already-corked bytes (e.g. the
+    /// response HEADERS frame) in the same write.
+    fn drain_cork_into(&self, out: &mut Vec<u8>) {
+        // CORK_BUFFER is thread-local across every session: only drain bytes we corked.
+        // send_data()'s multi-frame path reaches here without having called cork(), and
+        // prepending another session's corked frames to this one's batch sends them to
+        // the wrong peer. uncork() clears CORKED_H2 before calling this, so None passes.
+        if let Some(corked) = Self::corked()
+            && !std::ptr::eq(corked, self.as_ctx_ptr())
+        {
+            return;
+        }
+        let off = CORK_OFFSET.with(|c| c.get()) as usize;
+        if off == 0 {
+            return;
+        }
+        CORK_OFFSET.with(|c| c.set(0));
+        CORK_BUFFER.with_borrow(|buf| out.extend_from_slice(&buf[0..off]));
+    }
+
+    /// Send the accumulated multi-frame batch in one socket write. No-op when empty.
+    fn flush_batch_buffer(&self, segments: Vec<BatchSegment<'_>>) {
+        // Take the Vec out of the thread-local before writing: _write can re-enter JS
+        // (JS-stream-backed sockets), and a re-entrant send_data must not hit a borrowed
+        // RefCell. The re-entrant call sees an empty batch and flushes independently.
+        let mut data = BATCH_BUFFER.with_borrow_mut(core::mem::take);
+        if !segments.is_empty() {
+            self.flush_batch_vectored(&data, &segments);
+            BATCH_SEGMENTS.set(recycle_vec(segments));
+        } else if !data.is_empty() {
+            let _ = self._write(&data);
+        }
+        data.clear();
+        // Don't let one huge response pin its capacity forever.
+        const BATCH_CAPACITY_CAP: usize = 1 << 20;
+        if data.capacity() > BATCH_CAPACITY_CAP {
+            data.shrink_to(BATCH_CAPACITY_CAP);
+        }
+        BATCH_BUFFER.with_borrow_mut(|b| {
+            // Hand the (reused) allocation back unless a re-entrant call repopulated it.
+            if b.capacity() == 0 {
+                *b = data;
+            }
+        });
+    }
+
+    /// Vectored flush for plain-TCP batches: frame headers from the batch scratch and
+    /// payload slices straight from the caller's buffer, one writev. A partial write
+    /// copies the unwritten tail into write_buffer, which engages backpressure.
+    fn flush_batch_vectored(&self, batch: &[u8], segments: &[BatchSegment<'_>]) {
+        let mut total: usize = 0;
+        let total_written = match self.native_socket.get() {
+            BunSocket::Tcp(socket) => {
+                // A pipe that fails the write closes inside it, which runs JS.
+                let mut iov: Vec<UsIoVec<'_>> = BATCH_IOVECS.take();
+                iov.reserve(segments.len());
+                for seg in segments {
+                    let bytes = seg.bytes(batch);
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    total += bytes.len();
+                    iov.push(UsIoVec::new(bytes));
                 }
-                self._write(bytes)
-            } else {
-                // write at the cork buffer
+                let w = socket.ref_guard().write_vectored_raw(&iov);
+                BATCH_IOVECS.set(recycle_vec(iov));
+                w.max(0) as usize
+            }
+            _ => {
+                // Socket changed under us (detach mid-call): degrade to the copy path
+                // to preserve order.
+                let mut all: Vec<u8> = Vec::new();
+                for seg in segments {
+                    all.extend_from_slice(seg.bytes(batch));
+                }
+                let _ = self._write(&all);
+                return;
+            }
+        };
+        if total_written < total {
+            // Copy the unwritten tail in wire order; write_buffer drains on writable.
+            let mut skip = total_written;
+            let mut buffered: usize = 0;
+            for seg in segments {
+                let bytes = seg.bytes(batch);
+                if skip >= bytes.len() {
+                    skip -= bytes.len();
+                    continue;
+                }
+                let rest = &bytes[skip..];
+                skip = 0;
+                let _ = self.write_buffer.with_mut(|wb| wb.write(rest));
+                buffered += rest.len();
+            }
+            if buffered > 0 {
+                self.global().vm().deprecated_report_extra_memory(buffered);
+            }
+        }
+    }
+
+    /// Flush the cork buffer's current contents without releasing cork state, so a
+    /// fill-to-boundary write can keep accumulating the remainder. The corked bytes are
+    /// moved out before _write — a socket that closes inside the write runs JS, and no
+    /// thread-local borrow may be held across it.
+    fn flush_cork_buffer(&self) -> bool {
+        let mut data = BATCH_BUFFER.with_borrow_mut(core::mem::take);
+        data.clear();
+        self.drain_cork_into(&mut data);
+        if data.is_empty() {
+            BATCH_BUFFER.with_borrow_mut(|b| {
+                if b.capacity() == 0 {
+                    *b = data;
+                }
+            });
+            return true;
+        }
+        let ok = self._write(&data);
+        data.clear();
+        BATCH_BUFFER.with_borrow_mut(|b| {
+            if b.capacity() == 0 {
+                *b = data;
+            }
+        });
+        ok
+    }
+
+    pub(crate) fn write(&self, mut bytes: &[u8]) -> bool {
+        bun_output::scoped_log!(H2FrameParser, "write {}", bytes.len());
+        if !ENABLE_AUTO_CORK {
+            return self._write(bytes);
+        }
+        self.cork();
+        if self.transport_write_runs_js() {
+            return self.write_to_js_transport(bytes);
+        }
+        let mut ok = true;
+        loop {
+            let off = CORK_OFFSET.with(|c| c.get()) as usize;
+            let avail = H2_CORK_BUFFER_SIZE - off;
+            if bytes.len() <= avail {
+                // Fits: accumulate; the auto-flusher sends it at the end of the tick.
                 CORK_OFFSET.with(|c| c.set((off + bytes.len()) as u16));
                 CORK_BUFFER.with_borrow_mut(|buf| {
                     buf[off..off + bytes.len()].copy_from_slice(bytes);
                 });
-                true
+                return ok;
             }
-        } else {
-            self._write(bytes)
+            if off == 0 {
+                // Nothing corked and the chunk is at least a full record on its own:
+                // skip the copy and send it directly.
+                return self._write(bytes) && ok;
+            }
+            // Fill the buffer to the record boundary and flush exactly one full
+            // record (on TLS this is one SSL_write producing one max-size record —
+            // flushing a partial buffer here would put a tiny record on the wire
+            // for every DATA frame whose header was corked ahead of it).
+            CORK_BUFFER.with_borrow_mut(|buf| {
+                buf[off..H2_CORK_BUFFER_SIZE].copy_from_slice(&bytes[..avail]);
+            });
+            CORK_OFFSET.with(|c| c.set(H2_CORK_BUFFER_SIZE as u16));
+            ok = self.flush_cork_buffer() && ok;
+            // A close inside the flush's _write runs JS, which can re-cork a different parser;
+            // re-assert ownership before touching the shared cork state again.
+            self.cork();
+            bytes = &bytes[avail..];
         }
     }
-}
 
-// PORT NOTE: raw-ptr slice — Zig's `[]const u8` payload may alias `this.readBuffer` across
-// `readBuffer.reset()` (e.g. handleHeadersFrame resets then calls decodeHeaderBlock(payload)).
-// A borrowed `&'a [u8]` tied to `&'a mut self` forces every caller into an aliasing
-// `unsafe { &mut *self_ptr }` reborrow, which under Stacked Borrows invalidates the slice the
-// moment the caller touches `self` again. Carrying a raw pointer keeps the Zig aliasing intent
-// without materialising overlapping `&mut` borrows.
-pub(crate) struct Payload {
-    data_ptr: *const u8,
-    data_len: usize,
-    end: usize,
-}
-
-impl Payload {
-    /// Re-borrow the payload bytes as `&[u8]`, tied to `&self`.
-    ///
-    /// # Safety (encapsulated)
-    /// `data_ptr`/`data_len` describe a slice into either the caller-supplied `data` (alive for
-    /// the handler body) or `H2FrameParser.read_buffer.list`'s backing allocation. Both outlive
-    /// the local `Payload` returned by `handle_incomming_payload`: the caller's `data` lives for
-    /// the entire handler body, and `read_buffer` is never grown/freed between obtaining the
-    /// `Payload` and the last use of the returned slice. `read_buffer.reset()` is permitted:
-    /// `data_ptr` is derived via `Vec::as_mut_ptr()` (raw-ptr method, no intermediate `&[u8]`
-    /// borrow), which is documented to remain valid across non-reallocating mutation, so under
-    /// Stacked Borrows the `Vec::clear()` inside `reset()` does not invalidate it and the bytes
-    /// remain readable (matches the Zig ordering where several handlers reset before consuming
-    /// `payload`). The returned borrow is tied to the local `Payload` (not `self: H2FrameParser`),
-    /// so `&mut self` operations on the parser do not conflict with it under borrowck.
-    #[inline]
-    fn data(&self) -> &[u8] {
-        // SAFETY: see doc comment above — `data_ptr` is valid for `data_len` bytes for the
-        // full lifetime of this `Payload` local. `ffi::slice` tolerates the (null, 0) shape
-        // used for empty payloads.
-        unsafe { bun_core::ffi::slice(self.data_ptr, self.data_len) }
+    /// `write()` when `transport_write_runs_js`, e.g. when the bytes reach the wire through the
+    /// `onWrite` handler (`socket.write()` on a JS stream). That call runs the transport's
+    /// `_write` synchronously, and user code there can serialize another frame (ping(),
+    /// settings(), goaway(), request()) or flush before it returns. Bytes are therefore only
+    /// handed over where another frame may legally follow: at a frame boundary outside a header
+    /// block. A unit that overflows the cork is assembled in the (empty at this point) batch
+    /// scratch and written whole once its last chunk arrives; the producers emit those chunks
+    /// back to back, so no JS can run while the scratch holds a partial unit, and a frame
+    /// serialized re-entrantly corks up behind the unit instead of landing inside it.
+    fn write_to_js_transport(&self, bytes: &[u8]) -> bool {
+        let mut tracker = self.tx_tracker.get();
+        tracker.advance(bytes);
+        self.tx_tracker.set(tracker);
+        let at_boundary = tracker.at_boundary();
+        // A non-empty batch scratch here is the partial unit from this write's earlier chunks
+        // (send_data's multi-frame batching never re-enters write()).
+        if BATCH_BUFFER.with_borrow(|batch| batch.is_empty()) {
+            let off = CORK_OFFSET.with(|c| c.get()) as usize;
+            if bytes.len() <= H2_CORK_BUFFER_SIZE - off {
+                CORK_OFFSET.with(|c| c.set((off + bytes.len()) as u16));
+                CORK_BUFFER.with_borrow_mut(|buf| {
+                    buf[off..off + bytes.len()].copy_from_slice(bytes);
+                });
+                return true;
+            }
+            if off == 0 && at_boundary {
+                // Nothing corked and the chunk is whole frames: send it directly.
+                return self._write(bytes);
+            }
+        }
+        BATCH_BUFFER.with_borrow_mut(|batch| {
+            if batch.is_empty() {
+                // The corked prefix precedes this unit on the wire.
+                self.drain_cork_into(batch);
+            }
+            batch.extend_from_slice(bytes);
+        });
+        if !at_boundary {
+            return true;
+        }
+        // The unit is complete: hand it over whole. Take the scratch out first, _write
+        // re-enters JS and a nested send_data must find the batch empty.
+        let mut data = BATCH_BUFFER.with_borrow_mut(core::mem::take);
+        let ok = self._write(&data);
+        data.clear();
+        const BATCH_CAPACITY_CAP: usize = 1 << 20;
+        if data.capacity() > BATCH_CAPACITY_CAP {
+            data.shrink_to(BATCH_CAPACITY_CAP);
+        }
+        BATCH_BUFFER.with_borrow_mut(|b| {
+            if b.capacity() == 0 {
+                *b = data;
+            }
+        });
+        ok
     }
 }
 
-/// Trait to abstract over TLSSocket / TCPSocket for `_generic_flush`/`_generic_write`.
+/// Trait to abstract over TLSSocket / TCPSocket for `generic_flush`/`generic_write`.
 pub(crate) trait NativeSocketWrite {
     fn write_maybe_corked(&mut self, buf: &[u8]) -> i32;
 }
@@ -3156,7 +2133,8 @@ impl NativeSocketWrite for &TLSSocket {
     fn write_maybe_corked(&mut self, buf: &[u8]) -> i32 {
         // Forward to the inherent NewSocket<true>::write_maybe_corked (R-2: now
         // takes `&self`). UFCS to avoid resolving back to this trait impl.
-        TLSSocket::write_maybe_corked(*self, buf)
+        // No fatal latch: its close would drop what the peer sent before; the TLS layer closes after reading it.
+        TLSSocket::write_maybe_corked(*self, buf).max(-1)
     }
 }
 impl NativeSocketWrite for &TCPSocket {
@@ -3165,14 +2143,6 @@ impl NativeSocketWrite for &TCPSocket {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// R-2: `HasAutoFlusher` (which requires `fn auto_flusher(&mut self)`) is no
-// longer implemented here — the deferred-task registration is inlined in
-// `register_auto_flush` / `unregister_auto_flush` so the whole path is `&self`.
-// The `DeferredRepeatingTask` trampoline that the trait would have generated.
-// Body discharges its own preconditions; a safe `extern "C" fn` coerces to the
-// `DeferredRepeatingTask` pointer at `post_task` (matches NodeHTTPResponse.rs).
-// ──────────────────────────────────────────────────────────────────────────
 extern "C" fn on_auto_flush_trampoline(ctx: *mut c_void) -> bool {
     // SAFETY: `ctx` is the `*const H2FrameParser` registered by
     // `register_auto_flush`; `DeferredTaskQueue::run` feeds it back unchanged
@@ -3185,1706 +2155,585 @@ extern "C" fn on_auto_flush_trampoline(ctx: *mut c_void) -> bool {
 // are inherent methods now.)
 
 // ──────────────────────────────────────────────────────────────────────────
-// H2FrameParser impl — frame handlers
+// H2FrameParser impl — stream bookkeeping and engine Sink helpers
 // ──────────────────────────────────────────────────────────────────────────
 
 impl H2FrameParser {
-    // Default handling for payload is buffering it
-    // for data frames we use another strategy
-    pub(crate) fn handle_incomming_payload(
-        &self,
-        data: &[u8],
-        stream_identifier: u32,
-    ) -> Option<Payload> {
-        let end: usize = (self.remaining_length.get() as usize).min(data.len());
-        let payload = &data[0..end];
-        self.remaining_length
-            .set(self.remaining_length.get() - i32::try_from(end).expect("int cast"));
-        if self.remaining_length.get() > 0 {
-            // buffer more data
-            let _ = self.read_buffer.with_mut(|rb| rb.append_slice(payload));
-            self.global()
-                .vm()
-                .deprecated_report_extra_memory(payload.len());
-            return None;
-        } else if self.remaining_length.get() < 0 {
-            self.send_go_away(
-                stream_identifier,
-                ErrorCode::FRAME_SIZE_ERROR,
-                b"Invalid frame size",
-                self.last_stream_id.get(),
-                true,
-            );
-            return None;
+    /// A frame callback's JS value that could not be built (allocation
+    /// failure, a terminating VM): the frame is dropped and the engine stops
+    /// dispatching this batch; the exception stays pending for `read()` /
+    /// `on_native_read` (see `Sink::should_stop`).
+    #[inline]
+    fn or_stop<T>(&self, built: JsResult<T>) -> Option<T> {
+        match built {
+            Ok(v) => Some(v),
+            Err(_) => {
+                self.left_exception.set(true);
+                None
+            }
         }
+    }
 
-        self.current_frame.set(None);
-
-        if !self.read_buffer.get().list.is_empty() {
-            // return buffered data
-            let _ = self.read_buffer.with_mut(|rb| rb.append_slice(payload));
-            self.global()
-                .vm()
-                .deprecated_report_extra_memory(payload.len());
-
-            // SAFETY contract for Payload::data: derive via Vec::as_mut_ptr() (raw-ptr method,
-            // no intermediate &[u8]) so the provenance survives `read_buffer.reset()` —
-            // Vec::clear() forms `&mut [u8]` internally, which under Stacked Borrows would pop a
-            // SharedReadOnly tag obtained from `as_slice().as_ptr()`. Several handlers
-            // (origin/altsvc/continuation/headers) read `payload` AFTER reset(), mirroring the
-            // Zig ordering, so the pointer must outlive that mutation. R-2: `JsCell` is
-            // `UnsafeCell`-backed; deriving the pointer via `with_mut` keeps SharedReadWrite
-            // provenance through later `read_buffer` accesses.
-            let (data_ptr, data_len) = self.read_buffer.with_mut(|rb| {
-                let list = &mut rb.list;
-                (list.as_mut_ptr().cast_const(), list.len())
-            });
-            return Some(Payload {
-                data_ptr,
-                data_len,
-                end,
-            });
-        }
-
-        Some(Payload {
-            data_ptr: payload.as_ptr(),
-            data_len: payload.len(),
-            end,
+    /// Whether `dispatch*(event, ..)` reaches JS: the wrapper, its context and the handler exist.
+    fn can_dispatch(&self, event: GetCached) -> bool {
+        self.strong_this.get().try_get().is_some_and(|this_value| {
+            js::context_get_cached(this_value).is_some() && event(this_value).is_some()
         })
     }
 
-    pub(crate) fn handle_window_update_frame(
-        &self,
-        frame: FrameHeader,
-        data: &[u8],
-        stream: Option<*mut Stream>,
-    ) -> usize {
-        bun_output::scoped_log!(
-            H2FrameParser,
-            "handleWindowUpdateFrame {}",
-            frame.stream_identifier
-        );
-        // must be always 4 bytes (https://datatracker.ietf.org/doc/html/rfc7540#section-6.9)
-        if frame.length != 4 {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::FRAME_SIZE_ERROR,
-                b"Invalid dataframe frame size",
-                self.last_stream_id.get(),
-                true,
-            );
-            return data.len();
-        }
-
-        if let Some(content) = self.handle_incomming_payload(data, frame.stream_identifier) {
-            let payload = content.data();
-            let window_size_increment = UInt31WithReserved::from_bytes(payload);
-            let end = content.end;
-            self.read_buffer.with_mut(|rb| rb.reset());
-            if let Some(s) = stream {
-                // SAFETY: s is *mut Stream from self.streams; valid while the map entry exists
-                unsafe { (*s).remote_window_size += window_size_increment.uint31() as u64 };
-            } else if frame.stream_identifier == 0 {
-                self.remote_window_size
-                    .set(self.remote_window_size.get() + window_size_increment.uint31() as u64);
-            }
-            bun_output::scoped_log!(
-                H2FrameParser,
-                "windowSizeIncrement stream {} value {}",
-                frame.stream_identifier,
-                window_size_increment.uint31()
-            );
-            // at this point we try to send more data because we received a window update
-            let _ = self.flush();
-            return end;
-        }
-        // needs more data
-        data.len()
+    /// https://github.com/nodejs/node/blob/v26.3.0/src/node_http2.cc#L1665-L1689
+    fn latin1_to_js(&self, payload: &[u8]) -> JsResult<JSValue> {
+        let global = self.global();
+        bun_core::String::clone_latin1(payload).into_js(&global)
     }
 
-    pub(crate) fn decode_header_block(
-        &self,
-        payload: &[u8],
-        stream: &mut Stream,
-        flags: u8,
-    ) -> JsResult<Option<*mut Stream>> {
-        bun_output::scoped_log!(
-            H2FrameParser,
-            "decodeHeaderBlock isSever: {}",
-            self.is_server.get()
-        );
-
-        let mut offset: usize = 0;
-        let global_object = self.handlers.get().global();
-        if self.handlers.get().vm.is_shutting_down() {
-            return Ok(None);
-        }
-
-        let stream_id = stream.id;
-        let headers = JSValue::create_empty_array(&global_object, 0)?;
-        headers.ensure_still_alive();
-
-        let mut sensitive_headers: JSValue = JSValue::UNDEFINED;
-        let mut malformed = false;
-        let mut single_value_headers = [false; SINGLE_VALUE_HEADERS_LEN];
-        let mut seen_regular_header = false;
-
-        // Stream-level limit violations seen mid-decode. The loop must consume
-        // the whole block regardless: the HPACK dynamic table is
-        // connection-scoped, so abandoning the block midway would desync it
-        // for every other stream. The rejection is applied once after the loop.
-        let mut rejected = false;
-
-        while offset < payload.len() {
-            let header = match self.decode(&payload[offset..]) {
-                Ok(h) => h,
-                Err(_) => {
-                    // RFC 9113 §4.3: a decoding error in a header block is a
-                    // connection error of type COMPRESSION_ERROR.
-                    self.send_go_away(
-                        stream_id,
-                        ErrorCode::COMPRESSION_ERROR,
-                        b"Invalid HPACK header block",
-                        self.last_stream_id.get(),
-                        true,
-                    );
-                    return Ok(None);
-                }
-            };
-            offset += header.next;
-            bun_output::scoped_log!(
-                H2FrameParser,
-                "header {} {}",
-                BStr::new(header.name),
-                BStr::new(header.value)
-            );
-            if self.is_server.get() && header.name == b":status" {
-                self.send_go_away(
-                    stream_id,
-                    ErrorCode::PROTOCOL_ERROR,
-                    b"Server received :status header",
-                    self.last_stream_id.get(),
-                    true,
-                );
-                return Ok(None);
-            }
-
-            // RFC 7540 Section 6.5.2: Calculate header list size
-            // Size = name length + value length + HPACK entry overhead per header
-            stream.header_block_size +=
-                header.name.len() + header.value.len() + HPACK_ENTRY_OVERHEAD;
-            stream.header_block_count += 1;
-
-            // Check against maxHeaderListSize / maxHeaderListPairs.
-            if rejected
-                || stream.header_block_size
-                    > self.local_settings.get().max_header_list_size as usize
-                || (self.max_header_list_pairs.get() as usize) < stream.header_block_count
-            {
-                rejected = true;
-                continue;
-            }
-
-            let is_pseudo_header = header.name.first() == Some(&b':');
-            if is_pseudo_header {
-                if seen_regular_header {
-                    malformed = true;
-                }
-            } else {
-                seen_regular_header = true;
-            }
-            if is_pseudo_header || header.name == b"content-length" {
-                if let Some(idx) = single_value_headers_index_of(header.name) {
-                    if single_value_headers[idx] {
-                        malformed = true;
-                    }
-                    single_value_headers[idx] = true;
-                }
-            }
-
-            if malformed
-                || is_malformed_field_name(header.name)
-                || is_malformed_field_value(header.value)
-                || is_forbidden_connection_specific_header(header.name, header.value)
-                || (is_pseudo_header
-                    && !if self.is_server.get() {
-                        is_valid_request_pseudo_header(header.name)
-                    } else {
-                        is_valid_response_pseudo_header(header.name)
-                    })
-            {
-                malformed = true;
-            } else if let Some(js_header_name) =
-                get_http2_common_string(&global_object, header.well_know as u32)
-            {
-                headers.push(&global_object, js_header_name)?;
-                headers.push(
-                    &global_object,
-                    bun_jsc::bun_string_jsc::create_utf8_for_js(&global_object, header.value)?,
-                )?;
-                if header.never_index {
-                    if sensitive_headers.is_undefined() {
-                        sensitive_headers = JSValue::create_empty_array(&global_object, 0)?;
-                        sensitive_headers.ensure_still_alive();
-                    }
-                    sensitive_headers.push(&global_object, js_header_name)?;
-                }
-            } else {
-                let js_header_name =
-                    bun_jsc::bun_string_jsc::create_utf8_for_js(&global_object, header.name)?;
-                let js_header_value =
-                    bun_jsc::bun_string_jsc::create_utf8_for_js(&global_object, header.value)?;
-
-                if header.never_index {
-                    if sensitive_headers.is_undefined() {
-                        sensitive_headers = JSValue::create_empty_array(&global_object, 0)?;
-                        sensitive_headers.ensure_still_alive();
-                    }
-                    sensitive_headers.push(&global_object, js_header_name)?;
-                }
-
-                headers.push(&global_object, js_header_name)?;
-                headers.push(&global_object, js_header_value)?;
-
-                js_header_name.ensure_still_alive();
-                js_header_value.ensure_still_alive();
-            }
-        }
-
-        if rejected {
-            self.rejected_streams.set(self.rejected_streams.get() + 1);
-            if self.max_rejected_streams.get() <= self.rejected_streams.get() {
-                self.send_go_away(
-                    stream_id,
-                    ErrorCode::ENHANCE_YOUR_CALM,
-                    b"ENHANCE_YOUR_CALM",
-                    self.last_stream_id.get(),
-                    true,
-                );
-            } else {
-                self.end_stream(stream, ErrorCode::ENHANCE_YOUR_CALM);
-            }
-            return Ok(None);
-        }
-
-        if malformed {
-            self.end_stream(stream, ErrorCode::PROTOCOL_ERROR);
-            return Ok(self.streams.get().get(&stream_id).copied());
-        }
-
-        self.dispatch_with_3_extra(
-            JSH2FrameParser::Gc::onStreamHeaders,
-            stream.get_identifier(),
-            headers,
-            sensitive_headers,
-            JSValue::js_number(flags as f64),
-        );
-        Ok(self.streams.get().get(&stream_id).copied())
-    }
-
-    pub(crate) fn handle_data_frame(
-        &self,
-        frame: FrameHeader,
-        data: &[u8],
-        stream_: Option<*mut Stream>,
-    ) -> usize {
-        bun_output::scoped_log!(
-            H2FrameParser,
-            "handleDataFrame {} data.len: {}",
-            if self.is_server.get() {
-                "server"
-            } else {
-                "client"
-            },
-            data.len()
-        );
-        self.read_buffer.with_mut(|rb| rb.reset());
-
-        let Some(stream_ptr) = stream_ else {
-            bun_output::scoped_log!(
-                H2FrameParser,
-                "received data frame on stream that does not exist"
-            );
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::PROTOCOL_ERROR,
-                b"Data frame on connection stream",
-                self.last_stream_id.get(),
-                true,
-            );
-            return data.len();
+    /// Calls `streamStart` for a new table entry and keeps the JS stream it returns.
+    fn announce_stream(&self, stream: &Stream) {
+        let Some(this_value) = self.strong_this.get().try_get() else {
+            return;
         };
-        // SAFETY: stream_ptr is a *mut Stream stored in self.streams (heap::alloc); valid for the lifetime of the entry, exclusive access reshaped for borrowck
-        let mut stream = unsafe { &mut *stream_ptr };
-
-        let max_frame_size = self.local_settings.get().max_frame_size;
-        if frame.length > max_frame_size {
-            bun_output::scoped_log!(
-                H2FrameParser,
-                "received data frame with length: {} and max frame size: {}",
-                frame.length,
-                max_frame_size
-            );
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::FRAME_SIZE_ERROR,
-                b"Invalid dataframe frame size",
-                self.last_stream_id.get(),
-                true,
-            );
-            return data.len();
-        }
-
-        let end: usize = (self.remaining_length.get() as usize).min(data.len());
-        let mut payload = &data[0..end];
-        // window size considering the full frame.length received so far
-        self.adjust_window_size(Some(stream), payload.len() as u32);
-        // SAFETY: stream_ptr unchanged; re-borrow after intervening call (borrowck reshape)
-        stream = unsafe { &mut *stream_ptr };
-        let previous_remaining_length: isize = self.remaining_length.get() as isize;
-
-        self.remaining_length
-            .set(self.remaining_length.get() - i32::try_from(end).expect("int cast"));
-        let mut padding: u8 = 0;
-        let padded = frame.flags & DataFrameFlags::PADDED as u8 != 0;
-        if padded {
-            if frame.length < 1 {
-                // PADDED flag set but no room for the Pad Length octet
-                self.send_go_away(
-                    frame.stream_identifier,
-                    ErrorCode::FRAME_SIZE_ERROR,
-                    b"Invalid data frame size",
-                    self.last_stream_id.get(),
-                    true,
-                );
-                return data.len();
-            }
-            if let Some(p) = stream.padding {
-                padding = p;
-            } else {
-                if payload.is_empty() {
-                    // await more data because we need to know the padding length
-                    return data.len();
-                }
-                padding = payload[0];
-                stream.padding = Some(payload[0]);
-            }
-            // RFC 7540 Section 6.1: If the length of the padding is the length of
-            // the frame payload or greater, the recipient MUST treat this as a
-            // connection error of type PROTOCOL_ERROR. Validate before computing
-            // `data_region_end = frame.length - padding` below to avoid underflow.
-            if padding as usize >= frame.length as usize {
-                self.send_go_away(
-                    frame.stream_identifier,
-                    ErrorCode::PROTOCOL_ERROR,
-                    b"Invalid data frame padding",
-                    self.last_stream_id.get(),
-                    true,
-                );
-                return data.len();
-            }
-        }
-        if self.remaining_length.get() < 0 {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::FRAME_SIZE_ERROR,
-                b"Invalid data frame size",
-                self.last_stream_id.get(),
-                true,
-            );
-            return data.len();
-        }
-        let mut emitted = false;
-
-        let start_idx =
-            (frame.length as usize) - usize::try_from(previous_remaining_length).expect("int cast");
-        if start_idx < 1 && padded && !payload.is_empty() {
-            // Skip the Pad Length octet. Keyed on the PADDED flag rather than
-            // `padding > 0` because Pad Length = 0 is valid (RFC 7540 Section 6.1)
-            // and must still be stripped.
-            payload = &payload[1..];
-        }
-
-        if !payload.is_empty() {
-            // amount of data received so far
-            let received_size = frame.length as i32 - self.remaining_length.get();
-            let data_region_end: usize = frame.length as usize - padding as usize;
-            let data_region_start: usize = if padded { start_idx.max(1) } else { start_idx };
-            let max_payload_size: usize = data_region_end.saturating_sub(data_region_start);
-            payload = &payload[0..payload.len().min(max_payload_size)];
-            bun_output::scoped_log!(
-                H2FrameParser,
-                "received_size: {} max_payload_size: {} padding: {} payload.len: {}",
-                received_size,
-                max_payload_size,
-                padding,
-                payload.len()
-            );
-
-            if !payload.is_empty() {
-                // no padding, just emit the data
-                let global = self.handlers.get().global();
-                let chunk = self
-                    .handlers
-                    .get()
-                    .binary_type
-                    .to_js(payload, &global)
-                    .unwrap_or(JSValue::ZERO);
-                // TODO: properly propagate exception upwards
-                self.dispatch_with_extra(
-                    JSH2FrameParser::Gc::onStreamData,
-                    stream.get_identifier(),
-                    chunk,
-                );
-                emitted = true;
-            }
-        }
-        if self.remaining_length.get() == 0 {
-            self.current_frame.set(None);
-            stream.padding = None;
-            if emitted {
-                stream = match self.streams.get().get(&frame.stream_identifier).copied() {
-                    // SAFETY: s is *mut Stream from self.streams (heap::alloc); valid while the map entry exists
-                    Some(s) => unsafe { &mut *s },
-                    None => return end,
-                };
-            }
-            if frame.flags & DataFrameFlags::END_STREAM as u8 != 0 {
-                let identifier = stream.get_identifier();
-                identifier.ensure_still_alive();
-
-                if stream.state == StreamState::HALF_CLOSED_LOCAL {
-                    stream.state = StreamState::CLOSED;
-                    stream.free_resources::<false>(self);
-                } else {
-                    stream.state = StreamState::HALF_CLOSED_REMOTE;
-                }
-                self.dispatch_with_extra(
-                    JSH2FrameParser::Gc::onStreamEnd,
-                    identifier,
-                    JSValue::js_number(stream.state as u8 as f64),
-                );
-            }
-        }
-
-        end
-    }
-
-    pub(crate) fn handle_go_away_frame(
-        &self,
-        frame: FrameHeader,
-        data: &[u8],
-        _stream_: Option<*mut Stream>,
-    ) -> usize {
-        bun_output::scoped_log!(
-            H2FrameParser,
-            "handleGoAwayFrame {} {}",
-            frame.stream_identifier,
-            BStr::new(data)
-        );
-        if frame.stream_identifier != 0 {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::PROTOCOL_ERROR,
-                b"GoAway frame on stream",
-                self.last_stream_id.get(),
-                true,
-            );
-            return data.len();
-        }
-        if frame.length < 8 || frame.length > self.local_settings.get().max_frame_size {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::FRAME_SIZE_ERROR,
-                b"invalid GoAway frame size",
-                self.last_stream_id.get(),
-                true,
-            );
-            return data.len();
-        }
-
-        if let Some(content) = self.handle_incomming_payload(data, frame.stream_identifier) {
-            let payload = content.data();
-            let error_code = u32_from_bytes(&payload[4..8]);
-            let global = self.handlers.get().global();
-            let chunk = self
-                .handlers
-                .get()
-                .binary_type
-                .to_js(&payload[8..], &global)
-                .unwrap_or(JSValue::ZERO);
-            // TODO: properly propagate exception upwards
-            let end = content.end;
-            self.read_buffer.with_mut(|rb| rb.reset());
-            self.dispatch_with_2_extra(
-                JSH2FrameParser::Gc::onGoAway,
-                JSValue::js_number(error_code as f64),
-                JSValue::js_number(self.last_stream_id.get() as f64),
-                chunk,
-            );
-            return end;
-        }
-        data.len()
-    }
-
-    fn string_or_empty_to_js(&self, payload: &[u8]) -> JsResult<JSValue> {
-        let global = self.handlers.get().global();
-        if payload.is_empty() {
-            return BunString::empty().to_js(&global);
-        }
-        bun_jsc::bun_string_jsc::create_utf8_for_js(&global, payload)
-    }
-
-    pub(crate) fn handle_origin_frame(
-        &self,
-        frame: FrameHeader,
-        data: &[u8],
-        _: Option<*mut Stream>,
-    ) -> JsResult<usize> {
-        bun_output::scoped_log!(H2FrameParser, "handleOriginFrame {}", BStr::new(data));
-        if self.is_server.get() {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::PROTOCOL_ERROR,
-                b"ORIGIN frame on server",
-                self.last_stream_id.get(),
-                true,
-            );
-            return Ok(data.len());
-        }
-        if frame.stream_identifier != 0 {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::PROTOCOL_ERROR,
-                b"ORIGIN frame on stream",
-                self.last_stream_id.get(),
-                true,
-            );
-            return Ok(data.len());
-        }
-        if let Some(content) = self.handle_incomming_payload(data, frame.stream_identifier) {
-            let mut payload = content.data();
-            let mut origin_value: JSValue = JSValue::UNDEFINED;
-            let mut count: usize = 0;
-            let end = content.end;
-            self.read_buffer.with_mut(|rb| rb.reset());
-
-            let global = self.handlers.get().global();
-            while !payload.is_empty() {
-                if payload.len() < 2 {
-                    bun_output::scoped_log!(
-                        H2FrameParser,
-                        "error reading ORIGIN frame size: short read"
-                    );
-                    self.send_go_away(
-                        frame.stream_identifier,
-                        ErrorCode::FRAME_SIZE_ERROR,
-                        b"invalid ORIGIN frame size",
-                        self.last_stream_id.get(),
-                        true,
-                    );
-                    return Ok(end);
-                }
-                let origin_length = u16::from_be_bytes([payload[0], payload[1]]) as usize;
-                let mut origin_str = &payload[2..];
-                if origin_str.len() < origin_length {
-                    self.send_go_away(
-                        frame.stream_identifier,
-                        ErrorCode::FRAME_SIZE_ERROR,
-                        b"invalid ORIGIN frame size",
-                        self.last_stream_id.get(),
-                        true,
-                    );
-                    return Ok(end);
-                }
-                origin_str = &origin_str[0..origin_length];
-                if count == 0 {
-                    origin_value = self.string_or_empty_to_js(origin_str)?;
-                    origin_value.ensure_still_alive();
-                } else if count == 1 {
-                    // need to create an array
-                    let array = JSValue::create_empty_array(&global, 0)?;
-                    array.ensure_still_alive();
-                    array.push(&global, origin_value)?;
-                    array.push(&global, self.string_or_empty_to_js(origin_str)?)?;
-                    origin_value = array;
-                } else {
-                    // we already have an array, just add the origin to it
-                    origin_value.push(&global, self.string_or_empty_to_js(origin_str)?)?;
-                }
-                count += 1;
-                payload = &payload[origin_length + 2..];
-            }
-
-            self.dispatch(JSH2FrameParser::Gc::onOrigin, origin_value);
-            return Ok(end);
-        }
-        Ok(data.len())
-    }
-
-    pub(crate) fn handle_altsvc_frame(
-        &self,
-        frame: FrameHeader,
-        data: &[u8],
-        stream_: Option<*mut Stream>,
-    ) -> JsResult<usize> {
-        bun_output::scoped_log!(H2FrameParser, "handleAltsvcFrame {}", BStr::new(data));
-        if self.is_server.get() {
-            // client should not send ALTSVC frame
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::PROTOCOL_ERROR,
-                b"ALTSVC frame on server",
-                self.last_stream_id.get(),
-                true,
-            );
-            return Ok(data.len());
-        }
-        if let Some(content) = self.handle_incomming_payload(data, frame.stream_identifier) {
-            let payload = content.data();
-            let end = content.end;
-            self.read_buffer.with_mut(|rb| rb.reset());
-
-            if payload.len() < 2 {
-                self.send_go_away(
-                    frame.stream_identifier,
-                    ErrorCode::FRAME_SIZE_ERROR,
-                    b"invalid ALTSVC frame size",
-                    self.last_stream_id.get(),
-                    true,
-                );
-                return Ok(end);
-            }
-            let origin_length = u16::from_be_bytes([payload[0], payload[1]]) as usize;
-            let origin_and_value = &payload[2..];
-
-            if origin_and_value.len() < origin_length {
-                self.send_go_away(
-                    frame.stream_identifier,
-                    ErrorCode::FRAME_SIZE_ERROR,
-                    b"invalid ALTSVC frame size",
-                    self.last_stream_id.get(),
-                    true,
-                );
-                return Ok(end);
-            }
-            if frame.stream_identifier != 0 && stream_.is_none() {
-                // dont error but stream dont exist so we can ignore it
-                return Ok(end);
-            }
-
-            self.dispatch_with_2_extra(
-                JSH2FrameParser::Gc::onAltSvc,
-                self.string_or_empty_to_js(&origin_and_value[0..origin_length])?,
-                self.string_or_empty_to_js(&origin_and_value[origin_length..])?,
-                JSValue::js_number(frame.stream_identifier as f64),
-            );
-            return Ok(end);
-        }
-        Ok(data.len())
-    }
-
-    pub(crate) fn handle_rst_stream_frame(
-        &self,
-        frame: FrameHeader,
-        data: &[u8],
-        stream_: Option<*mut Stream>,
-    ) -> usize {
-        bun_output::scoped_log!(H2FrameParser, "handleRSTStreamFrame {}", BStr::new(data));
-        let Some(stream_ptr) = stream_ else {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::PROTOCOL_ERROR,
-                b"RST_STREAM frame on connection stream",
-                self.last_stream_id.get(),
-                true,
-            );
-            return data.len();
+        let Some(ctx_value) = js::context_get_cached(this_value) else {
+            return;
         };
-        // SAFETY: stream_ptr is a *mut Stream stored in self.streams (heap::alloc); valid for the lifetime of the entry, exclusive access reshaped for borrowck
-        let stream = unsafe { &mut *stream_ptr };
-
-        if frame.length != 4 {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::FRAME_SIZE_ERROR,
-                b"invalid RST_STREAM frame size",
-                self.last_stream_id.get(),
-                true,
-            );
-            return data.len();
-        }
-
-        if stream.is_waiting_more_headers {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::PROTOCOL_ERROR,
-                b"Headers frame without continuation",
-                self.last_stream_id.get(),
-                true,
-            );
-            return data.len();
-        }
-
-        if let Some(content) = self.handle_incomming_payload(data, frame.stream_identifier) {
-            let payload = content.data();
-            let rst_code = u32_from_bytes(payload);
-            stream.rst_code = rst_code;
-            let end = content.end;
-            self.read_buffer.with_mut(|rb| rb.reset());
-            stream.state = StreamState::CLOSED;
-            let identifier = stream.get_identifier();
-            identifier.ensure_still_alive();
-            stream.free_resources::<false>(self);
-            if rst_code == ErrorCode::NO_ERROR.0 {
-                self.dispatch_with_extra(
-                    JSH2FrameParser::Gc::onStreamEnd,
-                    identifier,
-                    JSValue::js_number(stream.state as u8 as f64),
-                );
-            } else {
-                self.dispatch_with_extra(
-                    JSH2FrameParser::Gc::onStreamError,
-                    identifier,
-                    JSValue::js_number(rst_code as f64),
-                );
-            }
-            return end;
-        }
-        data.len()
-    }
-
-    pub(crate) fn handle_ping_frame(
-        &self,
-        frame: FrameHeader,
-        data: &[u8],
-        _stream_: Option<*mut Stream>,
-    ) -> usize {
-        if frame.stream_identifier != 0 {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::PROTOCOL_ERROR,
-                b"Ping frame on stream",
-                self.last_stream_id.get(),
-                true,
-            );
-            return data.len();
-        }
-
-        if frame.length != 8 {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::FRAME_SIZE_ERROR,
-                b"Invalid ping frame size",
-                self.last_stream_id.get(),
-                true,
-            );
-            return data.len();
-        }
-
-        if let Some(content) = self.handle_incomming_payload(data, frame.stream_identifier) {
-            let payload = content.data();
-            let is_not_ack = frame.flags & PingFrameFlags::ACK as u8 == 0;
-            let end = content.end;
-            // PORT NOTE: Zig resets readBuffer before send_ping(payload); reset() only clears len
-            // so the bytes stay readable. Copy out anyway so send_ping/to_js below don't depend on
-            // that subtlety once read_buffer is mutated further.
-            let payload_owned = payload.to_vec();
-            self.read_buffer.with_mut(|rb| rb.reset());
-
-            // if is not ACK send response
-            if is_not_ack {
-                if self.get_session_memory_usage() > self.max_session_memory.get() as usize {
-                    self.send_go_away(
-                        frame.stream_identifier,
-                        ErrorCode::ENHANCE_YOUR_CALM,
-                        b"ENHANCE_YOUR_CALM",
-                        self.last_stream_id.get(),
-                        true,
-                    );
-                    return end;
-                }
-                self.send_ping(true, &payload_owned);
-            } else {
-                self.out_standing_pings
-                    .set(self.out_standing_pings.get().saturating_sub(1));
-            }
-            let global = self.handlers.get().global();
-            let buffer = self
-                .handlers
-                .get()
-                .binary_type
-                .to_js(&payload_owned, &global)
-                .unwrap_or(JSValue::ZERO);
-            // TODO: properly propagate exception upwards
-            self.dispatch_with_extra(
-                JSH2FrameParser::Gc::onPing,
-                buffer,
-                JSValue::from(!is_not_ack),
-            );
-            return end;
-        }
-        data.len()
-    }
-
-    pub(crate) fn handle_priority_frame(
-        &self,
-        frame: FrameHeader,
-        data: &[u8],
-        stream_: Option<*mut Stream>,
-    ) -> usize {
-        if frame.length as usize != StreamPriority::BYTE_SIZE {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::FRAME_SIZE_ERROR,
-                b"invalid Priority frame size",
-                self.last_stream_id.get(),
-                true,
-            );
-            return data.len();
-        }
-        let Some(stream_ptr) = stream_ else {
-            if frame.stream_identifier != 0 {
-                // PRIORITY on an idle/closed stream is permitted (RFC 9113 §5.3.4); ignore it.
-                if let Some(content) = self.handle_incomming_payload(data, frame.stream_identifier)
-                {
-                    self.read_buffer.with_mut(|rb| rb.reset());
-                    return content.end;
-                }
-                return data.len();
-            }
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::PROTOCOL_ERROR,
-                b"Priority frame on connection stream",
-                self.last_stream_id.get(),
-                true,
-            );
-            return data.len();
+        let Some(callback) = js::on_stream_start_get_cached(this_value) else {
+            return;
         };
-        // SAFETY: stream_ptr is a *mut Stream stored in self.streams (heap::alloc); valid for the lifetime of the entry, exclusive access reshaped for borrowck
-        let stream = unsafe { &mut *stream_ptr };
-
-        if let Some(content) = self.handle_incomming_payload(data, frame.stream_identifier) {
-            let payload = content.data();
-            let end = content.end;
-
-            let mut priority = StreamPriority::default();
-            StreamPriority::from(&mut priority, payload);
-            self.read_buffer.with_mut(|rb| rb.reset());
-
-            let stream_identifier = UInt31WithReserved::from(priority.stream_identifier);
-            if stream_identifier.uint31() == stream.id {
-                self.send_go_away(
-                    stream.id,
-                    ErrorCode::PROTOCOL_ERROR,
-                    b"Priority frame with self dependency",
-                    self.last_stream_id.get(),
-                    true,
-                );
-                return end;
-            }
-            stream.stream_dependency = stream_identifier.uint31();
-            stream.exclusive = stream_identifier.reserved();
-            stream.weight = priority.weight as u16;
-
-            return end;
-        }
-        data.len()
-    }
-
-    /// RFC 7540 Section 6.10: Handle CONTINUATION frame (type=0x9).
-    pub(crate) fn handle_continuation_frame(
-        &self,
-        frame: FrameHeader,
-        data: &[u8],
-        stream_: Option<*mut Stream>,
-    ) -> JsResult<usize> {
-        bun_output::scoped_log!(H2FrameParser, "handleContinuationFrame");
-        let Some(stream_ptr) = stream_ else {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::PROTOCOL_ERROR,
-                b"Continuation on connection stream",
-                self.last_stream_id.get(),
-                true,
-            );
-            return Ok(data.len());
-        };
-        // SAFETY: stream_ptr is a *mut Stream stored in self.streams (heap::alloc); valid for the lifetime of the entry, exclusive access reshaped for borrowck
-        let mut stream = unsafe { &mut *stream_ptr };
-
-        if !stream.is_waiting_more_headers {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::PROTOCOL_ERROR,
-                b"Continuation without headers",
-                self.last_stream_id.get(),
-                true,
-            );
-            return Ok(data.len());
-        }
-        if frame.length > self.local_settings.get().max_frame_size {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::FRAME_SIZE_ERROR,
-                b"invalid Continuation frame size",
-                self.last_stream_id.get(),
-                true,
-            );
-            return Ok(data.len());
-        }
-        if let Some(content) = self.handle_incomming_payload(data, frame.stream_identifier) {
-            let payload = content.data();
-            let end = content.end;
-            self.read_buffer.with_mut(|rb| rb.reset());
-            if stream.pending_header_block.len() + payload.len()
-                > self.local_settings.get().max_header_list_size as usize
-            {
-                // Cap the buffered compressed block at max_header_list_size as a
-                // DoS bound; the decoded list size is checked separately in
-                // decode_header_block.
-                self.send_go_away(
-                    frame.stream_identifier,
-                    ErrorCode::ENHANCE_YOUR_CALM,
-                    b"ENHANCE_YOUR_CALM",
-                    self.last_stream_id.get(),
-                    true,
-                );
-                return Ok(end);
-            }
-            stream.pending_header_block.extend_from_slice(payload);
-            if frame.flags & HeadersFrameFlags::END_HEADERS as u8 == 0 {
-                // keep buffering until END_HEADERS arrives
-                return Ok(end);
-            }
-            stream.is_waiting_more_headers = false;
-            self.expecting_continuation.set(0);
-            // Take ownership of the buffer so re-entrant parser calls from the
-            // onStreamHeaders dispatch can't alias or free the bytes being decoded.
-            let block = core::mem::take(&mut stream.pending_header_block);
-            // Report the original HEADERS frame's flags (plus END_HEADERS now
-            // that the block is complete), not the CONTINUATION frame's.
-            let block_flags = stream.pending_header_flags | HeadersFrameFlags::END_HEADERS as u8;
-            stream = match self.decode_header_block(&block, stream, block_flags)? {
-                // SAFETY: s is *mut Stream from self.streams (heap::alloc); valid while the map entry exists
-                Some(s) => unsafe { &mut *s },
-                None => return Ok(end),
-            };
-            // END_STREAM finalization was deferred by handle_headers_frame
-            // until the complete header block had been dispatched.
-            if stream.end_after_headers {
-                self.finish_headers_end_stream(stream);
-            }
-            return Ok(end);
-        }
-
-        // needs more data
-        Ok(data.len())
-    }
-
-    /// Finalize a stream whose HEADERS frame carried END_STREAM, after the
-    /// complete header block has been decoded and dispatched.
-    fn finish_headers_end_stream(&self, stream: &mut Stream) {
-        // The stream can be reset (req.close(), AbortSignal) between the
-        // HEADERS fragment and the CONTINUATION that completes the block;
-        // don't regress a CLOSED stream or dispatch onStreamEnd after
-        // onStreamError.
-        if stream.state == StreamState::CLOSED {
+        let global = self.global();
+        if global.has_exception() {
             return;
         }
-        let identifier = stream.get_identifier();
-        identifier.ensure_still_alive();
-
-        // no more continuation headers we can call it closed
-        if stream.state == StreamState::HALF_CLOSED_LOCAL {
-            stream.state = StreamState::CLOSED;
-            stream.free_resources::<false>(self);
-        } else {
-            stream.state = StreamState::HALF_CLOSED_REMOTE;
-        }
-        self.dispatch_with_extra(
-            JSH2FrameParser::Gc::onStreamEnd,
-            identifier,
-            JSValue::js_number(stream.state as u8 as f64),
-        );
-    }
-
-    pub(crate) fn handle_headers_frame(
-        &self,
-        frame: FrameHeader,
-        data: &[u8],
-        stream_: Option<*mut Stream>,
-    ) -> JsResult<usize> {
-        bun_output::scoped_log!(
-            H2FrameParser,
-            "handleHeadersFrame {}",
-            if self.is_server.get() {
-                "server"
-            } else {
-                "client"
-            }
-        );
-        let Some(stream_ptr) = stream_ else {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::PROTOCOL_ERROR,
-                b"Headers frame on connection stream",
-                self.last_stream_id.get(),
-                true,
-            );
-            return Ok(data.len());
-        };
-        // SAFETY: stream_ptr is a *mut Stream stored in self.streams (heap::alloc); valid for the lifetime of the entry, exclusive access reshaped for borrowck
-        let mut stream = unsafe { &mut *stream_ptr };
-
-        if frame.length > self.local_settings.get().max_frame_size {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::FRAME_SIZE_ERROR,
-                b"invalid Headers frame size",
-                self.last_stream_id.get(),
-                true,
-            );
-            return Ok(data.len());
-        }
-
-        if stream.is_waiting_more_headers {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::PROTOCOL_ERROR,
-                b"Headers frame without continuation",
-                self.last_stream_id.get(),
-                true,
-            );
-            return Ok(data.len());
-        }
-
-        if let Some(content) = self.handle_incomming_payload(data, frame.stream_identifier) {
-            let payload = content.data();
-            let mut offset: usize = 0;
-            let mut padding: usize = 0;
-            let end_ = content.end;
-            self.read_buffer.with_mut(|rb| rb.reset());
-
-            if frame.flags & HeadersFrameFlags::PADDED as u8 != 0 {
-                if payload.len() < 1 {
-                    self.send_go_away(
-                        frame.stream_identifier,
-                        ErrorCode::FRAME_SIZE_ERROR,
-                        b"invalid Headers frame size",
-                        self.last_stream_id.get(),
-                        true,
-                    );
-                    return Ok(end_);
-                }
-                // padding length
-                padding = payload[0] as usize;
-                offset += 1;
-            }
-            if frame.flags & HeadersFrameFlags::PRIORITY as u8 != 0 {
-                // skip priority (client dont need to care about it)
-                offset += 5;
-            }
-            if offset > payload.len() {
-                self.send_go_away(
-                    frame.stream_identifier,
-                    ErrorCode::FRAME_SIZE_ERROR,
-                    b"invalid Headers frame size",
-                    self.last_stream_id.get(),
-                    true,
-                );
-                return Ok(end_);
-            }
-            if padding > payload.len() - offset {
-                self.send_go_away(
-                    frame.stream_identifier,
-                    ErrorCode::PROTOCOL_ERROR,
-                    b"invalid Headers frame padding",
-                    self.last_stream_id.get(),
-                    true,
-                );
-                return Ok(end_);
-            }
-            let end = payload.len() - padding;
-            stream.end_after_headers = frame.flags & HeadersFrameFlags::END_STREAM as u8 != 0;
-            stream.header_block_size = 0;
-            stream.header_block_count = 0;
-            stream.pending_header_block.clear();
-            stream.is_waiting_more_headers =
-                frame.flags & HeadersFrameFlags::END_HEADERS as u8 == 0;
-            if stream.is_waiting_more_headers {
-                // Buffer fragments until END_HEADERS (RFC 9113 §4.3); the block is
-                // decoded and END_STREAM finalized in handle_continuation_frame so
-                // the JS event order stays onStreamHeaders -> onStreamEnd.
-                let fragment = &payload[offset..end];
-                if fragment.len() > self.local_settings.get().max_header_list_size as usize {
-                    // Cap the buffered compressed block at max_header_list_size
-                    // as a DoS bound; the decoded list size is checked separately
-                    // in decode_header_block.
-                    self.send_go_away(
-                        frame.stream_identifier,
-                        ErrorCode::ENHANCE_YOUR_CALM,
-                        b"ENHANCE_YOUR_CALM",
-                        self.last_stream_id.get(),
-                        true,
-                    );
-                    return Ok(end_);
-                }
-                stream.pending_header_block.extend_from_slice(fragment);
-                stream.pending_header_flags = frame.flags;
-                self.expecting_continuation.set(frame.stream_identifier);
-                return Ok(end_);
-            }
-            stream = match self.decode_header_block(&payload[offset..end], stream, frame.flags)? {
-                // SAFETY: s is *mut Stream from self.streams (heap::alloc); valid while the map entry exists
-                Some(s) => unsafe { &mut *s },
-                None => return Ok(end_),
-            };
-            if stream.end_after_headers {
-                self.finish_headers_end_stream(stream);
-            }
-            return Ok(end_);
-        }
-
-        // needs more data
-        Ok(data.len())
-    }
-
-    pub(crate) fn handle_settings_frame(&self, frame: FrameHeader, data: &[u8]) -> usize {
-        let is_ack = frame.flags & SettingsFlags::ACK as u8 != 0;
-
-        bun_output::scoped_log!(
-            H2FrameParser,
-            "handleSettingsFrame {} isACK {}",
-            if self.is_server.get() {
-                "server"
-            } else {
-                "client"
-            },
-            is_ack
-        );
-        if frame.stream_identifier != 0 {
-            self.send_go_away(
-                frame.stream_identifier,
-                ErrorCode::PROTOCOL_ERROR,
-                b"Settings frame on connection stream",
-                self.last_stream_id.get(),
-                true,
-            );
-            return data.len();
-        }
-        // defer if (!isACK) this.sendSettingsACK();
-        let send_ack_on_exit = !is_ack;
-
-        let setting_byte_size = SettingsPayloadUnit::BYTE_SIZE;
-        if frame.length > 0 {
-            if is_ack || !(frame.length as usize).is_multiple_of(setting_byte_size) {
-                bun_output::scoped_log!(H2FrameParser, "invalid settings frame size");
-                self.send_go_away(
-                    frame.stream_identifier,
-                    ErrorCode::FRAME_SIZE_ERROR,
-                    b"Invalid settings frame size",
-                    self.last_stream_id.get(),
-                    true,
-                );
-                if send_ack_on_exit {
-                    self.send_settings_ack();
-                }
-                return data.len();
-            }
-        } else {
-            if is_ack {
-                // we received an ACK
-                bun_output::scoped_log!(H2FrameParser, "settings frame ACK");
-
-                // we can now write any request
-                if self.outstanding_settings.get() > 0 {
-                    self.outstanding_settings
-                        .set(self.outstanding_settings.get() - 1);
-
-                    // Per RFC 7540 Section 6.9.2: When INITIAL_WINDOW_SIZE changes, adjust
-                    // all existing stream windows by the difference.
-                    if self.outstanding_settings.get() == 0
-                        && self.local_settings.get().initial_window_size as u64
-                            != DEFAULT_WINDOW_SIZE
-                    {
-                        let old_size: i64 = DEFAULT_WINDOW_SIZE as i64;
-                        let new_size: i64 = self.local_settings.get().initial_window_size as i64;
-                        let delta = new_size - old_size;
-                        for (_, item) in self.streams.get().iter() {
-                            // SAFETY: item is &*mut Stream from streams.iter(); the boxed Stream outlives the iteration
-                            let stream = unsafe { &mut **item };
-                            if delta >= 0 {
-                                stream.window_size = stream
-                                    .window_size
-                                    .saturating_add(u64::try_from(delta).expect("int cast"));
-                            } else {
-                                stream.window_size = stream
-                                    .window_size
-                                    .saturating_sub(u64::try_from(-delta).expect("int cast"));
-                            }
-                        }
-                        bun_output::scoped_log!(
-                            H2FrameParser,
-                            "adjusted stream windows by delta {} (old: {}, new: {})",
-                            delta,
-                            old_size,
-                            new_size
-                        );
-                    }
-                }
-
-                let global = self.handlers.get().global();
-                self.dispatch(
-                    JSH2FrameParser::Gc::onLocalSettings,
-                    self.local_settings.get().to_js(&global),
-                );
-            } else {
-                bun_output::scoped_log!(
-                    H2FrameParser,
-                    "empty settings has remoteSettings? {}",
-                    self.remote_settings.get().is_some()
-                );
-                if self.remote_settings.get().is_none() {
-                    // ok empty settings so default settings
-                    let remote_settings = FullSettingsPayload::default();
-                    self.remote_settings.set(Some(remote_settings));
-                    let _iws = remote_settings.initial_window_size;
-                    bun_output::scoped_log!(
-                        H2FrameParser,
-                        "remoteSettings.initialWindowSize: {} {} {}",
-                        _iws,
-                        self.remote_used_window_size.get(),
-                        self.remote_window_size.get()
-                    );
-
-                    if remote_settings.initial_window_size as u64 >= self.remote_window_size.get() {
-                        for (_, item) in self.streams.get().iter() {
-                            // SAFETY: item is &*mut Stream from streams.iter(); the boxed Stream outlives the iteration
-                            let stream = unsafe { &mut **item };
-                            if remote_settings.initial_window_size as u64
-                                >= stream.remote_window_size
-                            {
-                                stream.remote_window_size =
-                                    remote_settings.initial_window_size as u64;
-                            }
-                        }
-                    }
-                    let global = self.handlers.get().global();
-                    self.dispatch(
-                        JSH2FrameParser::Gc::onRemoteSettings,
-                        remote_settings.to_js(&global),
-                    );
-                }
-                // defer chain (reverse order)
-                self.increment_window_size_if_needed();
-                let _ = self.flush();
-            }
-
-            self.current_frame.set(None);
-            if send_ack_on_exit {
-                self.send_settings_ack();
-            }
-            return 0;
-        }
-        if let Some(content) = self.handle_incomming_payload(data, frame.stream_identifier) {
-            let mut remote_settings: FullSettingsPayload =
-                self.remote_settings.get().unwrap_or_default();
-            let mut i: usize = 0;
-            let payload = content.data();
-            let end = content.end;
-            while i < payload.len() {
-                let mut unit = SettingsPayloadUnit::default();
-                SettingsPayloadUnit::from::<true>(&mut unit, &payload[i..i + setting_byte_size], 0);
-                if SettingsType(unit.type_) == SettingsType::SETTINGS_MAX_FRAME_SIZE
-                    && (unit.value < 16384 || unit.value > MAX_FRAME_SIZE)
-                {
-                    self.read_buffer.with_mut(|rb| rb.reset());
-                    self.send_go_away(
-                        frame.stream_identifier,
-                        ErrorCode::PROTOCOL_ERROR,
-                        b"Invalid SETTINGS_MAX_FRAME_SIZE",
-                        self.last_stream_id.get(),
-                        true,
-                    );
-                    return end;
-                }
-                remote_settings.update_with(unit);
-                let (_ut, _uv) = (unit.type_, unit.value);
-                bun_output::scoped_log!(
-                    H2FrameParser,
-                    "remoteSettings: {} {} isServer: {}",
-                    _ut,
-                    _uv,
-                    self.is_server.get()
-                );
-                i += setting_byte_size;
-            }
-            self.read_buffer.with_mut(|rb| rb.reset());
-            self.remote_settings.set(Some(remote_settings));
-            let _iws = remote_settings.initial_window_size;
-            bun_output::scoped_log!(
-                H2FrameParser,
-                "remoteSettings.initialWindowSize: {} {} {}",
-                _iws,
-                self.remote_used_window_size.get(),
-                self.remote_window_size.get()
-            );
-            if remote_settings.initial_window_size as u64 >= self.remote_window_size.get() {
-                for (_, item) in self.streams.get().iter() {
-                    // SAFETY: item is &*mut Stream from streams.iter(); the boxed Stream outlives the iteration
-                    let stream = unsafe { &mut **item };
-                    if remote_settings.initial_window_size as u64 >= stream.remote_window_size {
-                        stream.remote_window_size = remote_settings.initial_window_size as u64;
-                    }
-                }
-            }
-            let global = self.handlers.get().global();
-            self.dispatch(
-                JSH2FrameParser::Gc::onRemoteSettings,
-                remote_settings.to_js(&global),
-            );
-            // defer chain
-            self.increment_window_size_if_needed();
-            let _ = self.flush();
-            if send_ack_on_exit {
-                self.send_settings_ack();
-            }
-            return end;
-        }
-        // needs more data
-        if send_ack_on_exit {
-            self.send_settings_ack();
-        }
-        data.len()
-    }
-
-    /// Returned *Stream is heap-allocated and stable for the lifetime of this H2FrameParser.
-    fn handle_received_stream_id(&self, stream_identifier: u32) -> Option<*mut Stream> {
-        // connection stream
-        if stream_identifier == 0 {
-            return None;
-        }
-
-        // already exists
-        if let Some(stream) = self.streams.get().get(&stream_identifier).copied() {
-            return Some(stream);
-        }
-
-        if stream_identifier > self.last_stream_id.get() {
-            self.last_stream_id.set(stream_identifier);
-        }
-
-        // new stream open
-        let local_window_size = if self.outstanding_settings.get() > 0 {
-            DEFAULT_WINDOW_SIZE as u32
-        } else {
-            self.local_settings.get().initial_window_size
-        };
-        let stream = bun_core::heap::into_raw(Box::new(Stream::init(
-            stream_identifier,
-            local_window_size,
-            self.remote_settings
-                .get()
-                .map(|s| s.initial_window_size)
-                .unwrap_or(DEFAULT_WINDOW_SIZE as u32),
-            self.padding_strategy.get(),
-        )));
-        self.streams
-            .with_mut(|s| s.insert(stream_identifier, stream));
-
-        let Some(this_value) = self.strong_this.get().try_get() else {
-            return Some(stream);
-        };
-        let Some(ctx_value) = JSH2FrameParser::Gc::context.get(this_value) else {
-            return Some(stream);
-        };
-        let Some(callback) = JSH2FrameParser::Gc::onStreamStart.get(this_value) else {
-            return Some(stream);
-        };
-
-        let global = self.handlers.get().global();
-        if let Err(err) = callback.call(
+        // Called bare, without a scope of its own, so there's no checkpoint per stream. A throw is reported and yields no JS stream.
+        let returned = match callback.call(
             &global,
             ctx_value,
-            &[ctx_value, JSValue::js_number(stream_identifier as f64)],
+            &[ctx_value, JSValue::js_number(stream.id as f64)],
         ) {
-            global.report_active_exception_as_unhandled(err);
+            Ok(v) => v,
+            Err(err) => {
+                crate::dispatch::fold(Err(err));
+                JSValue::ZERO
+            }
+        };
+        // Not if the callback closed the stream, which would pin the dead JS stream.
+        if returned.is_object() && !stream.is_closed() {
+            stream.set_context(returned, &global);
         }
-        Some(stream)
+    }
+}
+
+impl H2FrameParser {
+    /// What a handler gets as the stream with this id.
+    fn stream_context(&self, stream_id: u32) -> JSValue {
+        self.engine
+            .streams
+            .get(stream_id)
+            .map_or(JSValue::UNDEFINED, |stream| stream.context())
     }
 
-    /// Stream lookup for inbound frames. Only a HEADERS frame may allocate new
-    /// stream state (RFC 9113 §5.1); any other frame type referencing an
-    /// unknown stream id is treated as idle/closed and does not allocate.
-    fn lookup_inbound_stream(&self, stream_identifier: u32, frame_type: u8) -> Option<*mut Stream> {
-        if stream_identifier == 0 {
-            return None;
+    /// Empties the scratch of decoded fields. A large block doesn't keep its size for the life of the session.
+    fn reset_header_scratch(&self) {
+        self.hdr_block.with_mut(|block| {
+            if block.capacity() > MAX_BUFFER_SIZE as usize {
+                *block = Vec::new();
+            }
+            block.clear();
+        });
+        self.hdr_meta.with_mut(|meta| meta.clear());
+    }
+
+    /// Runs at the start of a read, before any frame of it is parsed.
+    fn begin_batch(&self) {
+        // Only a drained transport resets the count.
+        if !self.has_unsent_output() {
+            self.engine.note_outbound_drained();
         }
-        if let Some(stream) = self.streams.get().get(&stream_identifier).copied() {
-            return Some(stream);
+        self.engine.streams.begin_read();
+    }
+
+    /// Feeds inbound bytes to the engine and keeps what follows the last complete frame for the next read.
+    fn receive(&self, bytes: &[u8]) {
+        if self.draining.get() != Draining::No {
+            return;
         }
-        if frame_type != FrameType::HTTP_FRAME_HEADERS as u8 || !self.is_server.get() {
-            return None;
+        // A JS transport can push bytes back while receive() is on the stack. The running batch picks them up.
+        if self.receiving.get() {
+            self.inbound_tail.with_mut(|t| t.extend_from_slice(bytes));
+            return;
         }
-        // RFC 9113 §4.3: while a header block is mid-reassembly the only legal
-        // frame is a CONTINUATION for that stream, and dispatch_frame will
-        // reject this one. Don't allocate stream state, bump last_stream_id,
-        // or fire onStreamStart for a frame that is about to be rejected.
-        if self.expecting_continuation.get() != 0 {
-            return None;
+        // `inbound_tail` is either an incomplete frame or the bytes an outer batch parked before running callbacks.
+        let mut owned: Vec<u8> = self.inbound_tail.take();
+        let mut pos = self.inbound_tail_pos.replace(0).min(owned.len());
+        // Parse the read in place when nothing is parked. It's only copied if a frame yields with bytes left behind it.
+        let mut direct = owned.is_empty();
+        if !direct {
+            owned.extend_from_slice(bytes);
         }
-        // Client-initiated streams must use odd identifiers (RFC 9113 §5.1.1).
-        if stream_identifier & 1 == 0 {
-            return None;
+        self.begin_batch();
+        loop {
+            let feed = {
+                let input: &[u8] = if direct { &bytes[pos..] } else { &owned[pos..] };
+                // The engine still calls some JS directly (streamStart, a JS transport's onWrite). Don't end it in a checkpoint.
+                let vm = self.global_this.bun_vm();
+                let _no_checkpoint = vm.enter_event_loop_scope_without_checkpoint();
+                let _receiving = FlagGuard::set(&self.receiving);
+                self.engine.receive(self, input)
+            };
+            pos += feed.consumed;
+            // Bytes a JS transport pushed back during receive() follow the current input.
+            let pushed = self.inbound_tail.take();
+            if !pushed.is_empty() {
+                if direct {
+                    owned.extend_from_slice(&bytes[pos..]);
+                    direct = false;
+                    pos = 0;
+                }
+                owned.extend_from_slice(&pushed);
+            }
+            if feed.end == FeedEnd::Fatal {
+                // GOAWAY is on the wire and on_error tears the session down, so the rest is never parsed.
+                self.run_deferred();
+                break;
+            }
+            if feed.end == FeedEnd::Drained && !pushed.is_empty() {
+                // The pushed bytes may complete a frame.
+                continue;
+            }
+            let stopped = self.left_exception.get() || self.draining.get() != Draining::No;
+            if feed.end == FeedEnd::Drained || stopped {
+                // The engine parsed every complete frame or has to stop. Keep the rest for the next read.
+                self.inbound_tail.set(if direct {
+                    bytes[pos..].to_vec()
+                } else {
+                    unparsed_rest(owned, pos)
+                });
+                self.run_deferred();
+                break;
+            }
+            // Park the rest first. A JS transport can push more bytes from a callback, and that read continues from here.
+            if direct {
+                owned.extend_from_slice(&bytes[pos..]);
+                direct = false;
+                pos = 0;
+            }
+            self.inbound_tail.set(owned);
+            self.inbound_tail_pos.set(pos);
+            self.run_deferred();
+            // Call receive() again even if nothing is left. Only a call that doesn't yield replenishes the windows.
+            owned = self.inbound_tail.take();
+            pos = self.inbound_tail_pos.replace(0).min(owned.len());
         }
-        // Bound per-connection stream state before allocating: a peer flooding
-        // tiny HEADERS frames with fresh stream ids would otherwise grow
-        // `streams` (and the JS objects pinned by `streamStart`) without limit.
-        // Mirrors the maxSessionMemory check on the PING and request() paths.
-        if self.get_session_memory_usage() > self.max_session_memory.get() as usize {
+        self.engine.streams.end_read();
+        // Uncork: flush the engine's queued control/response frames to the socket.
+        let _ = self.flush();
+    }
+}
+
+impl Sink for H2FrameParser {
+    /// Returns true if the last frame queued callbacks, left an exception for `read()` / `on_native_read`, or detached the parser.
+    #[inline]
+    fn should_stop(&self) -> bool {
+        self.left_exception.get()
+            || self.draining.get() != Draining::No
+            || !self.deferred.get().is_empty()
+    }
+
+    fn write_frame(
+        &self,
+        frame_type: FrameType,
+        frame_flags: u8,
+        stream_id: u32,
+        payload: &[&[u8]],
+    ) -> bool {
+        self.frames_sent.set(self.frames_sent.get() + 1);
+        let length: usize = payload.iter().map(|part| part.len()).sum();
+        let mut sent =
+            self.write(&FrameHeader::new(frame_type, frame_flags, stream_id, length).to_bytes());
+        for part in payload {
+            if !part.is_empty() {
+                sent = self.write(part);
+            }
+        }
+        sent
+    }
+
+    fn prepare_write(&self) {
+        self.cork();
+    }
+
+    fn on_error(&self, lib_error_code: i32, debug: &[u8]) {
+        // The engine detected a connection error and already wrote the GOAWAY: surface it to JS
+        // as the negative nghttp2-style library error code (the JS handler builds node's
+        // NghttpError from it: code ERR_HTTP2_ERROR, message nghttp2_strerror), then the end
+        // callback so the session tears itself down and closes the socket.
+        let g = self.global();
+        let Some(chunk) = self.or_stop(BinaryType::Buffer.to_js(debug, &g)) else {
+            return;
+        };
+        if lib_error_code != 0 {
+            self.dispatch_with_2_extra(
+                js::on_error_get_cached,
+                JSValue::js_number(lib_error_code as f64),
+                JSValue::js_number(self.engine.last_stream_id.get() as f64),
+                chunk,
+            );
+        }
+        self.dispatch_with_extra(
+            js::on_end_get_cached,
+            JSValue::js_number(self.engine.last_stream_id.get() as f64),
+            chunk,
+        );
+    }
+
+    fn on_too_many_invalid_frames(&self) {
+        // The peer exceeded maxSessionInvalidFrames: surface a session error. The JS error handler
+        // recognizes the string code and destroys the session with ERR_HTTP2_TOO_MANY_INVALID_FRAMES.
+        if !self.can_dispatch(js::on_error_get_cached) {
+            return;
+        }
+        let global = self.global();
+        let Some(code_js) = self
+            .or_stop(bun_core::String::static_("ERR_HTTP2_TOO_MANY_INVALID_FRAMES").to_js(&global))
+        else {
+            return;
+        };
+        self.dispatch_with_2_extra(
+            js::on_error_get_cached,
+            code_js,
+            JSValue::js_number(self.engine.last_stream_id.get() as f64),
+            JSValue::UNDEFINED,
+        );
+    }
+
+    fn on_local_settings(&self, settings: &Settings) {
+        let g = self.global();
+        let js = settings_to_js(settings, &g);
+        // node exposes the custom settings this side submitted on localSettings.customSettings.
+        if !self.custom_settings.get().is_empty() {
+            let custom = JSValue::create_empty_object(&g, self.custom_settings.get().len());
+            for (id, value) in self.custom_settings.get().iter() {
+                // Left pending: the engine stops before the next frame
+                // (`Sink::should_stop`) and `read()`/`on_native_read` return it.
+                let put = custom.put_index(&g, u32::from(*id), JSValue::js_number(*value as f64));
+                let Some(()) = self.or_stop(put) else {
+                    return;
+                };
+            }
+            js.put(&g, b"customSettings".as_slice(), custom);
+        }
+        self.dispatch(js::on_local_settings_get_cached, js);
+    }
+
+    fn on_remote_custom_setting(&self, id: u16, value: u32) {
+        // Only ids the user listed in remoteCustomSettings are surfaced (node semantics).
+        if !self.remote_custom_settings_filter.get().contains(&id) {
+            return;
+        }
+        self.remote_custom_settings.with_mut(|v| {
+            if let Some(entry) = v.iter_mut().find(|(eid, _)| *eid == id) {
+                entry.1 = value;
+            } else {
+                v.push((id, value));
+            }
+        });
+    }
+
+    fn on_remote_settings(&self, settings: &Settings) {
+        let g = self.global();
+        let js = settings_to_js(settings, &g);
+        // Custom setting ids the user asked to track (remoteCustomSettings) and that the peer has
+        // sent are surfaced on remoteSettings.customSettings (node semantics).
+        if !self.remote_custom_settings.get().is_empty() {
+            let custom = JSValue::create_empty_object(&g, self.remote_custom_settings.get().len());
+            for (id, value) in self.remote_custom_settings.get().iter() {
+                // Left pending: the engine stops before the next frame
+                // (`Sink::should_stop`) and `read()`/`on_native_read` return it.
+                let put = custom.put_index(&g, u32::from(*id), JSValue::js_number(*value as f64));
+                let Some(()) = self.or_stop(put) else {
+                    return;
+                };
+            }
+            js.put(&g, b"customSettings".as_slice(), custom);
+        }
+        self.dispatch(js::on_remote_settings_get_cached, js);
+    }
+
+    fn on_ping(&self, payload: &[u8], is_ack: bool) {
+        if is_ack {
+            // node (Http2Session::HandlePingFrame): a PING ACK with no outstanding ping is
+            // unsolicited and treated as a connection error (NGHTTP2_ERR_PROTO -> NghttpError
+            // "Protocol error"); the JS error handler destroys the session.
+            if self.out_standing_pings.get() == 0 {
+                let g = self.global();
+                let Some(chunk) =
+                    self.or_stop(BinaryType::Buffer.to_js(b"unsolicited PING ACK", &g))
+                else {
+                    return;
+                };
+                self.dispatch_with_2_extra(
+                    js::on_error_get_cached,
+                    JSValue::js_number(lib_error::PROTO as f64),
+                    JSValue::js_number(self.engine.last_stream_id.get() as f64),
+                    chunk,
+                );
+                return;
+            }
+            self.out_standing_pings
+                .set(self.out_standing_pings.get().saturating_sub(1));
+        }
+        let g = self.global();
+        let Some(buffer) = self.or_stop(BinaryType::Buffer.to_js(payload, &g)) else {
+            return;
+        };
+        self.dispatch_with_extra(js::on_ping_get_cached, buffer, JSValue::from(is_ack));
+    }
+
+    fn on_go_away(&self, code: u32, last: u32, debug: &[u8]) {
+        let g = self.global();
+        let Some(chunk) = self.or_stop(BinaryType::Buffer.to_js(debug, &g)) else {
+            return;
+        };
+        self.dispatch_with_2_extra(
+            js::on_go_away_get_cached,
+            JSValue::js_number(code as f64),
+            JSValue::js_number(last as f64),
+            chunk,
+        );
+    }
+
+    fn on_send_window_increased(&self) {
+        let _ = self.flush();
+    }
+
+    fn on_altsvc(&self, stream_id: u32, origin: &[u8], value: &[u8]) {
+        if !self.can_dispatch(js::on_alt_svc_get_cached) {
+            return;
+        }
+        let Some(origin_js) = self.or_stop(self.latin1_to_js(origin)) else {
+            return;
+        };
+        let Some(value_js) = self.or_stop(self.latin1_to_js(value)) else {
+            return;
+        };
+        self.dispatch_with_2_extra(
+            js::on_alt_svc_get_cached,
+            origin_js,
+            value_js,
+            JSValue::js_number(stream_id as f64),
+        );
+    }
+
+    fn buffered_output(&self) -> usize {
+        self.write_buffer.get().len_u32() as usize + self.queued_data_size.get() as usize
+    }
+
+    fn on_push_promise(&self, _parent_id: u32, promised_id: u32) {
+        // The promised request headers follow via on_header/on_headers_complete for promised_id;
+        // remember it so that completion dispatches onStreamPush instead of onStreamHeaders.
+        self.pending_push.set(promised_id);
+    }
+
+    fn on_origin(&self, payload: &[u8]) {
+        // One origin is passed as a string, several as an array.
+        if !self.can_dispatch(js::on_origin_get_cached) {
+            return;
+        }
+        let g = self.global();
+        let mut origin_value = JSValue::UNDEFINED;
+        let mut count: u32 = 0;
+        let mut rest = payload;
+        while rest.len() >= 2 {
+            let len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+            if 2 + len > rest.len() {
+                break;
+            }
+            let origin = &rest[2..2 + len];
+            let Some(origin_js) = self.or_stop(self.latin1_to_js(origin)) else {
+                return;
+            };
+            if count == 0 {
+                origin_value = origin_js;
+                origin_value.ensure_still_alive();
+            } else if count == 1 {
+                let Some(array) = self.or_stop(JSValue::create_empty_array(&g, 0)) else {
+                    return;
+                };
+                array.ensure_still_alive();
+                let Some(()) = self.or_stop(
+                    array
+                        .push(&g, origin_value)
+                        .and_then(|()| array.push(&g, origin_js)),
+                ) else {
+                    return;
+                };
+                origin_value = array;
+            } else {
+                let Some(()) = self.or_stop(origin_value.push(&g, origin_js)) else {
+                    return;
+                };
+            }
+            count += 1;
+            rest = &rest[2 + len..];
+        }
+        if count == 0 {
+            return;
+        }
+        self.dispatch(js::on_origin_get_cached, origin_value);
+    }
+
+    fn on_stream_open(&self, stream: &Stream) {
+        self.announce_stream(stream);
+    }
+
+    fn on_headers_refused(&self) {
+        self.reset_header_scratch();
+        // The next HEADERS must not be taken for this block's PUSH_PROMISE.
+        self.pending_push.set(0);
+    }
+
+    fn on_header(&self, _stream_id: u32, name: &[u8], value: &[u8], never_index: bool) {
+        // Accumulate raw bytes; the whole block is materialized into JS values in one
+        // native call at on_headers_complete (see H2HeadersMaterializer.cpp).
+        self.hdr_block.with_mut(|b| {
+            b.extend_from_slice(name);
+            b.extend_from_slice(value);
+        });
+        self.hdr_meta.with_mut(|m| {
+            let mut packed_name_len = name.len() as u32;
+            if never_index {
+                packed_name_len |= 0x8000_0000;
+            }
+            m.push(packed_name_len);
+            m.push(value.len() as u32);
+        });
+    }
+
+    fn on_headers_complete(&self, stream_id: u32, flags: u8, is_request: bool) {
+        // Like node, maxSessionRejectedStreams counts rejections in a row.
+        if is_request || !self.engine.is_server.get() {
+            self.rejected_streams.set(0);
+        }
+        // Materialize the accumulated block in a single native pass: the raw array, the
+        // node-shaped headers object, and the sensitive list (a zero-field block yields an
+        // empty array + object, matching the legacy decoder's upfront array).
+        let g = self.global();
+        let tuple = self.hdr_block.with_mut(|block| {
+            self.hdr_meta.with_mut(|meta| {
+                let field_count = meta.len() / 2;
+                // `call_zero_is_throw` performs the exception-presence check the JSC
+                // validator requires at this FFI boundary (zero return == throw).
+                // SAFETY: block/meta are live Vec borrows for the call duration; the
+                // returned tuple is rooted by the conservative stack scan until
+                // dispatched below.
+                bun_jsc::call_zero_is_throw(&g, || unsafe {
+                    Bun__h2__materializeHeaders(&g, block.as_ptr(), meta.as_ptr(), field_count)
+                })
+            })
+        });
+        self.reset_header_scratch();
+        let Some(tuple) = self.or_stop(tuple) else {
+            return;
+        };
+        if self.pending_push.get() == stream_id && stream_id != 0 {
+            // A PUSH_PROMISE header block: surface the promised request to JS as a pushed stream.
+            self.pending_push.set(0);
+            self.dispatch_with_2_extra(
+                js::on_stream_push_get_cached,
+                JSValue::js_number(stream_id as f64),
+                tuple,
+                JSValue::js_number(flags as f64),
+            );
+        } else {
+            self.dispatch_event(
+                js::on_stream_headers_get_cached,
+                Target::Stream(stream_id),
+                &[tuple, JSValue::js_number(flags as f64)],
+            );
+        }
+    }
+
+    fn on_data(&self, stream_id: u32, data: &[u8]) {
+        let g = self.global();
+        let Some(chunk) = self.or_stop(BinaryType::Buffer.to_js(data, &g)) else {
+            return;
+        };
+        self.dispatch_event(
+            js::on_stream_data_get_cached,
+            Target::Stream(stream_id),
+            &[chunk],
+        );
+    }
+
+    fn on_stream_end(&self, stream: &Rc<Stream>) {
+        if self.receiving.get() {
+            self.deferred
+                .with_mut(|q| q.push_back(Deferred::StreamEnd(Rc::clone(stream))));
+            return;
+        }
+        self.stream_end_now(stream);
+    }
+
+    fn on_stream_rejected(&self) {
+        self.rejected_streams.set(self.rejected_streams.get() + 1);
+        if self.max_rejected_streams.get() <= self.rejected_streams.get() {
             self.send_go_away(
-                stream_identifier,
                 ErrorCode::ENHANCE_YOUR_CALM,
                 b"ENHANCE_YOUR_CALM",
-                self.last_stream_id.get(),
+                self.engine.last_peer_id.get(),
                 true,
             );
-            return None;
         }
-        self.handle_received_stream_id(stream_identifier)
     }
 
-    fn read_bytes(&self, bytes: &[u8]) -> JsResult<usize> {
-        bun_output::scoped_log!(H2FrameParser, "read {}", bytes.len());
-        if self.is_server.get() && self.preface_received_len.get() < 24 {
-            // Handle Server Preface
-            let preface_missing: usize = 24 - self.preface_received_len.get() as usize;
-            let preface_available = preface_missing.min(bytes.len());
-            let expected = &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[self.preface_received_len.get()
-                as usize
-                ..preface_available + self.preface_received_len.get() as usize];
-            if bytes[0..preface_available] != *expected {
-                // invalid preface
-                bun_output::scoped_log!(H2FrameParser, "invalid preface");
-                self.send_go_away(
-                    0,
-                    ErrorCode::PROTOCOL_ERROR,
-                    b"Invalid preface",
-                    self.last_stream_id.get(),
-                    true,
-                );
-                return Ok(preface_available);
-            }
-            self.preface_received_len.set(
-                self.preface_received_len.get()
-                    + u8::try_from(preface_available).expect("int cast"),
-            );
-            return Ok(preface_available);
+    fn on_stream_reset(&self, stream: &Rc<Stream>, code: u32) {
+        if self.receiving.get() {
+            let stream = Rc::clone(stream);
+            self.deferred
+                .with_mut(|q| q.push_back(Deferred::StreamReset { stream, code }));
+            return;
         }
-        if let Some(header) = self.current_frame.get() {
-            bun_output::scoped_log!(
-                H2FrameParser,
-                "current frame {} {} {} {} {}",
-                if self.is_server.get() {
-                    "server"
-                } else {
-                    "client"
-                },
-                header.type_,
-                header.length,
-                header.flags,
-                header.stream_identifier
-            );
-
-            let stream = self.lookup_inbound_stream(header.stream_identifier, header.type_);
-            return self.dispatch_frame(header, bytes, stream, 0);
-        }
-
-        // nothing to do
-        if bytes.is_empty() {
-            return Ok(bytes.len());
-        }
-
-        let buffered_data = self.read_buffer.get().list.len();
-
-        // we can have less than 9 bytes buffered
-        if buffered_data > 0 {
-            let total = buffered_data + bytes.len();
-            if total < FrameHeader::BYTE_SIZE {
-                // buffer more data
-                let _ = self.read_buffer.with_mut(|rb| rb.append_slice(bytes));
-                self.global()
-                    .vm()
-                    .deprecated_report_extra_memory(bytes.len());
-                return Ok(bytes.len());
-            }
-            // Zig writes the buffered prefix into the packed struct, then the
-            // tail at `offset = buffered_data`, then byte-swaps. Reassemble the
-            // 9 wire bytes on the stack and decode in one shot — same result,
-            // no shared scratch state.
-            let needed = FrameHeader::BYTE_SIZE - buffered_data;
-            let mut raw = [0u8; FrameHeader::BYTE_SIZE];
-            raw[..buffered_data].copy_from_slice(&self.read_buffer.get().list[..buffered_data]);
-            raw[buffered_data..].copy_from_slice(&bytes[..needed]);
-            let mut header = FrameHeader::decode(&raw);
-            // ignore the reserved bit
-            let id = UInt31WithReserved::from(header.stream_identifier);
-            header.stream_identifier = id.uint31();
-            // reset for later use
-            self.read_buffer.with_mut(|rb| rb.reset());
-
-            self.current_frame.set(Some(header));
-            self.remaining_length.set(header.length as i32);
-            bun_output::scoped_log!(
-                H2FrameParser,
-                "new frame {} {} {} {}",
-                header.type_,
-                header.length,
-                header.flags,
-                header.stream_identifier
-            );
-            let stream = self.lookup_inbound_stream(header.stream_identifier, header.type_);
-
-            return self.dispatch_frame(header, &bytes[needed..], stream, needed);
-        }
-
-        if bytes.len() < FrameHeader::BYTE_SIZE {
-            // buffer more dheaderata
-            let _ = self.read_buffer.with_mut(|rb| rb.append_slice(bytes));
-            self.global()
-                .vm()
-                .deprecated_report_extra_memory(bytes.len());
-            return Ok(bytes.len());
-        }
-
-        let header = FrameHeader::decode(
-            bytes[..FrameHeader::BYTE_SIZE]
-                .try_into()
-                .expect("infallible: size matches"),
-        );
-
-        bun_output::scoped_log!(
-            H2FrameParser,
-            "new frame {} {} {} {} {}",
-            if self.is_server.get() {
-                "server"
-            } else {
-                "client"
-            },
-            header.type_,
-            header.length,
-            header.flags,
-            header.stream_identifier
-        );
-        self.current_frame.set(Some(header));
-        self.remaining_length.set(header.length as i32);
-        let stream = self.lookup_inbound_stream(header.stream_identifier, header.type_);
-        self.dispatch_frame(
-            header,
-            &bytes[FrameHeader::BYTE_SIZE..],
-            stream,
-            FrameHeader::BYTE_SIZE,
-        )
-    }
-
-    // PORT NOTE: hoisted from three identical switch blocks in read_bytes for borrowck/DRY.
-    // The `add` parameter is the number of bytes already consumed before `bytes` (0, `needed`, or BYTE_SIZE).
-    fn dispatch_frame(
-        &self,
-        header: FrameHeader,
-        bytes: &[u8],
-        stream: Option<*mut Stream>,
-        add: usize,
-    ) -> JsResult<usize> {
-        // RFC 9113 §4.3 / §6.10: once a HEADERS frame without END_HEADERS has
-        // been received, the only frame permitted on the connection is a
-        // CONTINUATION for that same stream until the header block is complete.
-        let expecting = self.expecting_continuation.get();
-        if expecting != 0
-            && (header.type_ != FrameType::HTTP_FRAME_CONTINUATION as u8
-                || header.stream_identifier != expecting)
-        {
-            self.send_go_away(
-                header.stream_identifier,
-                ErrorCode::PROTOCOL_ERROR,
-                b"Expected CONTINUATION frame",
-                self.last_stream_id.get(),
-                true,
-            );
-            return Ok(bytes.len() + add);
-        }
-        Ok(match header.type_ {
-            x if x == FrameType::HTTP_FRAME_SETTINGS as u8 => {
-                self.handle_settings_frame(header, bytes) + add
-            }
-            x if x == FrameType::HTTP_FRAME_WINDOW_UPDATE as u8 => {
-                self.handle_window_update_frame(header, bytes, stream) + add
-            }
-            x if x == FrameType::HTTP_FRAME_HEADERS as u8 => {
-                self.handle_headers_frame(header, bytes, stream)? + add
-            }
-            x if x == FrameType::HTTP_FRAME_DATA as u8 => {
-                self.handle_data_frame(header, bytes, stream) + add
-            }
-            x if x == FrameType::HTTP_FRAME_CONTINUATION as u8 => {
-                self.handle_continuation_frame(header, bytes, stream)? + add
-            }
-            x if x == FrameType::HTTP_FRAME_PRIORITY as u8 => {
-                self.handle_priority_frame(header, bytes, stream) + add
-            }
-            x if x == FrameType::HTTP_FRAME_PING as u8 => {
-                self.handle_ping_frame(header, bytes, stream) + add
-            }
-            x if x == FrameType::HTTP_FRAME_GOAWAY as u8 => {
-                self.handle_go_away_frame(header, bytes, stream) + add
-            }
-            x if x == FrameType::HTTP_FRAME_RST_STREAM as u8 => {
-                self.handle_rst_stream_frame(header, bytes, stream) + add
-            }
-            x if x == FrameType::HTTP_FRAME_ALTSVC as u8 => {
-                self.handle_altsvc_frame(header, bytes, stream)? + add
-            }
-            x if x == FrameType::HTTP_FRAME_ORIGIN as u8 => {
-                self.handle_origin_frame(header, bytes, stream)? + add
-            }
-            _ => {
-                self.send_go_away(
-                    header.stream_identifier,
-                    ErrorCode::PROTOCOL_ERROR,
-                    b"Unknown frame type",
-                    self.last_stream_id.get(),
-                    true,
-                );
-                bytes.len() + add
-            }
-        })
-    }
-
-    fn to_writer(&self) -> DirectWriterStruct {
-        DirectWriterStruct {
-            writer: bun_ptr::BackRef::new(self),
-        }
+        self.stream_reset_now(stream, code);
     }
 }
 
-// PORT NOTE: holds a `BackRef<H2FrameParser>` so the borrow of the parser ends
-// at `to_writer()`'s return — `Stream::flush_queue` interleaves field
-// reads/writes on the parser between `writer.write()` calls. R-2: `write()`
-// takes `&self` (Cell/JsCell-backed), so a shared back-reference is sufficient
-// and the `BackRef` invariant (parser outlives this struct) holds by
-// construction.
-struct DirectWriterStruct {
-    writer: bun_ptr::BackRef<H2FrameParser>,
-}
-impl bun_io::Write for DirectWriterStruct {
-    fn write_all(&mut self, data: &[u8]) -> bun_io::Result<()> {
-        if self.writer.write(data) {
-            Ok(())
+impl H2FrameParser {
+    fn stream_end_now(&self, stream: &Stream) {
+        // JS reset the stream in a callback of the frame that ended it.
+        if stream.is_closed() {
+            return;
+        }
+        let _ = self
+            .engine
+            .streams
+            .apply(stream, StreamEvent::RecvEndStream);
+        let state = stream.state();
+        self.dispatch_with_extra(
+            js::on_stream_end_get_cached,
+            stream.context(),
+            JSValue::js_number(state as u8 as f64),
+        );
+        if state == State::Closed {
+            stream.close_delivered.set(true);
+            self.drop_queued_data(stream);
+        }
+    }
+
+    fn stream_reset_now(&self, stream: &Stream, code: u32) {
+        if code == ErrorCode::CANCEL.0 {
+            // Like node, a peer's CANCEL is 'aborted' and a close with rstCode 8, not an 'error'.
+            self.dispatch_with_extra(
+                js::on_aborted_get_cached,
+                stream.context(),
+                JSValue::UNDEFINED,
+            );
         } else {
-            Err(bun_core::err!("SocketClosed"))
+            self.dispatch_with_extra(
+                js::on_stream_error_get_cached,
+                stream.context(),
+                JSValue::js_number(code as f64),
+            );
         }
+        stream.close_delivered.set(true);
+        self.drop_queued_data(stream);
     }
 }
 
@@ -4893,282 +2742,248 @@ impl bun_io::Write for DirectWriterStruct {
 // ──────────────────────────────────────────────────────────────────────────
 
 impl H2FrameParser {
-    pub(crate) fn load_settings_from_js_value(
+    /// Reads the settings of a `settings()` call or of the session's options. A getter can answer differently than it did to `validateSettings`.
+    fn load_settings_from_js_value(
         &self,
         global_object: &JSGlobalObject,
         options: JSValue,
     ) -> JsResult<()> {
-        if options.is_empty_or_undefined_or_null() || !options.is_object() {
-            return Err(global_object.throw(format_args!("Expected settings to be a object")));
-        }
-
-        // R-2: read-modify-write the `Cell<FullSettingsPayload>` via a local copy.
-        let mut local_settings = self.local_settings.get();
+        let mut staged: Vec<(SettingId, u32)> = Vec::new();
+        // Like node's updateSettingsBuffer, a SETTINGS frame only has the entries of this call. `local_settings` accumulates.
+        let mut explicit_settings: u8 = 0;
 
         macro_rules! number_setting {
-            ($key:literal, $field:ident, $min:expr, $max:expr, $err:literal) => {{
+            ($key:literal, $id:ident, $bit:expr, $range:expr) => {{
                 if let Some(v) = options.get(global_object, $key)? {
-                    if v.is_number() {
-                        let value = v.as_number();
-                        if value < ($min as f64) || value > $max {
-                            return global_object
-                                .err_http2_invalid_setting_value_range_error($err)
-                                .throw();
-                        }
-                        local_settings.$field = value as u32;
-                    } else if !v.is_empty_or_undefined_or_null() {
-                        return global_object
-                            .err_http2_invalid_setting_value_range_error(concat!(
-                                "Expected ",
-                                $key,
-                                " to be a number"
-                            ))
-                            .throw();
-                    }
+                    let value = setting_value(global_object, $key.as_bytes(), v, $range)?;
+                    staged.push((SettingId::$id, value));
+                    explicit_settings |= $bit;
                 }
             }};
         }
-
+        macro_rules! bool_setting {
+            ($key:literal, $id:ident, $bit:expr) => {{
+                if let Some(v) = options.get(global_object, $key)?
+                    && v.is_boolean()
+                {
+                    staged.push((SettingId::$id, u32::from(v.as_boolean())));
+                    explicit_settings |= $bit;
+                }
+            }};
+        }
         number_setting!(
             "headerTableSize",
-            header_table_size,
-            0,
-            MAX_HEADER_TABLE_SIZE_F64,
-            "Expected headerTableSize to be a number between 0 and 2^32-1"
+            HeaderTableSize,
+            SETTING_BIT_HEADER_TABLE_SIZE,
+            0..=u32::MAX
         );
-
-        if let Some(enable_push) = options.get(global_object, "enablePush")? {
-            if enable_push.is_boolean() {
-                local_settings.enable_push = if enable_push.as_boolean() { 1 } else { 0 };
-            } else if !enable_push.is_undefined() {
-                return global_object
-                    .err_http2_invalid_setting_value("Expected enablePush to be a boolean")
-                    .throw();
-            }
-        }
-
-        if let Some(v) = options.get(global_object, "initialWindowSize")? {
-            if v.is_number() {
-                let value = v.as_number();
-                if value < 0.0 || value > MAX_WINDOW_SIZE_F64 {
-                    return global_object
-                        .err_http2_invalid_setting_value_range_error(
-                            "Expected initialWindowSize to be a number between 0 and 2^32-1",
-                        )
-                        .throw();
-                }
-                bun_output::scoped_log!(H2FrameParser, "initialWindowSize: {}", value as u32);
-                local_settings.initial_window_size = value as u32;
-            } else if !v.is_empty_or_undefined_or_null() {
-                return global_object
-                    .err_http2_invalid_setting_value_range_error(
-                        "Expected initialWindowSize to be a number",
-                    )
-                    .throw();
-            }
-        }
-
+        bool_setting!("enablePush", EnablePush, SETTING_BIT_ENABLE_PUSH);
+        number_setting!(
+            "initialWindowSize",
+            InitialWindowSize,
+            SETTING_BIT_INITIAL_WINDOW_SIZE,
+            0..=MAX_WINDOW_SIZE
+        );
         number_setting!(
             "maxFrameSize",
-            max_frame_size,
-            16384,
-            MAX_FRAME_SIZE_F64,
-            "Expected maxFrameSize to be a number between 16,384 and 2^24-1"
+            MaxFrameSize,
+            SETTING_BIT_MAX_FRAME_SIZE,
+            settings::DEFAULT_MAX_FRAME_SIZE..=settings::MAX_MAX_FRAME_SIZE
         );
         number_setting!(
             "maxConcurrentStreams",
-            max_concurrent_streams,
-            0,
-            MAX_HEADER_TABLE_SIZE_F64,
-            "Expected maxConcurrentStreams to be a number between 0 and 2^32-1"
+            MaxConcurrentStreams,
+            SETTING_BIT_MAX_CONCURRENT_STREAMS,
+            0..=u32::MAX
         );
         number_setting!(
             "maxHeaderListSize",
-            max_header_list_size,
-            0,
-            MAX_HEADER_TABLE_SIZE_F64,
-            "Expected maxHeaderListSize to be a number between 0 and 2^32-1"
+            MaxHeaderListSize,
+            SETTING_BIT_MAX_HEADER_LIST_SIZE,
+            0..=u32::MAX
         );
         number_setting!(
             "maxHeaderSize",
-            max_header_list_size,
-            0,
-            MAX_HEADER_TABLE_SIZE_F64,
-            "Expected maxHeaderSize to be a number between 0 and 2^32-1"
+            MaxHeaderListSize,
+            SETTING_BIT_MAX_HEADER_LIST_SIZE,
+            0..=u32::MAX
+        );
+        bool_setting!(
+            "enableConnectProtocol",
+            EnableConnectProtocol,
+            SETTING_BIT_ENABLE_CONNECT_PROTOCOL
         );
 
-        self.local_settings.set(local_settings);
-
-        // Validate customSettings
-        if let Some(custom_settings) = options.get(global_object, "customSettings")? {
-            if !custom_settings.is_undefined() {
-                let Some(custom_settings_obj) = custom_settings.get_object() else {
-                    return global_object
-                        .err_http2_invalid_setting_value("Expected customSettings to be an object")
-                        .throw();
+        // Staged, so that a getter that throws below leaves nothing half installed.
+        let mut staged_custom: Vec<(u16, u32)> = Vec::new();
+        if let Some(custom_settings) = options.get(global_object, "customSettings")?
+            && let Some(custom_settings) = custom_settings.get_object()
+        {
+            let iter = bun_jsc::JSPropertyIterator::init(
+                global_object,
+                custom_settings,
+                bun_jsc::JSPropertyIteratorOptions {
+                    skip_empty_name: false,
+                    include_value: true,
+                    ..Default::default()
+                },
+            )?;
+            while let Some((name, value)) = iter.next()? {
+                let name = name.to_utf8();
+                let Ok(id) = bun_core::parse_int::<u16>(name.slice(), 10) else {
+                    continue;
                 };
+                // `write_settings_payload` has room for no more.
+                if staged_custom.len() == MAX_CUSTOM_SETTINGS {
+                    return Err(global_object
+                        .err(
+                            bun_jsc::ErrorCode::HTTP2_TOO_MANY_CUSTOM_SETTINGS,
+                            format_args!(
+                                "Number of custom settings exceeds MAX_ADDITIONAL_SETTINGS"
+                            ),
+                        )
+                        .throw());
+                }
+                let value = setting_value(global_object, name.slice(), value, 0..=u32::MAX)?;
+                staged_custom.push((id, value));
+            }
+        }
 
-                let mut count: usize = 0;
-                let mut iter = bun_jsc::JSPropertyIterator::init(
-                    global_object,
-                    custom_settings_obj,
-                    bun_jsc::JSPropertyIteratorOptions {
-                        skip_empty_name: false,
-                        include_value: true,
-                        ..Default::default()
-                    },
-                )?;
-
-                while let Some(prop_name) = iter.next()? {
-                    count += 1;
-                    if count > MAX_CUSTOM_SETTINGS {
-                        return global_object
-                            .err_http2_too_many_custom_settings(
-                                "Number of custom settings exceeds MAX_ADDITIONAL_SETTINGS",
-                            )
-                            .throw();
+        // remoteCustomSettings (session option, not a SETTINGS parameter): non-standard setting
+        // ids whose received values should be exposed on remoteSettings.customSettings. Staged
+        // before any state is committed so a throwing getter / iterator (Proxy/getter on the
+        // user array) does not leave the four cells above already installed.
+        let mut staged_remote_filter: Vec<u16> = Vec::new();
+        if let Some(remote_custom) = options.get(global_object, "remoteCustomSettings")? {
+            if remote_custom.is_array() {
+                let mut value_iter = remote_custom.array_iterator(global_object)?;
+                while let Some(item) = value_iter.next()? {
+                    if !item.is_number() {
+                        continue;
                     }
-
-                    // Validate setting ID (key) is in range [0, 0xFFFF]
-                    let setting_id_str = prop_name.to_utf8();
-                    // Parse bytes directly (ASCII decimal) — Zig: std.fmt.parseInt(u32, slice, 10).
-                    // Do not insert UTF-8 validation on external data per PORTING.md §Strings.
-                    let Some(setting_id) =
-                        bun_core::parse_int::<u32>(setting_id_str.slice(), 10).ok()
-                    else {
-                        return global_object
-                            .err_http2_invalid_setting_value_range_error(
-                                "Invalid custom setting identifier",
-                            )
-                            .throw();
-                    };
-                    if setting_id > 0xFFFF {
-                        return global_object
-                            .err_http2_invalid_setting_value_range_error(
-                                "Invalid custom setting identifier",
-                            )
-                            .throw();
+                    let id = item.as_number();
+                    if !(0.0..=65535.0).contains(&id) {
+                        continue;
                     }
-
-                    // Validate setting value is in range [0, 2^32-1]
-                    let setting_value = iter.value;
-                    if setting_value.is_number() {
-                        let value = setting_value.as_number();
-                        if value < 0.0 || value > MAX_HEADER_TABLE_SIZE_F64 {
-                            return global_object
-                                .err_http2_invalid_setting_value_range_error(
-                                    "Invalid custom setting value",
-                                )
-                                .throw();
-                        }
-                    } else {
-                        return global_object
-                            .err_http2_invalid_setting_value_range_error(
-                                "Expected custom setting value to be a number",
-                            )
-                            .throw();
+                    let id = id as u16;
+                    if !staged_remote_filter.contains(&id)
+                        && staged_remote_filter.len() < MAX_CUSTOM_SETTINGS
+                    {
+                        staged_remote_filter.push(id);
                     }
                 }
             }
+        }
+
+        // The last JS to run before the frame is written. These settings build on any it sends.
+        self.cork();
+        update(&self.engine.local_settings, |local| {
+            for (id, value) in staged {
+                local.apply(id, value);
+            }
+        });
+        self.explicit_settings.set(explicit_settings);
+        self.custom_settings.with_mut(|cs| {
+            for &(id, value) in &staged_custom {
+                if let Some(entry) = cs.iter_mut().find(|(eid, _)| *eid == id) {
+                    entry.1 = value;
+                } else if cs.len() < MAX_CUSTOM_SETTINGS {
+                    cs.push((id, value));
+                }
+            }
+        });
+        self.wire_custom_settings.with_mut(|cs| *cs = staged_custom);
+        self.remote_custom_settings_filter.with_mut(|f| {
+            for id in staged_remote_filter {
+                if !f.contains(&id) && f.len() < MAX_CUSTOM_SETTINGS {
+                    f.push(id);
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Call it corked, right before the frame whose ACK `entry` waits for. ACKs come in the order of the frames, and JS can send one earlier in the call or under the write.
+    fn queue_for_ack(&self, pending: JsLocal<'_>, entry: JsLocal<'_>) -> JsResult<()> {
+        let global = self.global();
+        let pending = pending.to_js();
+        if !pending.is_array() {
+            return Err(global.throw_invalid_argument_type_value(b"pending", b"array", pending));
+        }
+        pending.push(&global, entry.to_js())
+    }
+
+    pub(crate) fn settings(
+        &self,
+        cx: &mut JsScope<'_>,
+        settings: JsLocal<'_>,
+        pending: JsLocal<'_>,
+        entry: JsLocal<'_>,
+    ) -> JsResult<()> {
+        self.load_settings_from_js_value(cx.global(), settings.to_js())?;
+        if self.can_dispatch(js::on_local_settings_get_cached) {
+            self.queue_for_ack(pending, entry)?;
+            self.hold_answers_until_caller_returns();
+            self.send_settings();
         }
         Ok(())
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn update_settings(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args_list = callframe.arguments_old::<1>();
-        if args_list.len < 1 {
-            return Err(global_object.throw(format_args!("Expected settings argument")));
+    pub(crate) fn set_local_window_size(&self, _: &mut JsScope<'_>, window_size_value: u32) {
+        self.window_size.set(window_size_value as u64);
+        // Only the connection window moves. Stream windows follow SETTINGS_INITIAL_WINDOW_SIZE.
+        let advertised = self.engine.recv_window.get().size();
+        if i64::from(window_size_value) > advertised {
+            let increment = (i64::from(window_size_value) - advertised) as u32;
+            update(&self.engine.recv_window, |w| w.grow(i64::from(increment)));
+            // Write last. A JS transport can answer with DATA from inside self write.
+            self.engine.send_window_update(self, 0, increment);
         }
-
-        let options = args_list.ptr[0];
-
-        this.load_settings_from_js_value(global_object, options)?;
-
-        Ok(JSValue::from(this.set_settings(this.local_settings.get())))
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn set_local_window_size(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args_list = callframe.arguments_old::<1>();
-        if args_list.len < 1 {
-            return Err(
-                global_object.throw_invalid_arguments(format_args!("Expected windowSize argument"))
-            );
-        }
-        let window_size = args_list.ptr[0];
-        if !window_size.is_number() {
-            return Err(global_object
-                .throw_invalid_arguments(format_args!("Expected windowSize to be a number")));
-        }
-        let window_size_value: u32 = window_size.to_u32();
-        if this.used_window_size.get() > window_size_value as u64 {
-            return Err(global_object.throw_invalid_arguments(format_args!(
-                "Expected windowSize to be greater than usedWindowSize"
-            )));
-        }
-        let old_window_size = this.window_size.get();
-        this.window_size.set(window_size_value as u64);
-        if this.local_settings.get().initial_window_size < window_size_value {
-            let mut s = this.local_settings.get();
-            s.initial_window_size = window_size_value;
-            this.local_settings.set(s);
-        }
-        if window_size_value as u64 > old_window_size {
-            let increment: u32 = (window_size_value as u64 - old_window_size) as u32;
-            this.send_window_update(0, UInt31WithReserved::init(increment, false));
-        }
-        for (_, item) in this.streams.get().iter() {
-            // SAFETY: item is &*mut Stream from streams.iter(); the boxed Stream outlives the iteration
-            let stream = unsafe { &mut **item };
-            if stream.used_window_size > window_size_value as u64 {
-                continue;
-            }
-            stream.window_size = window_size_value as u64;
-        }
-        Ok(JSValue::UNDEFINED)
+    pub(crate) fn get_frame_counters(&self, cx: &mut JsScope<'_>) -> JSValue {
+        let global_object = cx.global();
+        let result = JSValue::create_empty_object(global_object, 2);
+        result.put(
+            global_object,
+            b"framesReceived",
+            JSValue::js_number(self.engine.frames_received.get() as f64),
+        );
+        result.put(
+            global_object,
+            b"framesSent",
+            JSValue::js_number(self.frames_sent.get() as f64),
+        );
+        result
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn get_current_state(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        _callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
+    pub(crate) fn get_current_state(&self, cx: &mut JsScope<'_>) -> JSValue {
+        let global_object = cx.global();
         let result = JSValue::create_empty_object(global_object, 9);
         result.put(
             global_object,
             b"effectiveLocalWindowSize",
-            JSValue::js_number(this.window_size.get() as f64),
+            JSValue::js_number(self.window_size.get() as f64),
         );
         result.put(
             global_object,
             b"effectiveRecvDataLength",
-            JSValue::js_number((this.window_size.get() - this.used_window_size.get()) as f64),
+            JSValue::js_number(self.window_size.get() as f64),
         );
         result.put(
             global_object,
             b"nextStreamID",
-            JSValue::js_number(this.get_next_stream_id() as f64),
+            JSValue::js_number(self.get_next_stream_id() as f64),
         );
         result.put(
             global_object,
             b"lastProcStreamID",
-            JSValue::js_number(this.last_stream_id.get() as f64),
+            JSValue::js_number(self.engine.last_stream_id.get() as f64),
         );
 
-        let settings = this.remote_settings.get().unwrap_or_default();
+        let settings = self.engine.remote_settings.get();
         let remote_iws = settings.initial_window_size;
-        let local_iws = this.local_settings.get().initial_window_size;
-        let local_hts = this.local_settings.get().header_table_size;
+        let local_hts = self.engine.local_settings.get().header_table_size;
         result.put(
             global_object,
             b"remoteWindowSize",
@@ -5177,7 +2992,7 @@ impl H2FrameParser {
         result.put(
             global_object,
             b"localWindowSize",
-            JSValue::js_number(local_iws as f64),
+            JSValue::js_number(self.engine.recv_window.get().size() as f64),
         );
         result.put(
             global_object,
@@ -5192,363 +3007,158 @@ impl H2FrameParser {
         result.put(
             global_object,
             b"outboundQueueSize",
-            JSValue::js_number(this.outbound_queue_size.get() as f64),
+            JSValue::js_number(self.outbound_queue_size.get() as f64),
         );
-        Ok(result)
+        result
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn goaway(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args_list = callframe.arguments_old::<3>();
-        if args_list.len < 1 {
-            return Err(global_object.throw(format_args!("Expected errorCode argument")));
+    pub(crate) fn goaway<'a>(
+        &self,
+        cx: &mut JsScope<'a>,
+        code: u32,
+        last_stream_id: i32,
+        opaque_data: JsBytes<'a>,
+    ) {
+        // Copied, because a write to a JS transport runs JavaScript, which can detach the buffer.
+        let opaque_data = opaque_data.get(&cx.heap).to_vec();
+        // No frame header can declare it. Node sends nothing either.
+        if opaque_data.len() + 8 > settings::MAX_MAX_FRAME_SIZE as usize {
+            return;
         }
-
-        let error_code_arg = args_list.ptr[0];
-
-        if !error_code_arg.is_number() {
-            return Err(global_object.throw(format_args!("Expected errorCode to be a number")));
-        }
-        let error_code = error_code_arg.to_int32();
-
-        let mut last_stream_id = this.last_stream_id.get();
-        if args_list.len >= 2 {
-            let last_stream_arg = args_list.ptr[1];
-            if !last_stream_arg.is_empty_or_undefined_or_null() {
-                if !last_stream_arg.is_number() {
-                    return Err(
-                        global_object.throw(format_args!("Expected lastStreamId to be a number"))
-                    );
-                }
-                let id = last_stream_arg.to_int32();
-                if id < 0 && id as u32 > MAX_STREAM_ID {
-                    return Err(global_object.throw(format_args!(
-                        "Expected lastStreamId to be a number between 1 and 2147483647"
-                    )));
-                }
-                last_stream_id = u32::try_from(id).expect("int cast");
-            }
-            if args_list.len >= 3 {
-                let opaque_data_arg = args_list.ptr[2];
-                if !opaque_data_arg.is_empty_or_undefined_or_null() {
-                    if let Some(array_buffer) = opaque_data_arg.as_array_buffer(global_object) {
-                        let slice = array_buffer.byte_slice();
-                        this.send_go_away(
-                            0,
-                            ErrorCode(error_code as u32),
-                            slice,
-                            last_stream_id,
-                            false,
-                        );
-                        return Ok(JSValue::UNDEFINED);
-                    }
-                }
-            }
-        }
-
-        this.send_go_away(0, ErrorCode(error_code as u32), b"", last_stream_id, false);
-        Ok(JSValue::UNDEFINED)
+        // As in node, 0 or less keeps the last processed id: Last-Stream-ID=0 tells the peer to retry every stream.
+        let last_stream_id = u32::try_from(last_stream_id)
+            .ok()
+            .filter(|id| *id > 0)
+            .unwrap_or_else(|| self.engine.last_peer_id.get());
+        self.send_go_away(ErrorCode(code), &opaque_data, last_stream_id, false);
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn ping(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args_list = callframe.arguments_old::<1>();
-        if args_list.len < 1 {
-            return Err(global_object.throw(format_args!("Expected payload argument")));
+    /// Like node's Http2Session::AddPing, returns false once maxOutstandingPings are unanswered, or the session is over.
+    pub(crate) fn ping<'a>(
+        &self,
+        cx: &mut JsScope<'a>,
+        payload: JsBytes<'a>,
+        pending: JsLocal<'_>,
+        entry: JsLocal<'_>,
+    ) -> JsResult<bool> {
+        let Ok(payload) = <[u8; 8]>::try_from(payload.get(&cx.heap)) else {
+            return Err(cx
+                .global()
+                .err(
+                    bun_jsc::ErrorCode::HTTP2_PING_LENGTH,
+                    format_args!("HTTP2 ping payload must be 8 bytes"),
+                )
+                .throw());
+        };
+        self.cork();
+        if !self.can_dispatch(js::on_ping_get_cached)
+            || self.out_standing_pings.get() >= self.max_outstanding_pings.get()
+        {
+            return Ok(false);
         }
-
-        if this.out_standing_pings.get() >= this.max_outstanding_pings.get() {
-            let exception = global_object.to_type_error(
-                bun_jsc::ErrorCode::HTTP2_PING_CANCEL,
-                format_args!("HTTP2 ping cancelled"),
-            );
-            return Err(global_object.throw_value(exception));
-        }
-
-        if let Some(array_buffer) = args_list.ptr[0].as_array_buffer(global_object) {
-            let slice = array_buffer.slice();
-            this.send_ping(false, slice);
-            return Ok(JSValue::UNDEFINED);
-        }
-
-        Err(global_object.throw(format_args!("Expected payload to be a Buffer")))
+        self.queue_for_ack(pending, entry)?;
+        self.send_ping(&payload);
+        Ok(true)
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn origin(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let origin_arg = callframe.argument(0);
-        if origin_arg.is_empty_or_undefined_or_null() {
-            // empty origin frame
-            let mut buffer = [0u8; FrameHeader::BYTE_SIZE];
-            let mut stream = FixedBufferStream::new(&mut buffer);
-
-            let frame = FrameHeader {
-                type_: FrameType::HTTP_FRAME_ORIGIN as u8,
-                flags: 0,
-                stream_identifier: 0,
-                length: 0,
-            };
-            let _ = frame.write(&mut stream);
-            let _ = this.write(&buffer);
-            return Ok(JSValue::UNDEFINED);
-        }
-
-        if origin_arg.is_string() {
-            let origin_string = origin_arg.to_slice(global_object)?;
-            let slice = origin_string.slice();
-            if slice.len() + 2 > 16384 {
+    pub(crate) fn origin(&self, cx: &mut JsScope<'_>, origin: JsLocal<'_>) -> JsResult<()> {
+        let global_object = cx.global();
+        let origin = origin.to_js();
+        // https://github.com/nodejs/node/blob/v26.3.0/src/node_http2.cc#L486-L489
+        let mut payload = Vec::new();
+        let mut push = |item: JSValue| -> JsResult<()> {
+            let view = item.to_js_string_view(global_object)?;
+            let bytes = header_value_bytes(&view);
+            if payload.len() + 2 + bytes.len() > 16384 {
                 let exception = global_object.to_type_error(
                     bun_jsc::ErrorCode::HTTP2_ORIGIN_LENGTH,
                     format_args!("HTTP/2 ORIGIN frames are limited to 16382 bytes"),
                 );
                 return Err(global_object.throw_value(exception));
             }
-
-            let mut buffer = [0u8; FrameHeader::BYTE_SIZE + 2];
-            let mut stream = FixedBufferStream::new(&mut buffer);
-
-            let frame = FrameHeader {
-                type_: FrameType::HTTP_FRAME_ORIGIN as u8,
-                flags: 0,
-                stream_identifier: 0,
-                length: u32::try_from(slice.len() + 2).expect("int cast"),
-            };
-            let _ = frame.write(&mut stream);
-            let _ = stream.write_all(&u16::try_from(slice.len()).expect("int cast").to_be_bytes());
-            let _ = this.write(&buffer);
-            if !slice.is_empty() {
-                let _ = this.write(slice);
+            payload.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            payload.extend_from_slice(&bytes);
+            Ok(())
+        };
+        if origin.is_array() {
+            let mut origins = origin.array_iterator(global_object)?;
+            while let Some(item) = origins.next()? {
+                push(item)?;
             }
-        } else if origin_arg.is_array() {
-            let mut buffer = vec![0u8; FrameHeader::BYTE_SIZE + 16384];
-            // PERF(port): was stack array [FrameHeader.byteSize + 16384]u8 — heap to avoid 16K stack frame
-            let mut stream = FixedBufferStream::new(&mut buffer);
-            stream.seek_to(FrameHeader::BYTE_SIZE);
-            let mut value_iter = origin_arg.array_iterator(global_object)?;
-
-            while let Some(item) = value_iter.next()? {
-                if !item.is_string() {
-                    return Err(global_object.throw_invalid_arguments(format_args!(
-                        "Expected origin to be a string or an array of strings"
-                    )));
-                }
-                let origin_string = item.to_slice(global_object)?;
-                let slice = origin_string.slice();
-                if stream
-                    .write_all(&u16::try_from(slice.len()).expect("int cast").to_be_bytes())
-                    .is_err()
-                {
-                    let exception = global_object.to_type_error(
-                        bun_jsc::ErrorCode::HTTP2_ORIGIN_LENGTH,
-                        format_args!("HTTP/2 ORIGIN frames are limited to 16382 bytes"),
-                    );
-                    return Err(global_object.throw_value(exception));
-                }
-
-                if stream.write_all(slice).is_err() {
-                    let exception = global_object.to_type_error(
-                        bun_jsc::ErrorCode::HTTP2_ORIGIN_LENGTH,
-                        format_args!("HTTP/2 ORIGIN frames are limited to 16382 bytes"),
-                    );
-                    return Err(global_object.throw_value(exception));
-                }
-            }
-
-            let total_length: u32 = u32::try_from(stream.pos).expect("int cast");
-            let frame = FrameHeader {
-                type_: FrameType::HTTP_FRAME_ORIGIN as u8,
-                flags: 0,
-                stream_identifier: 0,
-                length: total_length - FrameHeader::BYTE_SIZE as u32, // payload length
-            };
-            stream.reset();
-            let _ = frame.write(&mut stream);
-            let _ = this.write(&buffer[0..total_length as usize]);
+        } else if origin.is_string() {
+            push(origin)?;
         }
-        Ok(JSValue::UNDEFINED)
+        self.write_frame(FrameType::Origin, 0, 0, &[&payload]);
+        Ok(())
     }
 
-    #[bun_jsc::host_fn(method)]
     pub(crate) fn altsvc(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let mut origin_slice: Option<bun_core::zig_string::Slice> = None;
-        let mut value_slice: Option<bun_core::zig_string::Slice> = None;
-
-        let mut origin_str: &[u8] = b"";
-        let mut value_str: &[u8] = b"";
-        let mut stream_id: u32 = 0;
-        let origin_string = callframe.argument(0);
-        if !origin_string.is_empty_or_undefined_or_null() {
-            if !origin_string.is_string() {
-                return Err(global_object.throw_invalid_argument_type_value(
-                    b"origin",
-                    b"origin",
-                    origin_string,
-                ));
-            }
-            origin_slice = Some(origin_string.to_slice(global_object)?);
-            origin_str = origin_slice.as_ref().unwrap().slice();
-        }
-
-        let value_string = callframe.argument(1);
-        if !value_string.is_empty_or_undefined_or_null() {
-            if !value_string.is_string() {
-                return Err(global_object.throw_invalid_argument_type_value(
-                    b"value",
-                    b"value",
-                    value_string,
-                ));
-            }
-            value_slice = Some(value_string.to_slice(global_object)?);
-            value_str = value_slice.as_ref().unwrap().slice();
-        }
-
-        let stream_id_js = callframe.argument(2);
-        if !stream_id_js.is_empty_or_undefined_or_null() {
-            if !stream_id_js.is_number() {
-                return Err(global_object.throw(format_args!("Expected streamId to be a number")));
-            }
-            stream_id = stream_id_js.to_u32();
+        &self,
+        cx: &mut JsScope<'_>,
+        origin: JsLocal<'_>,
+        value: JsLocal<'_>,
+        stream_id: u32,
+    ) -> JsResult<()> {
+        let global_object = cx.global();
+        let origin_view = origin.to_js().to_js_string_view(global_object)?;
+        let value_view = value.to_js().to_js_string_view(global_object)?;
+        // https://github.com/nodejs/node/blob/v26.3.0/src/node_http2.cc#L3233-L3239
+        let origin = header_value_bytes(&origin_view);
+        let value = header_value_bytes(&value_view);
+        if origin.len() + value.len() > MAX_ALTSVC_LENGTH {
+            let exception = global_object.to_type_error(
+                bun_jsc::ErrorCode::HTTP2_ALTSVC_LENGTH,
+                format_args!("HTTP/2 ALTSVC frames are limited to {MAX_ALTSVC_LENGTH} bytes"),
+            );
+            return Err(global_object.throw_value(exception));
         }
         if stream_id > 0 {
             // dont error but dont send frame to invalid stream id
-            if this.streams.get().get(&stream_id).is_none() {
-                return Ok(JSValue::UNDEFINED);
+            if self.engine.streams.get(stream_id).is_none() {
+                return Ok(());
             }
         }
-        this.send_alt_svc(stream_id, origin_str, value_str);
-        // origin_slice/value_slice dropped here
-        let _ = (origin_slice, value_slice);
-        Ok(JSValue::UNDEFINED)
+        self.send_alt_svc(stream_id, &origin, &value);
+        Ok(())
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn get_end_after_headers(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args_list = callframe.arguments_old::<1>();
-        if args_list.len < 1 {
-            return Err(global_object.throw(format_args!("Expected stream argument")));
-        }
-        let stream_arg = args_list.ptr[0];
-
-        if !stream_arg.is_number() {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        }
-
-        let stream_id = stream_arg.to_u32();
-        if stream_id == 0 {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        }
-
-        let Some(stream) = this.streams.get().get(&stream_id).copied() else {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
+    pub(crate) fn get_stream_state(&self, cx: &mut JsScope<'_>, stream_id: u32) -> JSValue {
+        let global_object = cx.global();
+        // A closed stream keeps its entry until JS releases it.
+        let Some(stream) = self.engine.streams.get(stream_id) else {
+            return JSValue::UNDEFINED;
         };
-
-        // SAFETY: stream is *mut Stream from self.streams; valid while the map entry exists
-        Ok(JSValue::from(unsafe { (*stream).end_after_headers }))
-    }
-
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn is_stream_aborted(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args_list = callframe.arguments_old::<1>();
-        if args_list.len < 1 {
-            return Err(global_object.throw(format_args!("Expected stream argument")));
-        }
-        let stream_arg = args_list.ptr[0];
-
-        if !stream_arg.is_number() {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        }
-
-        let stream_id = stream_arg.to_u32();
-        if stream_id == 0 {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        }
-
-        let Some(stream) = this.streams.get().get(&stream_id).copied() else {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        };
-        // SAFETY: stream is a *mut Stream from self.streams (heap::alloc); valid while the map entry exists
-        let stream = unsafe { &*stream };
-
-        if let Some(signal_ref) = &stream.signal {
-            return Ok(JSValue::from(signal_ref.is_aborted()));
-        }
-        // closed with cancel = aborted
-        Ok(JSValue::from(
-            stream.state == StreamState::CLOSED && stream.rst_code == ErrorCode::CANCEL.0,
-        ))
-    }
-
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn get_stream_state(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args_list = callframe.arguments_old::<1>();
-        if args_list.len < 1 {
-            return Err(global_object.throw(format_args!("Expected stream argument")));
-        }
-        let stream_arg = args_list.ptr[0];
-
-        if !stream_arg.is_number() {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        }
-
-        let stream_id = stream_arg.to_u32();
-        if stream_id == 0 {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        }
-
-        let Some(stream) = this.streams.get().get(&stream_id).copied() else {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        };
-        // SAFETY: stream is a *mut Stream from self.streams (heap::alloc); valid while the map entry exists
-        let stream = unsafe { &mut *stream };
+        let stream_state = stream.state();
+        // A reserved stream only has the half that carries the pushed response.
+        let local_close = matches!(
+            stream_state,
+            State::HalfClosedLocal | State::ReservedRemote | State::Closed
+        );
+        let remote_close = matches!(
+            stream_state,
+            State::HalfClosedRemote | State::ReservedLocal | State::Closed
+        );
         let state = JSValue::create_empty_object(global_object, 6);
 
         state.put(
             global_object,
             b"localWindowSize",
-            JSValue::js_number(stream.window_size as f64),
+            JSValue::js_number(stream.recv_window.get().size() as f64),
         );
         state.put(
             global_object,
             b"state",
-            JSValue::js_number(stream.state as u8 as f64),
+            JSValue::js_number(stream_state as u8 as f64),
         );
         state.put(
             global_object,
             b"localClose",
-            JSValue::js_number(if stream.can_send_data() { 0.0 } else { 1.0 }),
+            JSValue::js_number(f64::from(u8::from(local_close))),
         );
         state.put(
             global_object,
             b"remoteClose",
-            JSValue::js_number(if stream.can_receive_data() { 0.0 } else { 1.0 }),
+            JSValue::js_number(f64::from(u8::from(remote_close))),
         );
         // TODO: sumDependencyWeight
         state.put(
@@ -5556,198 +3166,71 @@ impl H2FrameParser {
             b"sumDependencyWeight",
             JSValue::js_number(0.0),
         );
-        state.put(
-            global_object,
-            b"weight",
-            JSValue::js_number(stream.weight as f64),
-        );
+        // NGHTTP2_DEFAULT_WEIGHT. Like node, no stream ever gets another weight.
+        state.put(global_object, b"weight", JSValue::js_number(16.0));
 
-        Ok(state)
+        state
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn set_stream_priority(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args_list = callframe.arguments_old::<2>();
-        if args_list.len < 2 {
-            return Err(global_object.throw(format_args!("Expected stream and options arguments")));
+    /// An id without an entry is closed already, so there's nothing to reset (RFC 9113 §5.1).
+    pub(crate) fn rst_stream(&self, _: &mut JsScope<'_>, stream_id: u32, code: u32) {
+        if let Some(stream) = self.engine.streams.get(stream_id) {
+            self.reset_stream(&stream, ErrorCode(code), true);
         }
-        let stream_arg = args_list.ptr[0];
-        let options = args_list.ptr[1];
+    }
 
-        if !stream_arg.is_number() {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        }
-
-        let stream_id = stream_arg.to_u32();
-        if stream_id == 0 {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        }
-
-        let Some(stream_ptr) = this.streams.get().get(&stream_id).copied() else {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        };
-        // SAFETY: stream_ptr is a *mut Stream stored in self.streams (heap::alloc); valid for the lifetime of the entry, exclusive access reshaped for borrowck
-        let stream = unsafe { &mut *stream_ptr };
-
-        if !stream.can_send_data() && !stream.can_receive_data() {
-            return Ok(JSValue::FALSE);
-        }
-
-        if !options.is_object() {
-            return Err(global_object.throw(format_args!("Invalid priority")));
-        }
-
-        let mut weight = stream.weight;
-        let mut exclusive = stream.exclusive;
-        let mut parent_id = stream.stream_dependency;
-        let mut silent = false;
-        if let Some(js_weight) = options.get(global_object, "weight")? {
-            if js_weight.is_number() {
-                let weight_u32 = js_weight.to_u32();
-                if weight_u32 > 255 {
-                    return Err(global_object.throw(format_args!("Invalid weight")));
-                }
-                weight = u16::try_from(weight_u32).expect("int cast");
+    /// JS destroyed the `Http2Stream`, or leaves it to a reader (`unread`). Returns true if the stream is closed, so there's nothing left to reset.
+    pub(crate) fn release_stream(&self, stream_id: u32, unread: bool) -> bool {
+        let streams = &self.engine.streams;
+        streams.get(stream_id).is_none_or(|stream| {
+            if unread {
+                streams.remember_unread(&stream, &self.global());
             }
-        }
-
-        if let Some(js_parent) = options.get(global_object, "parent")? {
-            if js_parent.is_number() {
-                parent_id = js_parent.to_u32();
-                if parent_id == 0 || parent_id > MAX_STREAM_ID {
-                    return Err(global_object.throw(format_args!("Invalid stream id")));
-                }
-            }
-        }
-
-        if let Some(js_exclusive) = options.get(global_object, "exclusive")? {
-            exclusive = js_exclusive.to_boolean();
-        }
-
-        if let Some(js_silent) = options.get(global_object, "silent")? {
-            if js_silent.is_boolean() {
-                silent = js_silent.as_boolean();
-            } else {
-                return Err(global_object
-                    .err(
-                        bun_jsc::ErrorCode::INVALID_ARG_TYPE,
-                        format_args!("options.silent must be a boolean"),
-                    )
-                    .throw());
-            }
-        }
-        if parent_id == stream.id {
-            this.send_go_away(
-                stream.id,
-                ErrorCode::PROTOCOL_ERROR,
-                b"Stream with self dependency",
-                this.last_stream_id.get(),
-                true,
-            );
-            return Ok(JSValue::FALSE);
-        }
-
-        stream.stream_dependency = parent_id;
-        stream.exclusive = exclusive;
-        stream.weight = weight;
-
-        if !silent {
-            let stream_identifier =
-                UInt31WithReserved::init(stream.stream_dependency, stream.exclusive);
-
-            let priority = StreamPriority {
-                stream_identifier: stream_identifier.to_uint32(),
-                weight: stream.weight as u8,
-            };
-            let frame = FrameHeader {
-                type_: FrameType::HTTP_FRAME_PRIORITY as u8,
-                flags: 0,
-                stream_identifier: stream.id,
-                length: StreamPriority::BYTE_SIZE as u32,
-            };
-
-            let mut writer = this.to_writer();
-            let _ = frame.write(&mut writer);
-            let _ = priority.write(&mut writer);
-        }
-        Ok(JSValue::TRUE)
+            streams.release(&stream)
+        })
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn rst_stream(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        bun_output::scoped_log!(H2FrameParser, "rstStream");
-        let args_list = callframe.arguments_old::<2>();
-        if args_list.len < 2 {
-            return Err(global_object.throw(format_args!("Expected stream and code arguments")));
-        }
-        let stream_arg = args_list.ptr[0];
-        let error_arg = args_list.ptr[1];
-
-        if !stream_arg.is_number() {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        }
-
-        let stream_id = stream_arg.to_u32();
-        if stream_id == 0 || stream_id > MAX_STREAM_ID {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        }
-
-        let Some(stream) = this.streams.get().get(&stream_id).copied() else {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        };
-        if !error_arg.is_number() {
-            return Err(global_object.throw(format_args!("Invalid ErrorCode")));
-        }
-
-        let error_code = error_arg.to_u32();
-
-        // SAFETY: stream is a *mut Stream from self.streams; valid while the map entry exists
-        this.end_stream(unsafe { &mut *stream }, ErrorCode(error_code));
-
-        Ok(JSValue::TRUE)
-    }
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// H2FrameParser impl — JS host fns (part 2)
-// ──────────────────────────────────────────────────────────────────────────
-
-impl H2FrameParser {
-    // get memory usage in MB
-    fn get_session_memory_usage(&self) -> usize {
-        let stream_count = self.streams.get().len();
-        (self.write_buffer.get().len_u32() as usize
-            + self.queued_data_size.get() as usize
-            + stream_count * core::mem::size_of::<Stream>())
-            / 1024
-            / 1024
+    pub(crate) fn is_stream_closed(&self, stream_id: u32) -> bool {
+        self.engine
+            .streams
+            .get(stream_id)
+            .is_none_or(|stream| stream.is_closed())
     }
 
-    // get memory in bytes
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn get_buffer_size(
-        this: &Self,
-        _global_object: &JSGlobalObject,
-        _callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        Ok(JSValue::js_number(
-            (this.write_buffer.get().len_u32() as u64 + this.queued_data_size.get()) as f64,
-        ))
+    pub(crate) fn has_open_streams(&self) -> bool {
+        self.engine.streams.open_local() + self.engine.streams.open_peer() > 0
     }
 
-    fn send_data(&self, stream: &mut Stream, payload: &[u8], close: bool, callback: JSValue) {
+    pub(crate) fn buffer_size(&self) -> f64 {
+        self.buffered_output() as f64
+    }
+
+    /// DATA bytes the send windows allow right now, capped at one frame.
+    fn sendable_data_size(&self, stream: &Stream) -> usize {
+        MAX_PAYLOAD_SIZE_WITHOUT_FRAME
+            .min(self.engine.send_window.get().available())
+            .min(stream.send_window.get().available())
+    }
+
+    /// Returns `(settled_state, callback_deferred)`: the state the close tail settled on (5 =
+    /// HALF_CLOSED_LOCAL, 7 = CLOSED, 0 = none) and whether `callback` was left to the caller.
+    /// `None` if the stream stopped taking data: `callback` has been called.
+    fn send_data(
+        &self,
+        stream: &Stream,
+        payload: &[u8],
+        callback: JSValue,
+        options: SendDataOptions,
+    ) -> Option<(u8, bool)> {
+        let SendDataOptions {
+            close,
+            suppress_half_closed_local_dispatch,
+            defer_write_callback,
+        } = options;
         bun_output::scoped_log!(
             H2FrameParser,
             "HTTP_FRAME_DATA {} sendData({}, {}, {})",
-            if self.is_server.get() {
+            if self.engine.is_server.get() {
                 "server"
             } else {
                 "client"
@@ -5759,52 +3242,49 @@ impl H2FrameParser {
 
         let stream_id = stream.id;
         let mut enqueued = false;
-        self.ref_();
+        let _keepalive = self.keepalive();
 
-        let can_close = close && !stream.wait_for_trailers;
+        let can_close = close && !stream.wait_for_trailers.get();
         if payload.is_empty() {
-            // empty payload we still need to send a frame
-            let data_header = FrameHeader {
-                type_: FrameType::HTTP_FRAME_DATA as u8,
-                flags: if can_close {
-                    DataFrameFlags::END_STREAM as u8
-                } else {
-                    0
-                },
-                stream_identifier: stream_id,
-                length: 0,
-            };
-            if self.has_backpressure() || self.outbound_queue_size.get() > 0 {
+            if can_close && !self.must_queue_data(stream) {
+                self.cork();
+            }
+            if !stream.takes_data() {
+                self.dispatch_write_callback(callback);
+                return None;
+            }
+            if self.must_queue_data(stream) {
                 enqueued = true;
-                stream.queue_frame(self, b"", callback, close);
-            } else {
-                let mut writer = self.to_writer();
-                let _ = data_header.write(&mut writer);
+                self.queue_data(stream, b"", callback, close);
+            } else if can_close {
+                // Peers count an empty DATA frame without END_STREAM as a flood, so never send one.
+                self.write_frame(FrameType::Data, flags::END_STREAM, stream_id, &[]);
             }
         } else {
             let mut offset: usize = 0;
+            let mut segments: Vec<BatchSegment<'_>> = Vec::new();
 
             while offset < payload.len() {
+                if payload.len() <= MAX_PAYLOAD_SIZE_WITHOUT_FRAME && !self.must_queue_data(stream)
+                {
+                    self.cork();
+                }
                 // max frame size will always be at least 16384 (but we need to respect the flow control)
-                let mut max_size = MAX_PAYLOAD_SIZE_WITHOUT_FRAME
-                    .min(
-                        (self
-                            .remote_window_size
-                            .get()
-                            .saturating_sub(self.remote_used_window_size.get()))
-                            as usize,
-                    )
-                    .min(
-                        (stream
-                            .remote_window_size
-                            .saturating_sub(stream.remote_used_window_size))
-                            as usize,
-                    );
-                let mut is_flow_control_limited = false;
+                let mut max_size = self.sendable_data_size(stream);
                 if max_size == 0 {
-                    is_flow_control_limited = true;
-                    // this will be handled later if cannot send the entire payload in one frame
-                    max_size = MAX_PAYLOAD_SIZE_WITHOUT_FRAME;
+                    // A synchronous JS transport handles the peer's answer inside this write.
+                    self.flush_batch_buffer(core::mem::take(&mut segments));
+                    max_size = self.sendable_data_size(stream);
+                }
+                // Only JS changes these, and it runs with the batch flushed.
+                if !stream.takes_data() {
+                    self.dispatch_write_callback(callback);
+                    return None;
+                }
+                if max_size == 0 || self.must_queue_data(stream) {
+                    enqueued = true;
+                    self.queue_data(stream, &payload[offset..], callback, close);
+                    break;
                 }
                 let size = (payload.len() - offset).min(max_size);
 
@@ -5812,2036 +3292,1248 @@ impl H2FrameParser {
                 offset += size;
                 let end_stream = offset >= payload.len() && can_close;
 
-                if self.has_backpressure()
-                    || self.outbound_queue_size.get() > 0
-                    || is_flow_control_limited
-                {
-                    enqueued = true;
-                    // write the full frame in memory and queue the frame
-                    // the callback will only be called after the last frame is sended
-                    stream.queue_frame(
-                        self,
-                        slice,
-                        if offset >= payload.len() {
-                            callback
-                        } else {
-                            JSValue::UNDEFINED
-                        },
-                        offset >= payload.len() && close,
-                    );
-                } else {
-                    let padding = stream.get_padding(size, max_size - 1);
-                    let payload_size = size
-                        + if padding != 0 {
-                            padding as usize + 1
-                        } else {
-                            0
-                        };
-                    bun_output::scoped_log!(
-                        H2FrameParser,
-                        "padding: {} size: {} max_size: {} payload_size: {}",
-                        padding,
-                        size,
-                        max_size,
-                        payload_size
-                    );
-                    stream.remote_used_window_size += payload_size as u64;
-                    self.remote_used_window_size
-                        .set(self.remote_used_window_size.get() + payload_size as u64);
-                    let mut flags: u8 = if end_stream {
-                        DataFrameFlags::END_STREAM as u8
+                let padding = stream.padding_for(size, max_size - 1);
+                let payload_size = size
+                    + if padding != 0 {
+                        padding as usize + 1
                     } else {
                         0
                     };
-                    if padding != 0 {
-                        flags |= DataFrameFlags::PADDED as u8;
-                    }
-                    let data_header = FrameHeader {
-                        type_: FrameType::HTTP_FRAME_DATA as u8,
-                        flags,
-                        stream_identifier: stream_id,
-                        length: u32::try_from(payload_size).expect("int cast"),
-                    };
-                    let mut writer = self.to_writer();
-                    let _ = data_header.write(&mut writer);
-                    if padding != 0 {
-                        SHARED_REQUEST_BUFFER.with_borrow_mut(|buffer| {
-                            // SAFETY: src/dst may overlap — ptr::copy is memmove; dst capacity covers payload_size
-                            unsafe {
-                                core::ptr::copy(
-                                    slice.as_ptr(),
-                                    buffer.as_mut_ptr().add(1),
-                                    slice.len(),
-                                );
-                            }
-                            buffer[0] = padding;
-                            buffer[1 + slice.len()..payload_size].fill(0);
-                            let _ = writer.write_all(&buffer[0..payload_size]);
-                        });
-                    } else {
-                        let _ = writer.write_all(slice);
-                    }
+                bun_output::scoped_log!(
+                    H2FrameParser,
+                    "padding: {} size: {} max_size: {} payload_size: {}",
+                    padding,
+                    size,
+                    max_size,
+                    payload_size
+                );
+                self.consume_send_windows(stream, payload_size);
+                let mut flags: u8 = if end_stream { flags::END_STREAM } else { 0 };
+                if padding != 0 {
+                    flags |= flags::PADDED;
                 }
-            }
-        }
-
-        // defer block from Zig
-        if !enqueued {
-            self.dispatch_write_callback(callback);
-            if close {
-                if stream.wait_for_trailers {
-                    self.dispatch(JSH2FrameParser::Gc::onWantTrailers, stream.get_identifier());
+                if payload.len() <= MAX_PAYLOAD_SIZE_WITHOUT_FRAME {
+                    // Single-frame payload: the cork coalesces it with neighbors.
+                    if padding != 0 {
+                        let zeros = &[0u8; 255][..padding as usize];
+                        self.write_frame(
+                            FrameType::Data,
+                            flags,
+                            stream_id,
+                            &[&[padding], slice, zeros],
+                        );
+                    } else {
+                        self.write_frame(FrameType::Data, flags, stream_id, &[slice]);
+                    }
                 } else {
-                    let identifier = stream.get_identifier();
-                    identifier.ensure_still_alive();
-                    if stream.state == StreamState::HALF_CLOSED_REMOTE {
-                        stream.state = StreamState::CLOSED;
-                        stream.free_resources::<false>(self);
-                    } else {
-                        stream.state = StreamState::HALF_CLOSED_LOCAL;
-                    }
-                    self.dispatch_with_extra(
-                        JSH2FrameParser::Gc::onStreamEnd,
-                        identifier,
-                        JSValue::js_number(stream.state as u8 as f64),
-                    );
-                }
-            }
-        }
-        self.deref();
-    }
-
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn no_trailers(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args_list = callframe.arguments_old::<1>();
-        if args_list.len < 1 {
-            return Err(global_object.throw(format_args!(
-                "Expected stream, headers and sensitiveHeaders arguments"
-            )));
-        }
-
-        let stream_arg = args_list.ptr[0];
-
-        if !stream_arg.is_number() {
-            return Err(global_object.throw(format_args!("Expected stream to be a number")));
-        }
-
-        let stream_id = stream_arg.to_u32();
-        if stream_id == 0 || stream_id > MAX_STREAM_ID {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        }
-
-        let Some(stream) = this.streams.get().get(&stream_id).copied() else {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        };
-        // SAFETY: stream is a *mut Stream from self.streams (heap::alloc); valid while the map entry exists
-        let stream = unsafe { &mut *stream };
-
-        stream.wait_for_trailers = false;
-        this.send_data(stream, b"", true, JSValue::UNDEFINED);
-        Ok(JSValue::UNDEFINED)
-    }
-
-    /// validate header name and convert to lowecase if needed
-    fn to_valid_header_name<'a>(
-        in_: &'a [u8],
-        out: &'a mut [u8],
-    ) -> Result<&'a [u8], bun_core::Error> {
-        if in_.len() > 4096 {
-            return Err(bun_core::err!("InvalidHeaderName"));
-        }
-        debug_assert!(out.len() >= in_.len());
-        let mut in_slice = in_;
-        let mut out_slice = &mut out[..];
-        let mut any = false;
-        // lets validate and convert to lowercase in one pass
-        'begin: loop {
-            for (i, &c) in in_slice.iter().enumerate() {
-                match c {
-                    b'A'..=b'Z' => {
-                        out_slice[..i].copy_from_slice(&in_slice[0..i]);
-                        out_slice[i] = c.to_ascii_lowercase();
-                        let end = i + 1;
-                        in_slice = &in_slice[end..];
-                        out_slice = &mut out_slice[end..];
-                        any = true;
-                        continue 'begin;
-                    }
-                    b'a'..=b'z'
-                    | b'0'..=b'9'
-                    | b'!'
-                    | b'#'
-                    | b'$'
-                    | b'%'
-                    | b'&'
-                    | b'\''
-                    | b'*'
-                    | b'+'
-                    | b'-'
-                    | b'.'
-                    | b'^'
-                    | b'_'
-                    | b'`'
-                    | b'|'
-                    | b'~' => {}
-                    b':' => {
-                        // only allow pseudoheaders at the beginning
-                        if i != 0 || any {
-                            return Err(bun_core::err!("InvalidHeaderName"));
+                    // Multi-frame payload: accumulate header + slice in the batch so
+                    // the whole write reaches the socket in one syscall (and, on TLS,
+                    // far fewer SSL_writes) instead of one flush per frame. Plain TCP
+                    // records payload slices by reference and flushes with writev —
+                    // TLS cannot vectorize (SSL_write must consume the bytes to seal
+                    // records), so it keeps the contiguous copy.
+                    let vectorize = matches!(self.native_socket.get(), BunSocket::Tcp(_))
+                        && !self.has_backpressure();
+                    BATCH_BUFFER.with_borrow_mut(|batch| {
+                        if batch.is_empty() {
+                            batch.reserve(if vectorize {
+                                1024
+                            } else {
+                                payload.len()
+                                    + (payload.len() / MAX_PAYLOAD_SIZE_WITHOUT_FRAME + 2)
+                                        * FRAME_HEADER_SIZE
+                            });
+                            self.drain_cork_into(batch);
+                            if vectorize {
+                                segments = BATCH_SEGMENTS.take();
+                                if !batch.is_empty() {
+                                    segments.push(BatchSegment::Batch {
+                                        off: 0,
+                                        len: batch.len() as u32,
+                                    });
+                                }
+                            }
                         }
-                        continue;
-                    }
-                    _ => return Err(bun_core::err!("InvalidHeaderName")),
+                        let header_off = batch.len();
+                        self.frames_sent.set(self.frames_sent.get() + 1);
+                        batch.extend_from_slice(
+                            &FrameHeader::new(FrameType::Data, flags, stream_id, payload_size)
+                                .to_bytes(),
+                        );
+                        if padding != 0 {
+                            batch.push(padding);
+                            batch.extend_from_slice(slice);
+                            batch.resize(batch.len() + payload_size - slice.len() - 1, 0);
+                            if vectorize {
+                                segments.push(BatchSegment::Batch {
+                                    off: header_off as u32,
+                                    len: (batch.len() - header_off) as u32,
+                                });
+                            }
+                        } else if vectorize {
+                            segments.push(BatchSegment::Batch {
+                                off: header_off as u32,
+                                len: (batch.len() - header_off) as u32,
+                            });
+                            segments.push(BatchSegment::Payload(slice));
+                        } else {
+                            batch.extend_from_slice(slice);
+                        }
+                    });
                 }
             }
-
-            if any {
-                out_slice[..in_slice.len()].copy_from_slice(in_slice);
-            }
-            break 'begin;
+            self.flush_batch_buffer(segments);
         }
 
-        Ok(if any { &out[0..in_.len()] } else { in_ })
+        let mut settled_state: u8 = 0;
+        let mut callback_deferred = false;
+        if !enqueued {
+            if defer_write_callback && callback.is_callable() {
+                callback_deferred = true;
+            } else {
+                self.dispatch_write_callback(callback);
+            }
+            if close {
+                if stream.wait_for_trailers.get() {
+                    self.dispatch(js::on_want_trailers_get_cached, stream.context());
+                } else {
+                    settled_state =
+                        self.sent_end_stream(stream, suppress_half_closed_local_dispatch) as u8;
+                }
+            }
+        }
+        Some((settled_state, callback_deferred))
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn send_trailers(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args_list = callframe.arguments_old::<3>();
-        if args_list.len < 3 {
-            return Err(global_object.throw(format_args!(
-                "Expected stream, headers and sensitiveHeaders arguments"
-            )));
+    pub(crate) fn no_trailers(&self, _: &mut JsScope<'_>, stream_id: u32) {
+        // JS learns about a native reset on the next tick and can still end the stream until then.
+        if let Some(stream) = self.open_stream(stream_id) {
+            self.send_no_trailers(&stream);
         }
+    }
 
-        let stream_arg = args_list.ptr[0];
-        let headers_arg = args_list.ptr[1];
-        let sensitive_arg = args_list.ptr[2];
+    fn open_stream(&self, stream_id: u32) -> Option<Rc<Stream>> {
+        self.engine
+            .streams
+            .get(stream_id)
+            .filter(|stream| !stream.is_closed())
+    }
 
-        if !stream_arg.is_number() {
-            return Err(global_object.throw(format_args!("Expected stream to be a number")));
-        }
+    fn send_no_trailers(&self, stream: &Stream) {
+        stream.wait_for_trailers.set(false);
+        let _ = self.send_data(
+            stream,
+            b"",
+            JSValue::UNDEFINED,
+            SendDataOptions {
+                close: true,
+                suppress_half_closed_local_dispatch: false,
+                defer_write_callback: false,
+            },
+        );
+    }
 
-        let stream_id = stream_arg.to_u32();
-        if stream_id == 0 || stream_id > MAX_STREAM_ID {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        }
-
-        let Some(stream_ptr) = this.streams.get().get(&stream_id).copied() else {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
+    /// setStreamReading(streamId, reading): the JS readable for the stream paused (false) or
+    /// resumed (true). While paused the engine stops replenishing the stream's receive window;
+    /// on resume the deferred replenishment is sent immediately so a peer stalled on a zero
+    /// window is released without waiting for further inbound traffic.
+    pub(crate) fn set_stream_reading(&self, _: &mut JsScope<'_>, stream_id: u32, reading: bool) {
+        let Some(stream) = self.engine.streams.get(stream_id) else {
+            // The stream already finished (or never reached the wire); nothing to backpressure.
+            return;
         };
-        // SAFETY: stream_ptr is a *mut Stream stored in self.streams (heap::alloc); valid for the lifetime of the entry, exclusive access reshaped for borrowck
-        let stream = unsafe { &mut *stream_ptr };
+        stream.reading_paused.set(!reading);
+        if reading {
+            // A batch replenishes at its end. Per frame it would hide a peer that overruns the window.
+            if self.engine.streams.is_reading() {
+                self.engine.queue_replenish(&stream);
+            } else {
+                self.engine.replenish_stream(self, &stream);
+            }
+            let _ = self.flush();
+        }
+    }
 
-        let Some(headers_obj) = headers_arg.get_object() else {
-            return Err(global_object.throw(format_args!("Expected headers to be an object")));
+    /// Writes `block` as one HEADERS or PUSH_PROMISE frame plus the CONTINUATION frames it needs (RFC 9113 §4.3). `prefix` is a PUSH_PROMISE's promised stream id.
+    fn write_header_block(
+        &self,
+        frame_type: FrameType,
+        frame_flags: u8,
+        stream_id: u32,
+        prefix: &[u8],
+        block: &[u8],
+    ) {
+        let max_frame_size = self.engine.remote_settings.get().max_frame_size as usize;
+        let (first, mut rest) = block.split_at(block.len().min(max_frame_size - prefix.len()));
+        let end_headers = |rest: &[u8]| {
+            if rest.is_empty() {
+                flags::END_HEADERS
+            } else {
+                0
+            }
         };
-
-        if !sensitive_arg.is_object() {
-            return Err(
-                global_object.throw(format_args!("Expected sensitiveHeaders to be an object"))
+        self.write_frame(
+            frame_type,
+            frame_flags | end_headers(rest),
+            stream_id,
+            &[prefix, first],
+        );
+        while !rest.is_empty() {
+            let (fragment, after) = rest.split_at(rest.len().min(max_frame_size));
+            rest = after;
+            self.write_frame(
+                FrameType::Continuation,
+                end_headers(rest),
+                stream_id,
+                &[fragment],
             );
         }
+    }
 
-        // PERF(port): was BufferFallbackAllocator over shared_request_buffer — using plain Vec
-        let mut encoded_headers: Vec<u8> = Vec::new();
-        if encoded_headers.try_reserve(16384).is_err() {
-            return Err(global_object.throw(format_args!("Failed to allocate header buffer")));
-        }
-        // max header name length for lshpack
-        let mut name_buffer = [0u8; 4096];
+    /// Throws what `request()` or `pushPromise()` would throw for the names of `headers`, without running a value's toString().
+    pub(crate) fn validate_request(
+        &self,
+        cx: &mut JsScope<'_>,
+        headers: JsLocal<'_>,
+    ) -> JsResult<()> {
+        collect_fields(
+            cx.global(),
+            headers.to_js(),
+            JSValue::UNDEFINED,
+            BlockRole::Request,
+            self.strict_single_value_fields.get(),
+            None,
+        )
+    }
 
-        let mut iter = bun_jsc::JSPropertyIterator::init(
+    pub(crate) fn send_trailers(
+        &self,
+        cx: &mut JsScope<'_>,
+        stream_id: u32,
+        headers: JsLocal<'_>,
+        sensitive_headers: JsLocal<'_>,
+    ) -> JsResult<()> {
+        let global_object = cx.global();
+        let headers = headers.to_js();
+        let sensitive_headers = sensitive_headers.to_js();
+        let Some(stream) = self.open_stream(stream_id) else {
+            return Ok(());
+        };
+
+        let mut scratch = HeaderScratch::take(global_object);
+        collect_fields(
             global_object,
-            headers_obj,
-            bun_jsc::JSPropertyIteratorOptions {
-                skip_empty_name: false,
-                include_value: true,
-                ..Default::default()
-            },
+            headers,
+            sensitive_headers,
+            BlockRole::Trailers,
+            self.strict_single_value_fields.get(),
+            Some(&mut scratch.block),
         )?;
 
-        let mut single_value_headers = [false; SINGLE_VALUE_HEADERS_LEN];
-
-        // Encode trailer headers using HPACK
-        while let Some(header_name) = iter.next()? {
-            if header_name.length() == 0 {
-                continue;
-            }
-
-            let name_slice = header_name.to_utf8();
-            let name = name_slice.slice();
-
-            if name.first() == Some(&b':') {
-                let exception = global_object.to_type_error(
-                    bun_jsc::ErrorCode::HTTP2_INVALID_PSEUDOHEADER,
-                    format_args!(
-                        "\"{}\" is an invalid pseudoheader or is used incorrectly",
-                        BStr::new(name)
-                    ),
-                );
-                return Err(global_object.throw_value(exception));
-            }
-
-            let js_value = iter.value;
-            if js_value.is_undefined_or_null() {
-                let exception = global_object.to_type_error(
-                    bun_jsc::ErrorCode::HTTP2_INVALID_HEADER_VALUE,
-                    format_args!("Invalid value for header \"{}\"", BStr::new(name)),
-                );
-                return Err(global_object.throw_value(exception));
-            }
-            let validated_name = match Self::to_valid_header_name(name, &mut name_buffer[..]) {
-                Ok(n) => n,
-                Err(_) => {
-                    let exception = global_object.to_type_error(
-                        bun_jsc::ErrorCode::INVALID_HTTP_TOKEN,
-                        format_args!(
-                            "The arguments Header name is invalid. Received {}",
-                            BStr::new(name)
-                        ),
-                    );
-                    return Err(global_object.throw_value(exception));
-                }
-            };
-
-            // closure for encode error handling
-            let mut handle_encode = |this: &Self,
-                                     value: &[u8],
-                                     never_index: bool|
-             -> JsResult<Option<JSValue>> {
-                if !is_valid_header_value(value) {
-                    let exception = global_object.to_type_error(
-                        bun_jsc::ErrorCode::HTTP2_INVALID_HEADER_VALUE,
-                        format_args!("Invalid value for header \"{}\"", BStr::new(validated_name)),
-                    );
-                    return Err(global_object.throw_value(exception));
-                }
-                bun_output::scoped_log!(
-                    H2FrameParser,
-                    "encode header {} {}",
-                    BStr::new(validated_name),
-                    BStr::new(value)
-                );
-                match this.encode_header_into_list(
-                    &mut encoded_headers,
-                    validated_name,
-                    value,
-                    never_index,
-                ) {
-                    Ok(_) => Ok(None),
-                    Err(err) if err == bun_core::err!("OutOfMemory") => {
-                        Err(global_object.throw(format_args!("Failed to allocate header buffer")))
-                    }
-                    Err(_) => {
-                        stream.state = StreamState::CLOSED;
-                        let identifier = stream.get_identifier();
-                        identifier.ensure_still_alive();
-                        stream.free_resources::<false>(this);
-                        stream.rst_code = ErrorCode::FRAME_SIZE_ERROR.0;
-                        this.dispatch_with_2_extra(
-                            JSH2FrameParser::Gc::onFrameError,
-                            identifier,
-                            JSValue::js_number(FrameType::HTTP_FRAME_HEADERS as u8 as f64),
-                            JSValue::js_number(ErrorCode::FRAME_SIZE_ERROR.0 as f64),
-                        );
-                        this.dispatch_with_extra(
-                            JSH2FrameParser::Gc::onStreamError,
-                            identifier,
-                            JSValue::js_number(stream.rst_code as f64),
-                        );
-                        Ok(Some(JSValue::UNDEFINED))
-                    }
-                }
-            };
-
-            if js_value.js_type().is_array() {
-                let mut value_iter = js_value.array_iterator(global_object)?;
-
-                if let Some(idx) = single_value_headers_index_of(validated_name) {
-                    if value_iter.len > 1 || single_value_headers[idx] {
-                        let exception = global_object.to_type_error(
-                            bun_jsc::ErrorCode::HTTP2_HEADER_SINGLE_VALUE,
-                            format_args!(
-                                "Header field \"{}\" must only have a single value",
-                                BStr::new(validated_name)
-                            ),
-                        );
-                        return Err(global_object.throw_value(exception));
-                    }
-                    single_value_headers[idx] = true;
-                }
-
-                while let Some(item) = value_iter.next()? {
-                    if item.is_empty_or_undefined_or_null() {
-                        let exception = global_object.to_type_error(
-                            bun_jsc::ErrorCode::HTTP2_INVALID_HEADER_VALUE,
-                            format_args!(
-                                "Invalid value for header \"{}\"",
-                                BStr::new(validated_name)
-                            ),
-                        );
-                        return Err(global_object.throw_value(exception));
-                    }
-
-                    let value_str = match item.to_js_string(global_object) {
-                        Ok(s) => s,
-                        Err(_) => {
-                            global_object.clear_exception();
-                            let exception = global_object.to_type_error(
-                                bun_jsc::ErrorCode::HTTP2_INVALID_HEADER_VALUE,
-                                format_args!(
-                                    "Invalid value for header \"{}\"",
-                                    BStr::new(validated_name)
-                                ),
-                            );
-                            return Err(global_object.throw_value(exception));
-                        }
-                    };
-
-                    let never_index =
-                        match sensitive_arg.get_truthy(global_object, validated_name)? {
-                            Some(_) => true,
-                            None => sensitive_arg.get_truthy(global_object, name)?.is_some(),
-                        };
-
-                    let value_slice = value_str.to_slice(global_object);
-                    let value = value_slice.slice();
-
-                    if let Some(ret) = handle_encode(this, value, never_index)? {
-                        return Ok(ret);
-                    }
-                }
-            } else {
-                if let Some(idx) = single_value_headers_index_of(validated_name) {
-                    if single_value_headers[idx] {
-                        let exception = global_object.to_type_error(
-                            bun_jsc::ErrorCode::HTTP2_HEADER_SINGLE_VALUE,
-                            format_args!(
-                                "Header field \"{}\" must only have a single value",
-                                BStr::new(validated_name)
-                            ),
-                        );
-                        return Err(global_object.throw_value(exception));
-                    }
-                    single_value_headers[idx] = true;
-                }
-                let value_str = match js_value.to_js_string(global_object) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        global_object.clear_exception();
-                        let exception = global_object.to_type_error(
-                            bun_jsc::ErrorCode::HTTP2_INVALID_HEADER_VALUE,
-                            format_args!(
-                                "Invalid value for header \"{}\"",
-                                BStr::new(validated_name)
-                            ),
-                        );
-                        return Err(global_object.throw_value(exception));
-                    }
-                };
-
-                let never_index = match sensitive_arg.get_truthy(global_object, validated_name)? {
-                    Some(_) => true,
-                    None => sensitive_arg.get_truthy(global_object, name)?.is_some(),
-                };
-
-                let value_slice = value_str.to_slice(global_object);
-                let value = value_slice.slice();
-                bun_output::scoped_log!(
-                    H2FrameParser,
-                    "encode header {} {}",
-                    BStr::new(name),
-                    BStr::new(value)
-                );
-
-                if let Some(ret) = handle_encode(this, value, never_index)? {
-                    return Ok(ret);
-                }
-            }
+        // node submits an empty END_STREAM DATA frame when the trailers have no fields.
+        if scratch.block.is_empty() {
+            self.send_no_trailers(&stream);
+            return Ok(());
         }
-        let encoded_data = encoded_headers.as_slice();
-        let encoded_size = encoded_data.len();
+        self.cork();
+        if !stream.takes_data() {
+            return Ok(());
+        }
 
-        // RFC 7540 Section 8.1: Trailers are sent as a HEADERS frame with END_STREAM flag
-        let base_flags: u8 = HeadersFrameFlags::END_STREAM as u8;
-        // RFC 7540 Section 4.2: SETTINGS_MAX_FRAME_SIZE determines max frame payload
-        let actual_max_frame_size = this
-            .remote_settings
-            .get()
-            .unwrap_or_else(|| this.local_settings.get())
-            .max_frame_size as usize;
-
-        bun_output::scoped_log!(H2FrameParser, "trailers encoded_size {}", encoded_size);
-
-        let mut writer = this.to_writer();
-
-        if encoded_size <= actual_max_frame_size {
-            // Single HEADERS frame - header block fits in one frame
-            let frame = FrameHeader {
-                type_: FrameType::HTTP_FRAME_HEADERS as u8,
-                flags: base_flags | HeadersFrameFlags::END_HEADERS as u8,
-                stream_identifier: stream.id,
-                length: u32::try_from(encoded_size).expect("int cast"),
-            };
-            let _ = frame.write(&mut writer);
-            let _ = writer.write_all(encoded_data);
-        } else {
-            bun_output::scoped_log!(
-                H2FrameParser,
-                "Using CONTINUATION frames for trailers: encoded_size={} max_frame_size={}",
-                encoded_size,
-                actual_max_frame_size
+        if self.is_over_send_limit(&scratch.block) || !self.encode_header_list(&mut scratch) {
+            // node: 'frameError' + ERR_HTTP2_STREAM_ERROR (test-http2-exceeds-server-trailer-size.js).
+            self.dispatch_with_2_extra(
+                js::on_frame_error_get_cached,
+                stream.context(),
+                JSValue::js_number(FrameType::Headers as u8 as f64),
+                JSValue::js_number(ErrorCode::FRAME_SIZE_ERROR.0 as f64),
             );
-
-            let first_chunk_size = actual_max_frame_size;
-
-            let headers_frame = FrameHeader {
-                type_: FrameType::HTTP_FRAME_HEADERS as u8,
-                flags: base_flags, // END_STREAM but NOT END_HEADERS
-                stream_identifier: stream.id,
-                length: u32::try_from(first_chunk_size).expect("int cast"),
-            };
-            let _ = headers_frame.write(&mut writer);
-            let _ = writer.write_all(&encoded_data[0..first_chunk_size]);
-
-            let mut offset: usize = first_chunk_size;
-            while offset < encoded_size {
-                let remaining = encoded_size - offset;
-                let chunk_size = remaining.min(actual_max_frame_size);
-                let is_last = offset + chunk_size >= encoded_size;
-
-                let cont_frame = FrameHeader {
-                    type_: FrameType::HTTP_FRAME_CONTINUATION as u8,
-                    flags: if is_last {
-                        HeadersFrameFlags::END_HEADERS as u8
-                    } else {
-                        0
-                    },
-                    stream_identifier: stream.id,
-                    length: u32::try_from(chunk_size).expect("int cast"),
-                };
-                let _ = cont_frame.write(&mut writer);
-                let _ = writer.write_all(&encoded_data[offset..offset + chunk_size]);
-
-                offset += chunk_size;
-            }
+            self.reset_stream(&stream, ErrorCode::FRAME_SIZE_ERROR, true);
+            return Ok(());
         }
-        let identifier = stream.get_identifier();
-        identifier.ensure_still_alive();
-        if stream.state == StreamState::HALF_CLOSED_REMOTE {
-            stream.state = StreamState::CLOSED;
-            stream.free_resources::<false>(this);
-        } else {
-            stream.state = StreamState::HALF_CLOSED_LOCAL;
-        }
-        this.dispatch_with_extra(
-            JSH2FrameParser::Gc::onStreamEnd,
-            identifier,
-            JSValue::js_number(stream.state as u8 as f64),
+        self.write_header_block(
+            FrameType::Headers,
+            flags::END_STREAM,
+            stream.id,
+            b"",
+            &scratch.encoded,
         );
-        Ok(JSValue::UNDEFINED)
+        self.sent_end_stream(&stream, false);
+        Ok(())
     }
 
-    #[bun_jsc::host_fn(method)]
     pub(crate) fn write_stream(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
+        &self,
+        cx: &mut JsScope<'_>,
+        stream_id: u32,
+        data: JsLocal<'_>,
+        encoding: JsLocal<'_>,
+        close: bool,
+        callback: JsLocal<'_>,
+        defer_write_callback: bool,
     ) -> JsResult<JSValue> {
-        let args = callframe.arguments_undef::<5>();
-        let [stream_arg, data_arg, encoding_arg, close_arg, callback_arg] = args.ptr;
+        let global_object = cx.global();
+        let data = data.to_js();
+        let encoding = encoding.to_js();
+        let callback = callback.to_js();
 
-        if !stream_arg.is_number() {
-            return Err(global_object.throw(format_args!("Expected stream to be a number")));
-        }
-
-        let stream_id = stream_arg.to_u32();
-        if stream_id == 0 || stream_id > MAX_STREAM_ID {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        }
-        let close = close_arg.to_boolean();
-
-        let Some(stream_ptr) = this.streams.get().get(&stream_id).copied() else {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
-        };
-        // SAFETY: stream_ptr is a *mut Stream stored in self.streams (heap::alloc); valid for the lifetime of the entry, exclusive access reshaped for borrowck
-        let stream = unsafe { &mut *stream_ptr };
-        if !stream.can_send_data() {
-            this.dispatch_write_callback(callback_arg);
+        let Some(stream) = self.engine.streams.get(stream_id) else {
+            self.dispatch_write_callback(callback);
             return Ok(JSValue::FALSE);
-        }
+        };
 
         let encoding: Encoding = 'brk: {
-            if encoding_arg.is_undefined() {
+            if encoding.is_undefined() {
                 break 'brk Encoding::Utf8;
             }
-            if !encoding_arg.is_string() {
+            if !encoding.is_string() {
                 return Err(global_object.throw_invalid_argument_type_value(
                     b"write",
                     b"encoding",
-                    encoding_arg,
+                    encoding,
                 ));
             }
-            match Encoding::from_js(encoding_arg, global_object)? {
+            match Encoding::from_js(encoding, global_object)? {
                 Some(e) => break 'brk e,
                 None => {
                     return Err(global_object.throw_invalid_argument_type_value(
                         b"write",
                         b"encoding",
-                        encoding_arg,
+                        encoding,
                     ));
                 }
             }
         };
 
-        let buffer = match StringOrBuffer::from_js_with_encoding(global_object, data_arg, encoding)?
-        {
+        let buffer = match StringOrBuffer::from_js_with_encoding(global_object, data, encoding)? {
             Some(b) => b,
             None => {
                 return Err(global_object.throw_invalid_argument_type_value(
                     b"write",
                     b"Buffer or String",
-                    data_arg,
+                    data,
                 ));
             }
         };
 
-        this.send_data(stream, buffer.slice(), close, callback_arg);
+        let payload = self.stable_payload(buffer.slice());
+        let Some((settled_state, callback_deferred)) = self.send_data(
+            &stream,
+            &payload,
+            callback,
+            SendDataOptions {
+                close,
+                suppress_half_closed_local_dispatch: true,
+                defer_write_callback,
+            },
+        ) else {
+            return Ok(JSValue::FALSE);
+        };
 
-        Ok(JSValue::TRUE)
+        // 5 = HALF_CLOSED_LOCAL: the JS caller runs markWritableDone itself instead of
+        // the engine re-entering the VM with an onStreamEnd(5) dispatch.
+        // WRITE_FLUSHED_WITHOUT_CALLBACK: the data was handed to the socket synchronously and
+        // the write callback was not (and will not be) invoked by the engine; the JS caller
+        // completes the Writable callback asynchronously.
+        let mut result = settled_state as u32;
+        if callback_deferred {
+            result |= WRITE_FLUSHED_WITHOUT_CALLBACK;
+        }
+        Ok(JSValue::js_number(result as f64))
     }
 
+    /// `set_next_stream_id` can park `last_stream_id` anywhere in the u32 range, so the step
+    /// saturates; callers that open the stream reject anything above `MAX_STREAM_ID`.
     fn get_next_stream_id(&self) -> u32 {
-        let mut stream_id: u32 = self.last_stream_id.get();
-        if self.is_server.get() {
+        let stream_id = self.engine.last_stream_id.get();
+        if self.engine.is_server.get() {
             if stream_id.is_multiple_of(2) {
-                stream_id += 2;
+                stream_id.saturating_add(2)
             } else {
-                stream_id += 1;
+                stream_id.saturating_add(1)
             }
+        } else if stream_id.is_multiple_of(2) {
+            stream_id.saturating_add(1)
         } else {
-            if stream_id.is_multiple_of(2) {
-                stream_id += 1;
-            } else if stream_id == 0 {
-                stream_id = 1;
-            } else {
-                stream_id += 2;
-            }
+            stream_id.saturating_add(2)
         }
-        stream_id
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn set_next_stream_id(
-        this: &Self,
-        _global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args_list = callframe.arguments();
-        debug_assert!(args_list.len() >= 1);
-        let stream_id_arg = args_list[0];
-        debug_assert!(stream_id_arg.is_number());
-        let mut last_stream_id = stream_id_arg.to_u32();
-        if this.is_server.get() {
-            if last_stream_id.is_multiple_of(2) {
-                last_stream_id -= 2;
+    pub(crate) fn set_next_stream_id(&self, _: &mut JsScope<'_>, next_stream_id: u32) {
+        // Store the id `get_next_stream_id` steps from. 0, and 1 on a client, have no predecessor, so the subtraction saturates.
+        let last_stream_id = if self.engine.is_server.get() {
+            if next_stream_id.is_multiple_of(2) {
+                next_stream_id.saturating_sub(2)
             } else {
-                last_stream_id -= 1;
+                next_stream_id.saturating_sub(1)
             }
+        } else if next_stream_id.is_multiple_of(2) {
+            next_stream_id.saturating_sub(1)
         } else {
-            if last_stream_id.is_multiple_of(2) {
-                last_stream_id -= 1;
-            } else if last_stream_id == 1 {
-                last_stream_id = 0;
-            } else {
-                last_stream_id -= 2;
-            }
-        }
-        this.last_stream_id.set(last_stream_id);
-        Ok(JSValue::UNDEFINED)
+            next_stream_id.saturating_sub(2)
+        };
+        // Like nghttp2, ids never go back: a second stream would replace the entry of the first.
+        update(&self.engine.last_stream_id, |id| {
+            *id = last_stream_id.max(*id);
+        });
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn has_native_read(
-        this: &Self,
-        _global_object: &JSGlobalObject,
-        _callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        Ok(JSValue::from(matches!(
-            this.native_socket.get(),
-            BunSocket::Tcp(_) | BunSocket::Tls(_)
-        )))
-    }
-
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn get_next_stream(
-        this: &Self,
-        _global_object: &JSGlobalObject,
-        _callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let id = this.get_next_stream_id();
+    pub(crate) fn get_next_stream(&self, _: &mut JsScope<'_>) -> i32 {
+        // RFC 9113 §5.1.1: a stream that JS opens from here on would reach the wire ahead of this id.
+        self.cork();
+        let id = self.get_next_stream_id();
         if id > MAX_STREAM_ID {
-            return Ok(JSValue::js_number(-1.0));
+            return -1;
         }
-        if this.handle_received_stream_id(id).is_none() {
-            return Ok(JSValue::js_number(-1.0));
+        // RFC 9113 §5.1.2. Like node, a server's pushes aren't held to the client's limit.
+        if !self.engine.is_server.get()
+            && self.engine.streams.open_local()
+                >= self.engine.remote_settings.get().max_concurrent_streams
+        {
+            return 0;
         }
-        Ok(JSValue::js_number(id as f64))
+        self.engine.last_stream_id.set(id);
+        let stream = self.engine.insert_stream(id, State::Idle);
+        self.announce_stream(&stream);
+        id as i32
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn get_stream_context(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
+    /// Server-side: send a PUSH_PROMISE frame on `parentId` announcing `promisedId` + the promised
+    /// request headers (RFC 9113 §6.6 / §8.4). The promised (even) stream is allocated by the JS
+    /// layer via getNextStream; the server then responds on it with the normal request() path.
+    pub(crate) fn push_promise(
+        &self,
+        cx: &mut JsScope<'_>,
+        parent_id: u32,
+        promised_id: u32,
+        headers: JsLocal<'_>,
+        sensitive_headers: JsLocal<'_>,
     ) -> JsResult<JSValue> {
-        let args_list = callframe.arguments_old::<1>();
-        if args_list.len < 1 {
-            return Err(global_object.throw(format_args!("Expected stream_id argument")));
-        }
+        let global_object = cx.global();
+        let headers = headers.to_js();
+        let sensitive_headers = sensitive_headers.to_js();
+        let mut scratch = HeaderScratch::take(global_object);
+        collect_fields(
+            global_object,
+            headers,
+            sensitive_headers,
+            BlockRole::Request,
+            self.strict_single_value_fields.get(),
+            Some(&mut scratch.block),
+        )?;
 
-        let stream_id_arg = args_list.ptr[0];
-        if !stream_id_arg.is_number() {
-            return Err(global_object.throw(format_args!("Expected stream_id to be a number")));
-        }
-
-        let Some(stream) = this.streams.get().get(&stream_id_arg.to_u32()).copied() else {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
+        self.cork();
+        let Some(promised) = self.engine.streams.get(promised_id).filter(|promised| {
+            self.engine.is_server.get()
+                && promised.state() == State::Idle
+                && self.open_stream(parent_id).is_some_and(|p| !p.is_local)
+        }) else {
+            return Err(global_object
+                .err(
+                    bun_jsc::ErrorCode::HTTP2_INVALID_STREAM,
+                    format_args!("The stream has been destroyed"),
+                )
+                .throw());
         };
+        if !self.encode_header_list(&mut scratch) {
+            // node never surfaces this through the pushStream callback.
+            self.schedule_header_compression_session_error();
+            return Ok(JSValue::js_number(-1.0));
+        }
+        let _ = self
+            .engine
+            .streams
+            .apply(&promised, StreamEvent::SendPushPromise);
+        self.hold_answers_until_caller_returns();
+        self.write_header_block(
+            FrameType::PushPromise,
+            0,
+            parent_id,
+            &promised_id.to_be_bytes(),
+            &scratch.encoded,
+        );
 
-        // SAFETY: stream is *mut Stream from self.streams; valid while the map entry exists
-        Ok(unsafe { (*stream).js_context.get() }.unwrap_or(JSValue::UNDEFINED))
+        let _ = self.flush();
+        Ok(JSValue::js_number(promised_id as f64))
     }
 
-    #[bun_jsc::host_fn(method)]
+    pub(crate) fn get_stream_context(&self, _: &mut JsScope<'_>, stream_id: u32) -> JSValue {
+        self.engine
+            .streams
+            .get(stream_id)
+            .and_then(|stream| stream.js_context.get().get())
+            .unwrap_or(JSValue::UNDEFINED)
+    }
+
+    /// `undefined` closes a stream whose first frame never left. It was never on the wire, so no reset is sent.
     pub(crate) fn set_stream_context(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args_list = callframe.arguments_old::<2>();
-        if args_list.len < 2 {
-            return Err(
-                global_object.throw(format_args!("Expected stream_id and context arguments"))
-            );
-        }
-
-        let stream_id_arg = args_list.ptr[0];
-        if !stream_id_arg.is_number() {
-            return Err(global_object.throw(format_args!("Expected stream_id to be a number")));
-        }
-        let Some(stream) = this.streams.get().get(&stream_id_arg.to_u32()).copied() else {
-            return Err(global_object.throw(format_args!("Invalid stream id")));
+        &self,
+        cx: &mut JsScope<'_>,
+        stream_id: u32,
+        context: JsLocal<'_>,
+    ) {
+        let Some(stream) = self.engine.streams.get(stream_id) else {
+            return;
         };
-        let context_arg = args_list.ptr[1];
-        if !context_arg.is_object() {
-            return Err(global_object.throw(format_args!("Expected context to be an object")));
+        let context = context.to_js();
+        if context.is_object() {
+            stream.set_context(context, cx.global());
+        } else {
+            self.engine.streams.release(&stream);
+            self.engine.streams.close(&stream);
         }
-
-        // SAFETY: stream is *mut Stream from self.streams; valid while the map entry exists
-        unsafe { (*stream).set_context(context_arg, global_object) };
-        Ok(JSValue::UNDEFINED)
     }
 
-    #[bun_jsc::host_fn(method)]
+    /// Calls `callback(stream, isClosed)` for the streams released as `unread`, or for those whose close JS hasn't handled yet.
     pub(crate) fn for_each_stream(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args = callframe.arguments();
-        if args.len() < 1 || !args[0].is_callable() {
-            return Ok(JSValue::UNDEFINED);
-        }
-        let callback = args[0];
-        let this_value: JSValue = if args.len() > 1 {
-            args[1]
-        } else {
-            JSValue::UNDEFINED
-        };
-        let mut _count: u32 = 0;
-        let mut it = StreamResumableIterator::init(this);
-        while let Some(stream) = it.next() {
-            // SAFETY: stream is *mut Stream from self.streams; valid while the map entry exists
-            let Some(value) = (unsafe { (*stream).js_context.get() }) else {
-                continue;
-            };
-            this.handlers.get().vm.event_loop_mut().run_callback(
+        &self,
+        cx: &mut JsScope<'_>,
+        callback: JsLocal<'_, Callable>,
+        unread: bool,
+    ) {
+        let global_object = cx.global();
+        let callback = callback.to_js();
+        let call = |stream: JSValue, is_closed: bool| {
+            self.handlers.vm.event_loop().run_callback(
+                bun_event_loop::ContextId::NONE,
                 callback,
                 global_object,
-                this_value,
-                &[value],
+                JSValue::UNDEFINED,
+                &[stream, JSValue::from(is_closed)],
             );
-            _count += 1;
-        }
-        Ok(JSValue::UNDEFINED)
-    }
-
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn emit_abort_to_all_streams(
-        this: &Self,
-        _global_object: &JSGlobalObject,
-        _callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        // R-2: StreamResumableIterator stores a `ParentRef`; `streams` is `JsCell`-backed,
-        // so the loop body can keep using `this` (`&Self`) directly.
-        let mut it = StreamResumableIterator::init(this);
-        while let Some(stream_ptr) = it.next() {
-            // SAFETY: stream_ptr is a *mut Stream stored in self.streams (heap::alloc); valid for
-            // the lifetime of the entry. Separate heap allocation from `this`, so no aliasing.
-            let stream = unsafe { &mut *stream_ptr };
-            // this is the oposite logic of emitErrorToallStreams, in this case we wanna to cancel this streams
-            if this.is_server.get() {
-                if stream.id % 2 == 0 {
-                    continue;
-                }
-            } else if stream.id % 2 != 0 {
-                continue;
+        };
+        let streams = &self.engine.streams;
+        if unread {
+            for value in (0..streams.unread_len()).filter_map(|i| streams.unread_at(i)) {
+                call(value, true);
             }
-            if stream.state != StreamState::CLOSED {
-                let old_state = stream.state;
-                stream.state = StreamState::CLOSED;
-                stream.rst_code = ErrorCode::CANCEL.0;
-                let identifier = stream.get_identifier();
-                identifier.ensure_still_alive();
-                stream.free_resources::<false>(this);
-                this.dispatch_with_2_extra(
-                    JSH2FrameParser::Gc::onAborted,
-                    identifier,
-                    JSValue::UNDEFINED,
-                    JSValue::js_number(old_state as u8 as f64),
-                );
+            return;
+        }
+        for stream in streams.snapshot() {
+            if !stream.close_delivered.get()
+                && let Some(value) = stream.js_context.get().get()
+            {
+                call(value, stream.is_closed());
             }
         }
-        Ok(JSValue::UNDEFINED)
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn emit_error_to_all_streams(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args_list = callframe.arguments_old::<1>();
-        if args_list.len < 1 {
-            return Err(global_object.throw(format_args!("Expected error argument")));
+    pub(crate) fn emit_error_to_all_streams(&self, _: &mut JsScope<'_>, code: u32) {
+        for stream in self.engine.streams.snapshot() {
+            self.reset_stream(&stream, ErrorCode(code), false);
         }
+    }
 
-        // R-2: StreamResumableIterator stores a `ParentRef`; `streams` is `JsCell`-backed,
-        // so the loop body can keep using `this` (`&Self`) directly.
-        let mut it = StreamResumableIterator::init(this);
-        while let Some(stream_ptr) = it.next() {
-            // SAFETY: stream_ptr is a *mut Stream stored in self.streams (heap::alloc); valid for
-            // the lifetime of the entry. Separate heap allocation from `this`, so no aliasing.
-            let stream = unsafe { &mut *stream_ptr };
-            if stream.state != StreamState::CLOSED {
-                stream.state = StreamState::CLOSED;
-                stream.rst_code = args_list.ptr[0].to_u32();
-                let identifier = stream.get_identifier();
-                identifier.ensure_still_alive();
-                stream.free_resources::<false>(this);
-                this.dispatch_with_extra(
-                    JSH2FrameParser::Gc::onStreamError,
-                    identifier,
-                    args_list.ptr[0],
-                );
+    /// The peer's GOAWAY says that it ignores them (RFC 9113 §6.8), so they get no RST_STREAM either.
+    pub(crate) fn refuse_pushes_above(&self, _: &mut JsScope<'_>, last_stream_id: u32) {
+        for stream in self.engine.streams.snapshot() {
+            if stream.is_local && stream.id > last_stream_id {
+                self.reset_stream(&stream, ErrorCode::REFUSED_STREAM, false);
             }
         }
-        Ok(JSValue::UNDEFINED)
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn flush_from_js(
-        this: &Self,
-        _global_object: &JSGlobalObject,
-        _callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        Ok(JSValue::js_number(this.flush() as f64))
+    pub(crate) fn flush_from_js(&self, _: &mut JsScope<'_>, socket_drained: bool) -> usize {
+        if socket_drained {
+            self.js_socket_is_full.set(false);
+        }
+        self.flush()
     }
 
-    #[bun_jsc::host_fn(method)]
     pub(crate) fn request(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
+        &self,
+        cx: &mut JsScope<'_>,
+        stream_id: u32,
+        context: JsLocal<'_>,
+        headers: JsLocal<'_>,
+        sensitive_headers: JsLocal<'_>,
+        options: JsLocal<'_>,
+        informational: bool,
+    ) -> JsResult<()> {
+        let global_object = cx.global();
         bun_output::scoped_log!(H2FrameParser, "request");
 
-        let args_list = callframe.arguments_old::<5>();
-        if args_list.len < 4 {
-            return Err(global_object.throw(format_args!(
-                "Expected stream_id, stream_ctx, headers and sensitiveHeaders arguments"
-            )));
-        }
-
-        let stream_id_arg = args_list.ptr[0];
-        let stream_ctx_arg = args_list.ptr[1];
-        let headers_arg = args_list.ptr[2];
-        let sensitive_arg = args_list.ptr[3];
-
-        let Some(headers_obj) = headers_arg.get_object() else {
-            return Err(global_object.throw(format_args!("Expected headers to be an object")));
+        let context = context.to_js();
+        let headers = headers.to_js();
+        let sensitive_headers = sensitive_headers.to_js();
+        let options = options.to_js();
+        // The stream can have closed without JS having run its handler for that yet.
+        let Some(stream) = self.open_stream(stream_id) else {
+            return Ok(());
         };
-
-        if !sensitive_arg.is_object() {
-            return Err(
-                global_object.throw(format_args!("Expected sensitiveHeaders to be an object"))
-            );
-        }
-        // PERF(port): was BufferFallbackAllocator over shared_request_buffer — using plain Vec
-        let mut encoded_headers: Vec<u8> = Vec::new();
-        if encoded_headers.try_reserve(16384).is_err() {
-            return Err(global_object.throw(format_args!("Failed to allocate header buffer")));
-        }
-        // max header name length for lshpack
-        let mut name_buffer = [0u8; 4096];
-        let stream_id: u32 =
-            if !stream_id_arg.is_empty_or_undefined_or_null() && stream_id_arg.is_number() {
-                stream_id_arg.to_u32()
-            } else {
-                this.get_next_stream_id()
-            };
-        if stream_id > MAX_STREAM_ID {
-            return Ok(JSValue::js_number(-1.0));
-        }
-
-        // we iterate twice, because pseudo headers must be sent first, but can appear anywhere in the headers object
-        let mut single_value_headers = [false; SINGLE_VALUE_HEADERS_LEN];
-
-        for ignore_pseudo_headers in 0..2usize {
-            // PORT NOTE: `bun_jsc::JSPropertyIterator` (runtime-options variant) lacks `.reset()`;
-            // re-initialize per pass instead — same observable property walk as the Zig two-pass loop.
-            let mut iter = bun_jsc::JSPropertyIterator::init(
-                global_object,
-                headers_obj,
-                bun_jsc::JSPropertyIteratorOptions {
-                    skip_empty_name: false,
-                    include_value: true,
-                    ..Default::default()
-                },
-            )?;
-
-            while let Some(header_name) = iter.next()? {
-                if header_name.length() == 0 {
-                    continue;
-                }
-
-                let name_slice = header_name.to_utf8();
-                let name = name_slice.slice();
-
-                let validated_name = match Self::to_valid_header_name(name, &mut name_buffer[..]) {
-                    Ok(n) => n,
-                    Err(_) => {
-                        let exception = global_object.to_type_error(
-                            bun_jsc::ErrorCode::INVALID_HTTP_TOKEN,
-                            format_args!(
-                                "The arguments Header name is invalid. Received \"{}\"",
-                                BStr::new(name)
-                            ),
-                        );
-                        return Err(global_object.throw_value(exception));
-                    }
-                };
-
-                if name.first() == Some(&b':') {
-                    if ignore_pseudo_headers == 1 {
-                        continue;
-                    }
-
-                    if this.is_server.get() {
-                        if !is_valid_response_pseudo_header(validated_name) {
-                            if !global_object.has_exception() {
-                                return Err(global_object.err(JscErrorCode::HTTP2_INVALID_PSEUDOHEADER, format_args!("\"{}\" is an invalid pseudoheader or is used incorrectly", BStr::new(name))).throw());
-                            }
-                            return Ok(JSValue::ZERO);
-                        }
-                    } else {
-                        if !is_valid_request_pseudo_header(validated_name) {
-                            if !global_object.has_exception() {
-                                return Err(global_object.err(JscErrorCode::HTTP2_INVALID_PSEUDOHEADER, format_args!("\"{}\" is an invalid pseudoheader or is used incorrectly", BStr::new(name))).throw());
-                            }
-                            return Ok(JSValue::ZERO);
-                        }
-                    }
-                } else if ignore_pseudo_headers == 0 {
-                    continue;
-                }
-
-                let js_value = iter.value;
-                if js_value.is_undefined_or_null() {
-                    let exception = global_object.to_type_error(
-                        bun_jsc::ErrorCode::HTTP2_INVALID_HEADER_VALUE,
-                        format_args!("Invalid value for header \"{}\"", BStr::new(name)),
-                    );
-                    return Err(global_object.throw_value(exception));
-                }
-
-                if js_value.js_type().is_array() {
-                    bun_output::scoped_log!(H2FrameParser, "array header {}", BStr::new(name));
-                    let mut value_iter = js_value.array_iterator(global_object)?;
-
-                    if let Some(idx) = single_value_headers_index_of(validated_name) {
-                        if value_iter.len > 1 || single_value_headers[idx] {
-                            if !global_object.has_exception() {
-                                let exception = global_object.to_type_error(
-                                    bun_jsc::ErrorCode::HTTP2_HEADER_SINGLE_VALUE,
-                                    format_args!(
-                                        "Header field \"{}\" must only have a single value",
-                                        BStr::new(validated_name)
-                                    ),
-                                );
-                                return Err(global_object.throw_value(exception));
-                            }
-                            return Ok(JSValue::ZERO);
-                        }
-                        single_value_headers[idx] = true;
-                    }
-
-                    while let Some(item) = value_iter.next()? {
-                        if item.is_empty_or_undefined_or_null() {
-                            if !global_object.has_exception() {
-                                return Err(global_object
-                                    .err(
-                                        JscErrorCode::HTTP2_INVALID_HEADER_VALUE,
-                                        format_args!(
-                                            "Invalid value for header \"{}\"",
-                                            BStr::new(validated_name)
-                                        ),
-                                    )
-                                    .throw());
-                            }
-                            return Ok(JSValue::ZERO);
-                        }
-
-                        let value_str = match item.to_js_string(global_object) {
-                            Ok(s) => s,
-                            Err(_) => {
-                                global_object.clear_exception();
-                                return Err(global_object
-                                    .err(
-                                        JscErrorCode::HTTP2_INVALID_HEADER_VALUE,
-                                        format_args!(
-                                            "Invalid value for header \"{}\"",
-                                            BStr::new(validated_name)
-                                        ),
-                                    )
-                                    .throw());
-                            }
-                        };
-
-                        let never_index =
-                            match sensitive_arg.get_truthy(global_object, validated_name)? {
-                                Some(_) => true,
-                                None => sensitive_arg.get_truthy(global_object, name)?.is_some(),
-                            };
-
-                        let value_slice = value_str.to_slice(global_object);
-                        let value = value_slice.slice();
-                        if !is_valid_header_value(value) {
-                            return Err(global_object
-                                .err(
-                                    JscErrorCode::HTTP2_INVALID_HEADER_VALUE,
-                                    format_args!(
-                                        "Invalid value for header \"{}\"",
-                                        BStr::new(validated_name)
-                                    ),
-                                )
-                                .throw());
-                        }
-                        bun_output::scoped_log!(
-                            H2FrameParser,
-                            "encode header {} {}",
-                            BStr::new(validated_name),
-                            BStr::new(value)
-                        );
-
-                        if let Err(err) = this.encode_header_into_list(
-                            &mut encoded_headers,
-                            validated_name,
-                            value,
-                            never_index,
-                        ) {
-                            if err == bun_core::err!("OutOfMemory") {
-                                return Err(global_object
-                                    .throw(format_args!("Failed to allocate header buffer")));
-                            }
-                            let Some(stream) = this.handle_received_stream_id(stream_id) else {
-                                return Ok(JSValue::js_number(-1.0));
-                            };
-                            // SAFETY: stream is a *mut Stream from self.streams (heap::alloc); valid while the map entry exists
-                            let stream = unsafe { &mut *stream };
-                            if !stream_ctx_arg.is_empty_or_undefined_or_null()
-                                && stream_ctx_arg.is_object()
-                            {
-                                stream.set_context(stream_ctx_arg, global_object);
-                            }
-                            stream.state = StreamState::CLOSED;
-                            stream.rst_code = ErrorCode::COMPRESSION_ERROR.0;
-                            this.dispatch_with_extra(
-                                JSH2FrameParser::Gc::onStreamError,
-                                stream.get_identifier(),
-                                JSValue::js_number(stream.rst_code as f64),
-                            );
-                            return Ok(JSValue::UNDEFINED);
-                        }
-                    }
-                } else if !js_value.is_empty_or_undefined_or_null() {
-                    bun_output::scoped_log!(H2FrameParser, "single header {}", BStr::new(name));
-                    if let Some(idx) = single_value_headers_index_of(validated_name) {
-                        if single_value_headers[idx] {
-                            let exception = global_object.to_type_error(
-                                bun_jsc::ErrorCode::HTTP2_HEADER_SINGLE_VALUE,
-                                format_args!(
-                                    "Header field \"{}\" must only have a single value",
-                                    BStr::new(validated_name)
-                                ),
-                            );
-                            return Err(global_object.throw_value(exception));
-                        }
-                        single_value_headers[idx] = true;
-                    }
-                    let value_str = match js_value.to_js_string(global_object) {
-                        Ok(s) => s,
-                        Err(_) => {
-                            global_object.clear_exception();
-                            return Err(global_object
-                                .err(
-                                    JscErrorCode::HTTP2_INVALID_HEADER_VALUE,
-                                    format_args!(
-                                        "Invalid value for header \"{}\"",
-                                        BStr::new(name)
-                                    ),
-                                )
-                                .throw());
-                        }
-                    };
-
-                    let never_index =
-                        match sensitive_arg.get_truthy(global_object, validated_name)? {
-                            Some(_) => true,
-                            None => sensitive_arg.get_truthy(global_object, name)?.is_some(),
-                        };
-
-                    let value_slice = value_str.to_slice(global_object);
-                    let value = value_slice.slice();
-                    if !is_valid_header_value(value) {
-                        return Err(global_object
-                            .err(
-                                JscErrorCode::HTTP2_INVALID_HEADER_VALUE,
-                                format_args!(
-                                    "Invalid value for header \"{}\"",
-                                    BStr::new(validated_name)
-                                ),
-                            )
-                            .throw());
-                    }
-                    bun_output::scoped_log!(
-                        H2FrameParser,
-                        "encode header {} {}",
-                        BStr::new(validated_name),
-                        BStr::new(value)
-                    );
-
-                    if let Err(err) = this.encode_header_into_list(
-                        &mut encoded_headers,
-                        validated_name,
-                        value,
-                        never_index,
-                    ) {
-                        if err == bun_core::err!("OutOfMemory") {
-                            return Err(global_object
-                                .throw(format_args!("Failed to allocate header buffer")));
-                        }
-                        let Some(stream) = this.handle_received_stream_id(stream_id) else {
-                            return Ok(JSValue::js_number(-1.0));
-                        };
-                        // SAFETY: stream is a *mut Stream from self.streams (heap::alloc); valid while the map entry exists
-                        let stream = unsafe { &mut *stream };
-                        stream.state = StreamState::CLOSED;
-                        if !stream_ctx_arg.is_empty_or_undefined_or_null()
-                            && stream_ctx_arg.is_object()
-                        {
-                            stream.set_context(stream_ctx_arg, global_object);
-                        }
-                        stream.rst_code = ErrorCode::COMPRESSION_ERROR.0;
-                        this.dispatch_with_extra(
-                            JSH2FrameParser::Gc::onStreamError,
-                            stream.get_identifier(),
-                            JSValue::js_number(stream.rst_code as f64),
-                        );
-                        return Ok(JSValue::js_number(stream_id as f64));
-                    }
-                }
-            }
-        }
-        let encoded_size = encoded_headers.len();
-
-        let Some(stream_ptr) = this.handle_received_stream_id(stream_id) else {
-            return Ok(JSValue::js_number(-1.0));
-        };
-        // SAFETY: stream_ptr is a *mut Stream stored in self.streams (heap::alloc); valid for the lifetime of the entry, exclusive access reshaped for borrowck
-        let stream = unsafe { &mut *stream_ptr };
-        if !stream_ctx_arg.is_empty_or_undefined_or_null() && stream_ctx_arg.is_object() {
-            stream.set_context(stream_ctx_arg, global_object);
-        }
-        let mut flags: u8 = HeadersFrameFlags::END_HEADERS as u8;
-        let mut exclusive: bool = false;
-        let mut has_priority: bool = false;
-        let mut weight: i32 = 0;
-        let mut parent: i32 = 0;
-        let mut silent: bool = false;
+        let mut scratch = HeaderScratch::take(global_object);
         let mut wait_for_trailers: bool = false;
         let mut end_stream: bool = false;
-        if args_list.len > 4 && !args_list.ptr[4].is_empty_or_undefined_or_null() {
-            let options = args_list.ptr[4];
+        let prepared = (|| -> JsResult<()> {
+            collect_fields(
+                global_object,
+                headers,
+                sensitive_headers,
+                if self.engine.is_server.get() {
+                    BlockRole::Response
+                } else {
+                    BlockRole::Request
+                },
+                self.strict_single_value_fields.get(),
+                Some(&mut scratch.block),
+            )?;
             if !options.is_object() {
-                stream.state = StreamState::CLOSED;
-                stream.rst_code = ErrorCode::INTERNAL_ERROR.0;
-                this.dispatch_with_extra(
-                    JSH2FrameParser::Gc::onStreamError,
-                    stream.get_identifier(),
-                    JSValue::js_number(stream.rst_code as f64),
-                );
-                return Ok(JSValue::js_number(stream_id as f64));
+                return Ok(());
             }
-
             if let Some(padding_js) = options.get(global_object, "paddingStrategy")? {
                 if padding_js.is_number() {
-                    stream.padding_strategy = match padding_js.to_u32() {
+                    stream.padding_strategy.set(match padding_js.to_u32() {
                         1 => PaddingStrategy::Aligned,
                         2 => PaddingStrategy::Max,
                         _ => PaddingStrategy::None,
-                    };
+                    });
                 }
             }
-
-            if let Some(trailes_js) = options.get(global_object, "waitForTrailers")? {
-                if trailes_js.is_boolean() {
-                    wait_for_trailers = trailes_js.as_boolean();
-                    stream.wait_for_trailers = wait_for_trailers;
+            if let Some(trailers_js) = options.get(global_object, "waitForTrailers")? {
+                if trailers_js.is_boolean() {
+                    wait_for_trailers = trailers_js.as_boolean();
                 }
             }
-
-            if let Some(silent_js) = options.get(global_object, "silent")? {
-                if silent_js.is_boolean() {
-                    silent = silent_js.as_boolean();
-                } else {
-                    return Err(global_object.throw_invalid_argument_type_value(
-                        b"options.silent",
-                        b"boolean",
-                        silent_js,
-                    ));
-                }
-            }
-
             if let Some(end_stream_js) = options.get(global_object, "endStream")? {
-                if end_stream_js.is_boolean() {
-                    if end_stream_js.as_boolean() {
-                        end_stream = true;
-                        // will end the stream after trailers
-                        if !wait_for_trailers || this.is_server.get() {
-                            flags |= HeadersFrameFlags::END_STREAM as u8;
-                        }
-                    }
-                } else {
+                if !end_stream_js.is_boolean() {
                     return Err(global_object.throw_invalid_argument_type_value(
                         b"options.endStream",
                         b"boolean",
                         end_stream_js,
                     ));
                 }
+                end_stream = end_stream_js.as_boolean();
             }
-
-            if let Some(exclusive_js) = options.get(global_object, "exclusive")? {
-                if exclusive_js.is_boolean() {
-                    if exclusive_js.as_boolean() {
-                        exclusive = true;
-                        stream.exclusive = true;
-                        has_priority = true;
-                    }
-                } else {
-                    return Err(global_object.throw_invalid_argument_type_value(
-                        b"options.exclusive",
-                        b"boolean",
-                        exclusive_js,
-                    ));
-                }
+            Ok(())
+        })();
+        if let Err(err) = prepared {
+            // The id is used up, but the peer never heard of the stream.
+            if stream.state() == State::Idle {
+                self.engine.streams.close(&stream);
             }
-
-            if let Some(parent_js) = options.get(global_object, "parent")? {
-                if parent_js.is_number() || parent_js.is_int32() {
-                    has_priority = true;
-                    parent = parent_js.to_int32();
-                    if parent <= 0 || parent as u32 > MAX_STREAM_ID {
-                        stream.state = StreamState::CLOSED;
-                        stream.rst_code = ErrorCode::INTERNAL_ERROR.0;
-                        this.dispatch_with_extra(
-                            JSH2FrameParser::Gc::onStreamError,
-                            stream.get_identifier(),
-                            JSValue::js_number(stream.rst_code as f64),
-                        );
-                        return Ok(JSValue::js_number(stream.id as f64));
-                    }
-                    stream.stream_dependency = u32::try_from(parent).expect("int cast");
-                } else {
-                    return Err(global_object.throw_invalid_argument_type_value(
-                        b"options.parent",
-                        b"number",
-                        parent_js,
-                    ));
-                }
-            }
-
-            if let Some(weight_js) = options.get(global_object, "weight")? {
-                if weight_js.is_number() || weight_js.is_int32() {
-                    has_priority = true;
-                    weight = weight_js.to_int32();
-                    if weight < 1 || weight > u8::MAX as i32 {
-                        stream.state = StreamState::CLOSED;
-                        stream.rst_code = ErrorCode::INTERNAL_ERROR.0;
-                        this.dispatch_with_extra(
-                            JSH2FrameParser::Gc::onStreamError,
-                            stream.get_identifier(),
-                            JSValue::js_number(stream.rst_code as f64),
-                        );
-                        return Ok(JSValue::js_number(stream_id as f64));
-                    }
-                    stream.weight = u16::try_from(weight).expect("int cast");
-                } else {
-                    return Err(global_object.throw_invalid_argument_type_value(
-                        b"options.weight",
-                        b"number",
-                        weight_js,
-                    ));
-                }
-
-                if weight < 1 || weight > u8::MAX as i32 {
-                    stream.state = StreamState::CLOSED;
-                    stream.rst_code = ErrorCode::INTERNAL_ERROR.0;
-                    this.dispatch_with_extra(
-                        JSH2FrameParser::Gc::onStreamError,
-                        stream.get_identifier(),
-                        JSValue::js_number(stream.rst_code as f64),
-                    );
-                    return Ok(JSValue::js_number(stream_id as f64));
-                }
-
-                stream.weight = u16::try_from(weight).expect("int cast");
-            }
-
-            if let Some(signal_arg) = options.get(global_object, "signal")? {
-                if let Some(signal_ptr) = AbortSignal::from_js(signal_arg) {
-                    // SAFETY: `from_js` returns a live *mut AbortSignal owned by JSC; rooted via `signal_arg` on the stack.
-                    let signal_ = unsafe { &mut *signal_ptr };
-                    if signal_.aborted() {
-                        stream.state = StreamState::IDLE;
-                        let wrapped = Bun__wrapAbortError(global_object, signal_.abort_reason());
-                        this.abort_stream(stream, wrapped);
-                        return Ok(JSValue::js_number(stream_id as f64));
-                    }
-                    stream.attach_signal(this, signal_);
-                } else {
-                    return Err(global_object.throw_invalid_argument_type_value(
-                        b"options.signal",
-                        b"AbortSignal",
-                        signal_arg,
-                    ));
-                }
-            }
+            return Err(err);
         }
+        self.cork();
+        // JS only marks the headers as sent once this returns, so JS that ran meanwhile can respond a second time.
+        if stream.is_closed() || stream.sent_final_headers.get() {
+            return Ok(());
+        }
+        stream.request_method.set(
+            scratch
+                .block
+                .get(b":method")
+                .map(RequestMethod::from_method),
+        );
+        if context.is_object() {
+            stream.set_context(context, global_object);
+        }
+        let mut flags: u8 = if end_stream { flags::END_STREAM } else { 0 };
 
-        // too much memory being use
-        if this.get_session_memory_usage() > this.max_session_memory.get() as usize {
-            stream.state = StreamState::CLOSED;
-            stream.rst_code = ErrorCode::ENHANCE_YOUR_CALM.0;
-            this.rejected_streams.set(this.rejected_streams.get() + 1);
-            this.dispatch_with_extra(
-                JSH2FrameParser::Gc::onStreamError,
-                stream.get_identifier(),
-                JSValue::js_number(stream.rst_code as f64),
-            );
-            if this.rejected_streams.get() >= this.max_rejected_streams.get() {
-                let global = this.handlers.get().global();
-                let chunk = this
-                    .handlers
-                    .get()
-                    .binary_type
-                    .to_js(b"ENHANCE_YOUR_CALM", &global)?;
-                this.dispatch_with_2_extra(
-                    JSH2FrameParser::Gc::onError,
+        // A server only gets here for a stream that's already open. Like Node, a client's own streams don't count here.
+        if !self.engine.is_server.get()
+            && self.buffered_output() > self.engine.max_session_memory.get()
+        {
+            self.rejected_streams.set(self.rejected_streams.get() + 1);
+            self.reset_stream(&stream, ErrorCode::ENHANCE_YOUR_CALM, false);
+            if self.rejected_streams.get() >= self.max_rejected_streams.get() {
+                let global = self.global();
+                let chunk = BinaryType::Buffer.to_js(b"ENHANCE_YOUR_CALM", &global)?;
+                self.dispatch_with_2_extra(
+                    js::on_error_get_cached,
                     JSValue::js_number(ErrorCode::ENHANCE_YOUR_CALM.0 as f64),
-                    JSValue::js_number(this.last_stream_id.get() as f64),
+                    JSValue::js_number(self.engine.last_stream_id.get() as f64),
                     chunk,
                 );
             }
-            return Ok(JSValue::js_number(stream_id as f64));
+            return Ok(());
         }
-        let mut length: usize = encoded_size;
-        if has_priority {
-            length += 5;
-            flags |= HeadersFrameFlags::PRIORITY as u8;
-        }
-
-        bun_output::scoped_log!(H2FrameParser, "request encoded_size {}", encoded_size);
-
-        // Check if headers block exceeds maxSendHeaderBlockLength
-        if this.max_send_header_block_length.get() != 0
-            && encoded_size > this.max_send_header_block_length.get() as usize
-        {
-            stream.state = StreamState::CLOSED;
-            stream.rst_code = ErrorCode::REFUSED_STREAM.0;
-
-            this.dispatch_with_2_extra(
-                JSH2FrameParser::Gc::onFrameError,
-                stream.get_identifier(),
-                JSValue::js_number(FrameType::HTTP_FRAME_HEADERS as u8 as f64),
+        if self.is_over_send_limit(&scratch.block) {
+            self.dispatch_with_2_extra(
+                js::on_frame_error_get_cached,
+                stream.context(),
+                JSValue::js_number(FrameType::Headers as u8 as f64),
                 JSValue::js_number(ErrorCode::FRAME_SIZE_ERROR.0 as f64),
             );
-
-            this.dispatch_with_extra(
-                JSH2FrameParser::Gc::onStreamError,
-                stream.get_identifier(),
-                JSValue::js_number(stream.rst_code as f64),
-            );
-            return Ok(JSValue::js_number(stream_id as f64));
+            if !self.engine.is_server.get() {
+                // The peer never saw this request, so it gets no RST_STREAM.
+                self.reset_stream(&stream, ErrorCode::REFUSED_STREAM, false);
+            } else if !informational {
+                self.reset_stream(&stream, ErrorCode::FRAME_SIZE_ERROR, true);
+            }
+            return Ok(());
         }
 
-        let actual_max_frame_size = this
-            .remote_settings
-            .get()
-            .unwrap_or_else(|| this.local_settings.get())
-            .max_frame_size as usize;
-        let priority_overhead: usize = if has_priority {
-            StreamPriority::BYTE_SIZE
-        } else {
-            0
-        };
-        let available_payload = actual_max_frame_size - priority_overhead;
-        // Reserve one byte for the pad-length field so `encoded_size +
-        // padding_overhead` never exceeds `available_payload`; otherwise the
-        // CONTINUATION branch below would slice past the end of the encoded
-        // header block. CONTINUATION frames cannot carry padding, so it is
-        // disabled whenever the block does not fit in a single HEADERS frame.
-        let padding: u8 = if encoded_size >= available_payload {
-            0
-        } else {
-            stream.get_padding(encoded_size, available_payload - 1)
-        };
-        let padding_overhead: usize = if padding != 0 {
-            padding as usize + 1
-        } else {
-            0
-        };
-        let headers_frame_max_payload = available_payload - padding_overhead;
-
-        let mut writer = this.to_writer();
-
-        // Check if we need CONTINUATION frames
-        if encoded_size <= headers_frame_max_payload {
-            // Single HEADERS frame - fits in one frame
-            let payload_size = encoded_size + priority_overhead + padding_overhead;
-            bun_output::scoped_log!(
-                H2FrameParser,
-                "padding: {} size: {} max_size: {} payload_size: {}",
-                padding,
-                encoded_size,
-                encoded_headers.len(),
-                payload_size
-            );
-
-            if padding != 0 {
-                flags |= HeadersFrameFlags::PADDED as u8;
-            }
-
-            let frame = FrameHeader {
-                type_: FrameType::HTTP_FRAME_HEADERS as u8,
-                flags,
-                stream_identifier: stream.id,
-                length: u32::try_from(payload_size).expect("int cast"),
-            };
-            let _ = frame.write(&mut writer);
-
-            // Write priority data if present
-            if has_priority {
-                let stream_identifier =
-                    UInt31WithReserved::init(u32::try_from(parent).expect("int cast"), exclusive);
-                let priority_data = StreamPriority {
-                    stream_identifier: stream_identifier.to_uint32(),
-                    weight: u8::try_from(weight).expect("int cast"),
-                };
-                let _ = priority_data.write(&mut writer);
-            }
-
-            // Handle padding
-            if padding != 0 {
-                if encoded_headers
-                    .try_reserve(encoded_size + padding_overhead - encoded_headers.len())
-                    .is_err()
-                {
-                    return Err(
-                        global_object.throw(format_args!("Failed to allocate padding buffer"))
-                    );
-                }
-                // Zero-fill the padding region (RFC 7540 §6.2: padding octets MUST be zero) and
-                // ensure the slice we hand to writer covers only initialized bytes.
-                encoded_headers.resize(encoded_size + padding_overhead, 0);
-                let buffer = encoded_headers.as_mut_slice();
-                // memmove: shift right by 1 to make room for the pad-length byte
-                buffer.copy_within(0..encoded_size, 1);
-                buffer[0] = padding;
-                let _ = writer.write_all(buffer);
-            } else {
-                let _ = writer.write_all(&encoded_headers);
-            }
-        } else {
-            bun_output::scoped_log!(
-                H2FrameParser,
-                "Using CONTINUATION frames: encoded_size={} max_frame_payload={}",
-                encoded_size,
-                actual_max_frame_size
-            );
-
-            let first_chunk_size = actual_max_frame_size - priority_overhead;
-            let headers_flags = flags & !(HeadersFrameFlags::END_HEADERS as u8);
-
-            let headers_frame = FrameHeader {
-                type_: FrameType::HTTP_FRAME_HEADERS as u8,
-                flags: headers_flags
-                    | (if has_priority {
-                        HeadersFrameFlags::PRIORITY as u8
-                    } else {
-                        0
-                    }),
-                stream_identifier: stream.id,
-                length: u32::try_from(first_chunk_size + priority_overhead).expect("int cast"),
-            };
-            let _ = headers_frame.write(&mut writer);
-
-            if has_priority {
-                let stream_identifier =
-                    UInt31WithReserved::init(u32::try_from(parent).expect("int cast"), exclusive);
-                let priority_data = StreamPriority {
-                    stream_identifier: stream_identifier.to_uint32(),
-                    weight: u8::try_from(weight).expect("int cast"),
-                };
-                let _ = priority_data.write(&mut writer);
-            }
-
-            // Write first chunk of header block fragment
-            let _ = writer.write_all(&encoded_headers[0..first_chunk_size]);
-
-            let mut offset: usize = first_chunk_size;
-            while offset < encoded_size {
-                let remaining = encoded_size - offset;
-                let chunk_size = remaining.min(actual_max_frame_size);
-                let is_last = offset + chunk_size >= encoded_size;
-
-                let cont_frame = FrameHeader {
-                    type_: FrameType::HTTP_FRAME_CONTINUATION as u8,
-                    flags: if is_last {
-                        HeadersFrameFlags::END_HEADERS as u8
-                    } else {
-                        0
-                    },
-                    stream_identifier: stream.id,
-                    length: u32::try_from(chunk_size).expect("int cast"),
-                };
-                let _ = cont_frame.write(&mut writer);
-                let _ = writer.write_all(&encoded_headers[offset..offset + chunk_size]);
-
-                offset += chunk_size;
-            }
+        // The encode updates the HPACK table, so nothing may return or throw until the block is written.
+        if !self.encode_header_list(&mut scratch) {
+            self.schedule_header_compression_session_error();
+            return Ok(());
         }
-
+        let max_frame_size = self.engine.remote_settings.get().max_frame_size as usize;
+        let encoded_size = scratch.encoded.len();
+        // CONTINUATION frames can't be padded, so only a block that fits one frame is. One byte is the Pad Length field.
+        let padding: u8 = if encoded_size >= max_frame_size {
+            0
+        } else {
+            stream.padding_for(encoded_size, max_frame_size - 1)
+        };
+        if padding != 0 {
+            flags |= flags::PADDED;
+            scratch.encoded.insert(0, padding);
+            scratch
+                .encoded
+                .resize(1 + encoded_size + padding as usize, 0);
+        }
+        // Before the write: a synchronous JS transport handles the peer's answer inside it.
+        let _ = self.engine.streams.apply(&stream, StreamEvent::SendHeaders);
+        stream.sent_final_headers.set(!informational);
+        stream.final_headers_end_stream.set(end_stream);
+        if !self.engine.is_server.get() {
+            self.hold_answers_until_caller_returns();
+        }
+        self.write_header_block(FrameType::Headers, flags, stream_id, b"", &scratch.encoded);
         if end_stream {
-            stream.end_after_headers = true;
-            stream.state = StreamState::HALF_CLOSED_LOCAL;
-
-            if wait_for_trailers {
-                this.dispatch(JSH2FrameParser::Gc::onWantTrailers, stream.get_identifier());
-                return Ok(JSValue::js_number(stream_id as f64));
-            }
+            self.sent_end_stream(&stream, false);
         } else {
-            stream.wait_for_trailers = wait_for_trailers;
+            stream.wait_for_trailers.set(wait_for_trailers);
         }
-
-        if silent {
-            // TODO: should we make use of this in the future? We validate it.
-        }
-
-        let _ = length;
-        Ok(JSValue::js_number(stream_id as f64))
+        Ok(())
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn read(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args_list = callframe.arguments_old::<1>();
-        if args_list.len < 1 {
-            return Err(global_object.throw(format_args!("Expected 1 argument")));
-        }
-        let buffer = args_list.ptr[0];
-        buffer.ensure_still_alive();
-        // Zig: `defer this.incrementWindowSizeIfNeeded()`. Wrap the body in a
-        // closure so `?` short-circuits to the `result` binding instead of out
-        // of the function, and the window-size update still runs on the error
-        // path.
-        let array_buffer = buffer.as_pinned_arraybuffer(global_object);
-        let result = (|| {
-            if let Some(array_buffer) = &array_buffer {
-                let mut bytes = array_buffer.byte_slice();
-                // read all the bytes
-                while !bytes.is_empty() {
-                    let result = this.read_bytes(bytes)?;
-                    bytes = &bytes[result..];
-                }
-                Ok(JSValue::UNDEFINED)
-            } else {
-                Err(global_object
-                    .throw(format_args!("Expected data to be a Buffer or ArrayBuffer")))
-            }
-        })();
-        if let Some(array_buffer) = &array_buffer {
-            array_buffer.unpin();
-        }
-        this.increment_window_size_if_needed();
-        result
+    /// What a JS transport read. `on_native_read` is the same for a native socket.
+    pub(crate) fn read<'a>(&self, cx: &mut JsScope<'a>, data: JsBytes<'a>) -> JsResult<()> {
+        // A handler can detach or transfer the buffer between two frames, so a copy is parsed.
+        let copied = data.get(&cx.heap).to_vec();
+        self.on_native_read(&copied)
     }
 
     pub(crate) fn on_native_read(&self, data: &[u8]) -> JsResult<()> {
         bun_output::scoped_log!(H2FrameParser, "onNativeRead");
-        self.ref_();
-        let mut bytes = data;
-        let result: JsResult<()> = (|| {
-            while !bytes.is_empty() {
-                let result = self.read_bytes(bytes)?;
-                bytes = &bytes[result..];
-            }
-            Ok(())
-        })();
-        self.increment_window_size_if_needed();
-        self.deref();
-        result
+        if self.asked_in_pass.get() == Some(self.current_pass()) && self.transport_write_runs_js() {
+            self.hold_input(data);
+            return Ok(());
+        }
+        self.receive_and_throw(data)
+    }
+
+    fn receive_and_throw(&self, data: &[u8]) -> JsResult<()> {
+        let _keepalive = self.keepalive();
+        self.receive(data);
+        // What a frame callback left pending stopped the engine (`should_stop`);
+        // it belongs to the dispatch that delivered these bytes.
+        if self.left_exception.replace(false) {
+            return Err(bun_jsc::JsError::Thrown);
+        }
+        Ok(())
+    }
+
+    fn current_pass(&self) -> u32 {
+        self.handlers.vm.event_loop().deferred_tasks.passes()
+    }
+
+    /// A peer in this process answers inside the transport's write, before the caller can listen for the answer.
+    fn hold_answers_until_caller_returns(&self) {
+        self.asked_in_pass.set(Some(self.current_pass()));
+    }
+
+    fn hold_input(&self, data: &[u8]) {
+        self.inbound_tail.with_mut(|t| t.extend_from_slice(data));
+        if self.holds_input.replace(true) {
+            return;
+        }
+        let event_loop = self.handlers.vm.event_loop();
+        let task = Task::new::<Self>(self.ref_guard());
+        // Like in Node, ahead of the immediates, unless one answer leads to the next.
+        if self.held_input_read_in_drain.get() == event_loop.task_drains() {
+            event_loop.enqueue_task_after_yield(task);
+        } else {
+            event_loop.enqueue_task(task);
+        }
+    }
+
+    pub(crate) fn run_held_input_task(this: RefPtr<Self>) -> JsResult<()> {
+        // Unlike the task's ref, this one is released if a handler calls `process.exit()`.
+        let keepalive = this.keepalive();
+        drop(this);
+        keepalive.0.read_held_input()
+    }
+
+    fn read_held_input(&self) -> JsResult<()> {
+        if !self.holds_input.replace(false) {
+            return Ok(());
+        }
+        self.held_input_read_in_drain
+            .set(self.handlers.vm.event_loop().task_drains());
+        self.receive_and_throw(b"")
+    }
+
+    pub(crate) fn read_held_input_from_js(&self, _: &mut JsScope<'_>) -> JsResult<()> {
+        self.read_held_input()
     }
 
     pub(crate) fn on_native_writable(&self) {
-        let _ = self.flush();
+        // flush() re-enters JS (write callbacks, onStreamEnd, onWantTrailers);
+        // that JS can destroy the session and drop the socket's ref, so the
+        // keepalive must span the whole loop, not just each flush() call.
+        let _keepalive = self.keepalive();
+        // flush() ends in flush_stream_queue() → write() → cork(), leaving the
+        // newly-serialized frames in CORK_BUFFER (not on the wire). Returning
+        // here would let loop.c see last_write_failed==0 and disarm WRITABLE,
+        // stranding those bytes until an auto_flush task that may not be
+        // re-registered. Loop flush() until either we hit real socket
+        // backpressure (last_write_failed is then set) or no progress is made.
+        loop {
+            let wrote = self.flush();
+            if self.has_backpressure() || wrote == 0 {
+                break;
+            }
+        }
+        if self.draining.get() != Draining::No {
+            self.finish_draining();
+        }
+    }
+
+    /// Releases the socket once it has taken the output a draining parser kept.
+    #[cold]
+    fn finish_draining(&self) {
+        if self.has_unsent_output() && self.socket_takes_output() {
+            return;
+        }
+        if self.draining.replace(Draining::No) == Draining::OutputThenFin {
+            match self.native_socket.get_if_heard() {
+                BunSocket::Tcp(socket) => socket.get().socket.get().shutdown(),
+                BunSocket::Tls(socket) => socket.get().socket.get().shutdown(),
+                BunSocket::None => {}
+            }
+        }
+        self.write_buffer.with_mut(|wb| wb.clear_and_free());
+        self.write_buffer_offset.set(0);
+        self.detach_native_socket();
+    }
+
+    fn has_unsent_output(&self) -> bool {
+        !self.write_buffer.get().slice()[self.write_buffer_offset.get()..].is_empty()
+    }
+
+    /// Returns true if a later writable event reaches this parser without running JS and the write side is still open.
+    fn socket_takes_output(&self) -> bool {
+        !self.transport_write_runs_js()
+            && match self.native_socket.get_if_heard() {
+                BunSocket::Tcp(socket) => socket.get().write_side_open(),
+                BunSocket::Tls(socket) => socket.get().write_side_open(),
+                BunSocket::None => false,
+            }
+    }
+
+    fn owes_output(&self) -> bool {
+        self.has_unsent_output() && !self.transport_write_fatal.get() && self.socket_takes_output()
+    }
+
+    /// Returns true if a draining parser holds back the socket's FIN. `finish_draining` sends it after the output.
+    pub(crate) fn defer_shutdown(&self) -> bool {
+        if self.draining.get() == Draining::No || !self.owes_output() {
+            return false;
+        }
+        self.draining.set(Draining::OutputThenFin);
+        true
     }
 
     pub(crate) fn on_native_close(&self) {
         bun_output::scoped_log!(H2FrameParser, "onNativeClose");
+        // detach_native_socket can drop the socket's last ref (`Link::WriteOnly`),
+        // so match on_native_read/on_native_writable and hold our own +1.
+        let _keepalive = self.keepalive();
+        self.native_socket.note_socket_closed();
         self.detach_native_socket();
+        // Free the kept output now instead of when the wrapper is collected.
+        if self.draining.replace(Draining::No) != Draining::No {
+            self.write_buffer.with_mut(|wb| wb.clear_and_free());
+            self.write_buffer_offset.set(0);
+        }
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn set_native_socket_from_js(
-        this: &Self,
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args_list = callframe.arguments_old::<1>();
-        if args_list.len < 1 {
-            return Err(global_object.throw(format_args!("Expected socket argument")));
-        }
-
-        let socket_js = args_list.ptr[0];
-        this.detach_native_socket();
-        if let Some(socket) = TLSSocket::from_js(socket_js) {
+    pub(crate) fn set_native_socket(&self, _: &mut JsScope<'_>, socket: JsLocal<'_>) {
+        let socket = socket.to_js();
+        self.detach_native_socket();
+        if let Some(socket) = TLSSocket::from_js(&socket) {
             bun_output::scoped_log!(H2FrameParser, "TLSSocket attached");
-            this.native_socket
-                .set(this.attach_to_native_socket::<true>(socket));
+            self.native_socket
+                .attach(Attachment::Tls(Link::new(&socket, self.ref_guard())));
             // if we started with non native and go to native we now control the backpressure internally
-            this.has_nonnative_backpressure.set(false);
-            let _ = this.flush();
-        } else if let Some(socket) = TCPSocket::from_js(socket_js) {
+            self.has_nonnative_backpressure.set(false);
+            let _ = self.flush();
+        } else if let Some(socket) = TCPSocket::from_js(&socket) {
             bun_output::scoped_log!(H2FrameParser, "TCPSocket attached");
-            this.native_socket
-                .set(this.attach_to_native_socket::<false>(socket));
+            self.native_socket
+                .attach(Attachment::Tcp(Link::new(&socket, self.ref_guard())));
             // if we started with non native and go to native we now control the backpressure internally
-            this.has_nonnative_backpressure.set(false);
-            let _ = this.flush();
-        }
-        Ok(JSValue::UNDEFINED)
-    }
-
-    /// Zig: `if (socket.attachNativeCallback(.{ .h2 = this })) … else { socket.ref(); writeonly }`.
-    ///
-    /// `attach_native_callback` stores an `IntrusiveRc<H2FrameParser>` (the
-    /// `init_ref` bumps `ref_count`, mirroring Zig's `h2.ref()` inside
-    /// `attachNativeCallback`); the matching `deref` happens in
-    /// `NewSocket::detach_native_callback`. When the socket already has a
-    /// native callback attached we fall back to write-only mode and take a
-    /// manual `ref()` on the socket itself, balanced by `detach_native_socket`.
-    fn attach_to_native_socket<const SSL: bool>(
-        &self,
-        socket: *mut crate::socket::NewSocket<SSL>,
-    ) -> BunSocket {
-        // SAFETY: `self` is a live heap allocation (HiveArray slot or boxed); `init_ref`
-        // increments the intrusive refcount (Cell-backed) and wraps the pointer. The
-        // `*mut` spelling is signature-only — `IntrusiveRc` only ever derefs as shared
-        // (`on_native_*` callbacks take `&self`).
-        let h2 = unsafe { IntrusiveRc::init_ref(self.as_ctx_ptr()) };
-        // BACKREF: `socket` is the live `m_ctx` borrowed from the JS wrapper rooted by the
-        // caller's `socket_js`; it strictly outlives the returned `BunSocket` via the
-        // attach/detach refcount protocol (see `BunSocket` docs). `NonNull::new` panics on
-        // null, matching Zig's `*TLSSocket` (never-null) field type.
-        let socket_nn = NonNull::new(socket).expect("NewSocket m_ctx");
-        let socket_ref = bun_ptr::BackRef::from(socket_nn);
-        if socket_ref.attach_native_callback(NativeCallbacks::H2(h2)) {
-            if SSL {
-                BunSocket::Tls(bun_ptr::BackRef::from(socket_nn.cast::<TLSSocket>()))
-            } else {
-                BunSocket::Tcp(bun_ptr::BackRef::from(socket_nn.cast::<TCPSocket>()))
-            }
-        } else {
-            // attach_native_callback failed: balance the init_ref taken above.
-            self.deref();
-            socket_ref.ref_();
-            if SSL {
-                BunSocket::TlsWriteonly(bun_ptr::BackRef::from(socket_nn.cast::<TLSSocket>()))
-            } else {
-                BunSocket::TcpWriteonly(bun_ptr::BackRef::from(socket_nn.cast::<TCPSocket>()))
-            }
+            self.has_nonnative_backpressure.set(false);
+            let _ = self.flush();
         }
     }
 
     pub(crate) fn detach_native_socket(&self) {
-        let native_socket = self.native_socket.replace(BunSocket::None);
-
-        match native_socket {
-            // BackRef invariant: socket kept alive by attach_native_callback; this is the matching detach.
-            BunSocket::Tcp(socket) => socket.detach_native_callback(),
-            BunSocket::Tls(socket) => socket.detach_native_callback(),
-            // BackRef invariant: Writeonly socket was ref()'d on attach; this is the
-            // matching deref. UFCS so method resolution doesn't pick `<BackRef as Deref>::deref`.
-            BunSocket::TcpWriteonly(socket) => TCPSocket::deref(socket.get()),
-            BunSocket::TlsWriteonly(socket) => TLSSocket::deref(socket.get()),
-            BunSocket::None => {}
-        }
+        self.native_socket.detach();
     }
 
-    pub(crate) fn constructor(
-        global_object: &JSGlobalObject,
-        callframe: &CallFrame,
-        this_value: JSValue,
-    ) -> JsResult<*mut H2FrameParser> {
-        let args_list = callframe.arguments_old::<1>();
-        if args_list.len < 1 {
-            return Err(global_object.throw(format_args!("Expected 1 argument")));
-        }
+    /// Saturating read of a numeric session limit into its u32 field.
+    fn session_option_u32(value: JSValue) -> u32 {
+        u32::try_from(value.to_uint64_no_truncate()).unwrap_or(u32::MAX)
+    }
 
-        let options = args_list.ptr[0];
-        if options.is_empty_or_undefined_or_null() || options.is_boolean() || !options.is_object() {
-            return Err(
-                global_object.throw_invalid_arguments(format_args!("expected options as argument"))
-            );
-        }
-
-        let Some(context_obj) = options.get(global_object, "context")? else {
-            return Err(global_object.throw(format_args!("Expected \"context\" option")));
-        };
-        let mut handler_js = JSValue::ZERO;
-        if let Some(handlers_) = options.get(global_object, "handlers")? {
-            handler_js = handlers_;
-        }
-        let handlers = Handlers::from_js(global_object, handler_js, this_value)?;
+    pub(crate) fn constructor<'a>(
+        cx: &mut JsScope<'a>,
+        structure: JsStructure<'a, Self>,
+        options: &H2FrameParserOptions<'a>,
+    ) -> JsResult<JsWrapper<'a, Self>> {
+        let global_object = cx.global();
 
         let init = H2FrameParser {
+            abort_handle: bun_jsc::AbortHandle::for_owner::<H2FrameParser>(),
             ref_count: bun_ptr::RefCount::init(),
-            handlers: JsCell::new(handlers),
+            native_keepalives: Cell::new(0),
+            handlers: Handlers::new(global_object),
             global_this: GlobalRef::from(global_object),
             strong_this: JsCell::new(JsRef::empty()),
-            native_socket: Cell::new(BunSocket::None),
-            local_settings: Cell::new(FullSettingsPayload::default()),
-            remote_settings: Cell::new(None),
-            current_frame: Cell::new(None),
-            remaining_length: Cell::new(0),
-            read_buffer: JsCell::new(MutableString::default()),
-            window_size: Cell::new(DEFAULT_WINDOW_SIZE),
-            used_window_size: Cell::new(0),
-            remote_window_size: Cell::new(DEFAULT_WINDOW_SIZE),
-            remote_used_window_size: Cell::new(0),
-            max_header_list_pairs: Cell::new(128),
+            native_socket: NativeSocket::default(),
+            explicit_settings: Cell::new(0),
+            custom_settings: JsCell::new(Vec::new()),
+            wire_custom_settings: JsCell::new(Vec::new()),
+            remote_custom_settings_filter: JsCell::new(Vec::new()),
+            remote_custom_settings: JsCell::new(Vec::new()),
+            window_size: Cell::new(u64::from(DEFAULT_WINDOW_SIZE)),
             max_rejected_streams: Cell::new(100),
-            max_outstanding_settings: Cell::new(10),
-            outstanding_settings: Cell::new(0),
             rejected_streams: Cell::new(0),
-            max_session_memory: Cell::new(10),
             queued_data_size: Cell::new(0),
             max_outstanding_pings: Cell::new(10),
             out_standing_pings: Cell::new(0),
-            max_send_header_block_length: Cell::new(0),
-            last_stream_id: Cell::new(0),
-            expecting_continuation: Cell::new(0),
-            is_server: Cell::new(false),
-            preface_received_len: Cell::new(0),
+            max_send_header_block_length: Cell::new(NGHTTP2_MAX_HEADERSLEN),
+            strict_single_value_fields: Cell::new(true),
+            left_exception: Cell::new(false),
             write_buffer: JsCell::new(Vec::<u8>::default()),
             write_buffer_offset: Cell::new(0),
+            flushing_stream_queue: Cell::new(false),
             outbound_queue_size: Cell::new(0),
-            streams: JsCell::new(BunHashMap::default()),
-            hpack: JsCell::new(None),
             has_nonnative_backpressure: Cell::new(false),
-            auto_flusher: JsCell::new(AutoFlusher::default()),
-            padding_strategy: Cell::new(PaddingStrategy::None),
+            js_socket_is_full: Cell::new(false),
+            js_socket_flushing: Cell::new(false),
+            transport_write_fatal: Cell::new(false),
+            draining: Cell::new(Draining::No),
+            pending_header_compression_error: Cell::new(false),
+            tx_tracker: Cell::new(TxFrameTracker::default()),
+            auto_flush_ref: JsCell::new(None),
+            engine: Connection::default(),
+            frames_sent: Cell::new(0),
+            inbound_tail: JsCell::new(Vec::new()),
+            inbound_tail_pos: Cell::new(0),
+            asked_in_pass: Cell::new(None),
+            holds_input: Cell::new(false),
+            held_input_read_in_drain: Cell::new(u64::MAX),
+            receiving: Cell::new(false),
+            deferred: JsCell::new(VecDeque::new()),
+            pending_push: Cell::new(0),
+            hdr_block: JsCell::new(Vec::new()),
+            hdr_meta: JsCell::new(Vec::new()),
         };
         let this: *mut H2FrameParser = if ENABLE_ALLOCATOR_POOL {
             POOL.with_borrow_mut(|pool| {
                 let pool = pool.get_or_insert_with(|| {
-                    // SAFETY: `new_boxed` returns a `Box::leak`ed, fully
-                    // initialized allocation; `from_raw` reclaims that exact
-                    // pointer back into an owning `Box`.
-                    unsafe { Box::from_raw(H2FrameParserHiveAllocator::new_boxed().as_ptr()) }
+                    // SAFETY: `from_raw` reclaims the pointer `into_raw` gave
+                    // up back into an owning `Box`. `ManuallyDrop<T>` is
+                    // `repr(transparent)` over `T`, so the pointer cast is a
+                    // layout no-op.
+                    unsafe {
+                        Box::from_raw(
+                            Box::into_raw(H2FrameParserHiveAllocator::new_boxed())
+                                .cast::<ManuallyDrop<H2FrameParserHiveAllocator>>(),
+                        )
+                    }
                 });
                 pool.get_init(init).as_ptr()
             })
         } else {
             bun_core::heap::into_raw(Box::new(init))
         };
-        // Zig: `errdefer this.deinit()`. The remaining `?` sites below may throw a JS
-        // exception; the guard returns the slot to the pool / frees the Box on that
-        // path. Defused on success.
-        let guard = scopeguard::guard(this, |this| {
-            // SAFETY: `this` is the freshly-allocated parser above; on the error path
-            // it has refcount 1 and no other owners, so `deinit` is the sole release.
-            unsafe { (*this).deinit() };
-        });
-        // SAFETY: `this` was just allocated above; unique ownership, non-null.
-        // R-2: deref as shared — every method below takes `&self`.
+        // SAFETY: `this` was just allocated above; the wrapper adopts its one ref.
+        let this_value = structure.create(&cx.heap, unsafe { RefPtr::from_raw(this) });
+        let js_value = this_value.to_js();
+        let global_object = cx.global();
+        // SAFETY: `this_value` holds a ref.
         let this_ref = unsafe { &*this };
+        // Detaches the socket attached below when a later `?` throws.
+        let guard = scopeguard::guard(this_ref, |this: &Self| this.detach(false));
+        Handlers::install(global_object, &options.handlers, js_value);
 
-        // check if socket is provided, and if it is a valid native socket
-        if let Some(socket_js) = options.get(global_object, "native")? {
-            if let Some(socket) = TLSSocket::from_js(socket_js) {
-                bun_output::scoped_log!(H2FrameParser, "TLSSocket attached");
-                this_ref
-                    .native_socket
-                    .set(this_ref.attach_to_native_socket::<true>(socket));
-                let _ = this_ref.flush();
-            } else if let Some(socket) = TCPSocket::from_js(socket_js) {
-                bun_output::scoped_log!(H2FrameParser, "TCPSocket attached");
-                this_ref
-                    .native_socket
-                    .set(this_ref.attach_to_native_socket::<false>(socket));
-                let _ = this_ref.flush();
-            }
+        let socket_js = options.native.to_js();
+        if let Some(socket) = TLSSocket::from_js(&socket_js) {
+            bun_output::scoped_log!(H2FrameParser, "TLSSocket attached");
+            this_ref
+                .native_socket
+                .attach(Attachment::Tls(Link::new(&socket, this_ref.ref_guard())));
+            let _ = this_ref.flush();
+        } else if let Some(socket) = TCPSocket::from_js(&socket_js) {
+            bun_output::scoped_log!(H2FrameParser, "TCPSocket attached");
+            this_ref
+                .native_socket
+                .attach(Attachment::Tcp(Link::new(&socket, this_ref.ref_guard())));
+            let _ = this_ref.flush();
         }
-        if let Some(settings_js) = options.get(global_object, "settings")? {
-            if !settings_js.is_empty_or_undefined_or_null() {
-                bun_output::scoped_log!(H2FrameParser, "settings received in the constructor");
-                this_ref.load_settings_from_js_value(global_object, settings_js)?;
+        let settings_js = options.settings.to_js();
+        if !settings_js.is_empty_or_undefined_or_null() {
+            bun_output::scoped_log!(H2FrameParser, "settings received in the constructor");
+            this_ref.load_settings_from_js_value(global_object, settings_js)?;
+            // These settings go out with the preface, so they bind the peer at once. Those of a later settings() do once the peer ACKs them.
+            this_ref
+                .engine
+                .enforced_max_header_list_size
+                .set(this_ref.engine.local_settings.get().max_header_list_size);
+            this_ref
+                .engine
+                .enforced_enable_push
+                .set(this_ref.engine.local_settings.get().enable_push);
 
-                if let Some(max_pings) = settings_js.get(global_object, "maxOutstandingPings")? {
-                    if max_pings.is_number() {
-                        this_ref
-                            .max_outstanding_pings
-                            .set(max_pings.to_uint64_no_truncate());
-                    }
-                }
-                if let Some(max_memory) = settings_js.get(global_object, "maxSessionMemory")? {
-                    if max_memory.is_number() {
-                        this_ref
-                            .max_session_memory
-                            .set((max_memory.to_uint64_no_truncate() as u32).max(1));
-                    }
-                }
-                if let Some(max_header_list_pairs) =
-                    settings_js.get(global_object, "maxHeaderListPairs")?
-                {
-                    if max_header_list_pairs.is_number() {
-                        this_ref
-                            .max_header_list_pairs
-                            .set((max_header_list_pairs.to_uint64_no_truncate() as u32).max(4));
-                    }
-                }
-                if let Some(max_rejected_streams) =
-                    settings_js.get(global_object, "maxSessionRejectedStreams")?
-                {
-                    if max_rejected_streams.is_number() {
-                        this_ref
-                            .max_rejected_streams
-                            .set(max_rejected_streams.to_uint64_no_truncate() as u32);
-                    }
-                }
-                if let Some(max_outstanding_settings) =
-                    settings_js.get(global_object, "maxOutstandingSettings")?
-                {
-                    if max_outstanding_settings.is_number() {
-                        this_ref
-                            .max_outstanding_settings
-                            .set((max_outstanding_settings.to_uint64_no_truncate() as u32).max(1));
-                    }
-                }
-                if let Some(max_send_header_block_length) =
-                    settings_js.get(global_object, "maxSendHeaderBlockLength")?
-                {
-                    if max_send_header_block_length.is_number() {
-                        this_ref
-                            .max_send_header_block_length
-                            .set(max_send_header_block_length.to_int32() as u32);
-                    }
-                }
-                if let Some(padding_strategy) = settings_js.get(global_object, "paddingStrategy")? {
-                    if padding_strategy.is_number() {
-                        this_ref
-                            .padding_strategy
-                            .set(match padding_strategy.to_u32() {
-                                1 => PaddingStrategy::Aligned,
-                                2 => PaddingStrategy::Max,
-                                _ => PaddingStrategy::None,
-                            });
-                    }
+            if let Some(max_pings) = settings_js.get(global_object, "maxOutstandingPings")? {
+                if max_pings.is_number() {
+                    this_ref
+                        .max_outstanding_pings
+                        .set(max_pings.to_uint64_no_truncate());
                 }
             }
+            if let Some(max_memory) = settings_js.get(global_object, "maxSessionMemory")? {
+                if max_memory.is_number() {
+                    let megabytes = Self::session_option_u32(max_memory).max(1) as usize;
+                    this_ref
+                        .engine
+                        .max_session_memory
+                        .set(megabytes.saturating_mul(1024 * 1024));
+                }
+            }
+            if let Some(max_header_list_pairs) =
+                settings_js.get(global_object, "maxHeaderListPairs")?
+            {
+                if max_header_list_pairs.is_number() {
+                    this_ref
+                        .engine
+                        .max_header_list_pairs
+                        .set(Self::session_option_u32(max_header_list_pairs).max(4));
+                }
+            }
+            if let Some(max_settings) = settings_js.get(global_object, "maxSettings")? {
+                if max_settings.is_number() {
+                    this_ref
+                        .engine
+                        .max_settings
+                        .set(Self::session_option_u32(max_settings).max(1));
+                }
+            }
+            if let Some(max_rejected_streams) =
+                settings_js.get(global_object, "maxSessionRejectedStreams")?
+            {
+                if max_rejected_streams.is_number() {
+                    this_ref
+                        .max_rejected_streams
+                        .set(Self::session_option_u32(max_rejected_streams));
+                }
+            }
+            if let Some(max_session_invalid_frames) =
+                settings_js.get(global_object, "maxSessionInvalidFrames")?
+            {
+                if max_session_invalid_frames.is_number() {
+                    this_ref
+                        .engine
+                        .max_invalid_frames
+                        .set(Self::session_option_u32(max_session_invalid_frames));
+                }
+            }
+            if let Some(strict) =
+                settings_js.get(global_object, "strictFieldWhitespaceValidation")?
+            {
+                if strict.is_boolean() {
+                    this_ref
+                        .engine
+                        .strict_field_whitespace
+                        .set(strict.as_boolean());
+                }
+            }
+            // node: MathMax(1, x) per key (util.js), applied when both are given (node_http2.cc).
+            if let Some(reset_burst) = settings_js.get(global_object, "streamResetBurst")?
+                && let Some(reset_rate) = settings_js.get(global_object, "streamResetRate")?
+                && reset_burst.is_number()
+                && reset_rate.is_number()
+            {
+                this_ref.engine.set_stream_reset_limit(
+                    reset_burst.to_u32().max(1),
+                    reset_rate.to_u32().max(1),
+                );
+            }
+            if let Some(max_send_header_block_length) =
+                settings_js.get(global_object, "maxSendHeaderBlockLength")?
+            {
+                if max_send_header_block_length.is_number() {
+                    this_ref
+                        .max_send_header_block_length
+                        .set(max_send_header_block_length.to_int32() as u32);
+                }
+            }
+            if let Some(strict_single_value) =
+                settings_js.get(global_object, "strictSingleValueFields")?
+            {
+                if strict_single_value.is_boolean() {
+                    this_ref
+                        .strict_single_value_fields
+                        .set(strict_single_value.to_boolean());
+                }
+            }
+            if let Some(padding_strategy) = settings_js.get(global_object, "paddingStrategy")? {
+                if padding_strategy.is_number() {
+                    this_ref
+                        .engine
+                        .padding_strategy
+                        .set(match padding_strategy.to_u32() {
+                            1 => PaddingStrategy::Aligned,
+                            2 => PaddingStrategy::Max,
+                            _ => PaddingStrategy::None,
+                        });
+                }
+            }
         }
-        let mut is_server = false;
-        if let Some(type_js) = options.get(global_object, "type")? {
-            is_server = type_js.is_number() && type_js.to_u32() == 0;
+        let is_server = options.session_type == 0;
+        this_ref.engine.is_server.set(is_server);
+        js::context_set_cached(js_value, global_object, options.context.to_js());
+
+        this_value.set_js_ref_strong(global_object);
+        let vm = global_object.bun_vm();
+        if let Some(context) = vm.as_graph_context(vm.context_of_caller()) {
+            // SAFETY: `this` is heap-pinned (pool slot or Box); it leaves its context in
+            // `release_from_js` or when it drops.
+            unsafe { bun_jsc::AbortHandle::arm_owner(this, context) };
         }
 
-        this_ref.is_server.set(is_server);
-        JSH2FrameParser::Gc::context.set(this_value, global_object, context_obj);
-
-        this_ref
-            .strong_this
-            .with_mut(|s| s.set_strong(this_value, global_object));
-
-        // PORT NOTE: `HPACK::init` returns a C-allocated wrapper that must be
-        // torn down via `lshpack_wrapper_deinit` (runs `lshpack_{enc,dec}_cleanup`
-        // before freeing). Wrapping it in `heap::take` and letting `Box` drop
-        // would `mi_free` the struct but leak the encoder/decoder internals.
-        this_ref.hpack.set(Some(lshpack::HpackHandle::new(
-            this_ref.local_settings.get().header_table_size,
-        )));
-        if is_server {
-            let _ = this_ref.set_settings(this_ref.local_settings.get());
-        } else {
+        if !is_server {
             // consider that we need to queue until the first flush
             this_ref.has_nonnative_backpressure.set(true);
-            this_ref.send_preface_and_settings();
+            let _ = this_ref.write(CONNECTION_PREFACE);
         }
-        Ok(scopeguard::ScopeGuard::into_inner(guard))
+        this_ref.send_settings();
+        scopeguard::ScopeGuard::into_inner(guard);
+        Ok(this_value)
     }
 
-    #[bun_jsc::host_fn(method)]
-    pub(crate) fn detach_from_js(
-        this: &Self,
-        _global_object: &JSGlobalObject,
-        _callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        // R-2: StreamResumableIterator stores a `ParentRef`; `streams` is `JsCell`-backed,
-        // so the loop body can keep using `this` (`&Self`) directly.
-        let mut it = StreamResumableIterator::init(this);
-        while let Some(stream) = it.next() {
-            // SAFETY: stream is *mut Stream from self.streams; valid until freed below / map
-            // cleared. `stream` points into a disjoint Box.
-            unsafe { (*stream).free_resources::<false>(this) };
+    /// `detach(keepOutput)`
+    pub(crate) fn detach_from_js(&self, _: &mut JsScope<'_>, keep_output: bool) {
+        self.release_from_js(keep_output);
+    }
+
+    /// The session is over: free its streams, let go of the socket, and stop keeping the wrapper
+    /// (and through it the handlers and their context object) alive.
+    fn release_from_js(&self, keep_output: bool) {
+        let this = self;
+        this.abort_handle.leave();
+        for stream in this.engine.streams.snapshot() {
+            this.drop_queued_data(&stream);
         }
-        this.detach();
+        this.engine.streams.clear();
+        // Its buffer outlives the parser's, and the frames count as sent.
+        if this.js_socket_is_full.take() {
+            let _ = this.flush();
+        }
+        this.detach(keep_output);
         if let Some(this_value) = this.strong_this.get().try_get() {
             // `global_this` is `GlobalRef` (JSC_BORROW) — Deref gives `&JSGlobalObject`.
-            JSH2FrameParser::Gc::context.clear(this_value, &this.global_this);
-            this.strong_this.with_mut(|s| s.set_weak(this_value));
+            js::context_set_cached(this_value, &this.global_this, JSValue::ZERO);
+            this.strong_this.with_mut(JsRef::downgrade);
         }
-        Ok(JSValue::UNDEFINED)
     }
 
     /// be careful when calling detach be sure that the socket is closed and the parser not accesible anymore
     /// this function can be called multiple times, it will erase stream info
-    pub(crate) fn detach(&self) {
+    pub(crate) fn detach(&self, keep_output: bool) {
         self.uncork();
+        let draining = keep_output && self.owes_output();
+        self.transport_write_fatal.set(false);
         self.unregister_auto_flush();
-        self.detach_native_socket();
-
-        // Zig: `this.readBuffer.deinit()` — frees the allocation. `reset()` would only
-        // clear `len`; detach() is reachable from JS without a following `deinit`, so the
-        // capacity must be released here. Drop-and-replace = free.
-        self.read_buffer.set(MutableString::default());
-        self.write_buffer.with_mut(|wb| wb.clear_and_free());
-        self.write_buffer_offset.set(0);
-
-        // `HpackHandle::drop` → `lshpack_wrapper_deinit` (cleanup + free).
-        self.hpack.set(None);
+        if !draining {
+            self.draining.set(Draining::No);
+            self.detach_native_socket();
+            // JS can call detach() without a following drop, so free the capacity here too.
+            self.write_buffer.with_mut(|wb| wb.clear_and_free());
+            self.write_buffer_offset.set(0);
+        } else if self.draining.get() == Draining::No {
+            self.draining.set(Draining::Output);
+        }
+        self.tx_tracker.set(TxFrameTracker::default());
+        self.holds_input.set(false);
     }
 
-    fn deinit(&self) {
-        bun_output::scoped_log!(H2FrameParser, "deinit");
-
-        self.detach();
-        // PORT NOTE: JsRef::deinit() dropped — overwrite with empty(); Drop releases the Strong slot.
-        self.strong_this.set(JsRef::empty());
-        // PORT NOTE: take the map out first so `self` is free for
-        // `free_resources(self)` while we walk the entries.
-        let streams = self.streams.replace(BunHashMap::default());
-        for (_, item) in streams.iter() {
-            let stream = *item;
-            // SAFETY: stream is *mut Stream from self.streams; this is final teardown, freed exactly once via heap::take
-            unsafe {
-                (*stream).free_resources::<true>(self);
-                drop(bun_core::heap::take(stream));
-            }
+    /// `process.exit()` never unwinds: the VM is destructed from inside the `exit()` call, so
+    /// every `+1` taken by a frame that was still on the stack when JS called it — an inbound
+    /// dispatch (`on_native_read`), a write that re-entered JS (`_write`, `send_data`) — is never
+    /// released, and neither is the cork slot's ref nor the queued auto-flush task's. `Drop`
+    /// therefore never runs and the parser leaks everything it owns (LeakSanitizer sees the
+    /// refcount's own debug map, the HPACK handle, the read/write buffers).
+    ///
+    /// Called from `finalize` only while the VM is shutting down: the event loop is dead, no JS
+    /// (and no stranded frame) can run again, so releasing those refs cannot make anything
+    /// observe a freed parser. The socket's `+1` (`attach_native_callback`) is deliberately left
+    /// alone — it has a live owner that releases it in `NewSocket::finalize`.
+    fn release_refs_stranded_by_exit(&self) {
+        // `uncork()` would `_write()` the corked bytes, which re-enters JS on a non-native
+        // socket; the process is exiting, so drop them and just release the slot's ref.
+        if Self::corked() == Some(self.as_ctx_ptr()) {
+            CORK_OFFSET.with(|c| c.set(0));
+            Self::set_corked(None);
         }
-        drop(streams);
-
-        // defer: pool.put(this) / bun.destroy(this)
-        // Zig has no destructors, so `pool.put` just reclaims storage. Rust still
-        // owes Drop on the remaining fields (`handlers`, `auto_flusher`, the now-
-        // empty `streams`/`read_buffer`/`write_buffer`/`strong_this`, …);
-        // `HiveArrayFallback::put` runs `drop_in_place` before recycling the slot,
-        // and `heap::destroy` drops via `Box<T>`, so both branches drop exactly once.
-        // R-2: refcount==0, sole owner — `as_ctx_ptr()` is sound for the
-        // teardown writes (`put` / `destroy` write only via `drop_in_place`,
-        // which on `Cell`/`JsCell` fields goes through `UnsafeCell`).
-        let this = self.as_ctx_ptr();
-        if ENABLE_ALLOCATOR_POOL {
-            POOL.with_borrow_mut(|pool| {
-                // SAFETY: `this` is a live, fully-initialised allocation we exclusively
-                // own (refcount hit zero / errdefer path); `put` drops it in place and
-                // recycles the storage.
-                unsafe {
-                    pool.as_mut()
-                        .expect("H2FrameParser deinit before constructor initialised pool")
-                        .put(this)
-                }
-            });
-        } else {
-            // SAFETY: `this` was `heap::alloc`'d in `constructor`; reconstruct the
-            // `Box<Self>` so Drop runs and the allocation is freed.
-            unsafe { bun_core::heap::destroy(this) };
+        // Removes the deferred task (its ctx is `self`) and releases the ref it holds.
+        self.transport_write_fatal.set(false);
+        self.pending_header_compression_error.set(false);
+        self.unregister_auto_flush();
+        let stranded = self.native_keepalives.replace(0);
+        for _ in 0..stranded {
+            // SAFETY: the ref of a `Keepalive` that will not drop. The wrapper still holds one.
+            unsafe { bun_ptr::RefCount::<Self>::deref(self.as_ctx_ptr()) };
         }
-    }
-
-    pub(crate) fn finalize(self: Box<Self>) {
-        bun_output::scoped_log!(H2FrameParser, "finalize");
-        // PORT NOTE: JsRef::deinit() dropped — overwrite with empty(); Drop releases the Strong slot.
-        bun_ptr::finalize_js_box(self, |this| {
-            this.strong_this.set(JsRef::empty());
-            // process.exit() never unwinds, so a stack-rooted ref can strand and deinit()
-            // never runs; free streams here. The map is emptied so deinit() won't double-free.
-            if VirtualMachine::get().is_shutting_down() {
-                let streams = this.streams.replace(BunHashMap::default());
-                for (_, item) in streams.iter() {
-                    let stream = *item;
-                    // SAFETY: map has been emptied; each entry is freed exactly once.
-                    unsafe {
-                        (*stream).free_resources::<true>(this);
-                        drop(bun_core::heap::take(stream));
-                    }
-                }
-                drop(streams);
-            }
-        });
     }
 }
 
-// ported from: src/runtime/api/bun/h2_frame_parser.zig
+bun_jsc::impl_abort_handle_owner!(H2FrameParser, abort_handle, |this, _cause| {
+    // SAFETY: trait contract — `this` is live (armed ⇒ not dropped). The wrapper this makes
+    // collectible is not finalized under this call.
+    unsafe { (*this).release_from_js(false) }
+});
+
+impl Taskable for H2FrameParser {
+    const TAG: TaskTag = task_tag::H2HeldInput;
+    type Payload = RefPtr<Self>;
+    fn release_unrun(_: Self::Payload) {}
+    /// The handlers carry their own.
+    fn context(_: &Self::Payload) -> ContextId {
+        ContextId::NONE
+    }
+}
+
+impl Drop for H2FrameParser {
+    fn drop(&mut self) {
+        bun_output::scoped_log!(H2FrameParser, "deinit");
+
+        self.detach(false);
+    }
+}
+
+impl H2FrameParser {
+    /// What the session's own buffers hold, used or not.
+    pub(crate) fn memory_cost(&self) -> usize {
+        self.write_buffer.get().capacity()
+            + self.inbound_tail.get().capacity()
+            + self.hdr_block.get().capacity()
+            + self.hdr_meta.get().capacity() * core::mem::size_of::<u32>()
+            + self.engine.header_block_capacity()
+    }
+
+    pub(crate) fn finalize(&self) {
+        bun_output::scoped_log!(H2FrameParser, "finalize");
+        if VirtualMachine::get().is_shutting_down() {
+            // Release the refs of frames/tasks that will never run again, so the
+            // wrapper's deref can actually reach zero and run `Drop`.
+            self.release_refs_stranded_by_exit();
+        }
+    }
+}

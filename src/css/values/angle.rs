@@ -33,11 +33,14 @@ pub enum Angle {
 impl Angle {
     // ~toCssImpl
 
-    pub(crate) fn parse(input: &mut Parser) -> Result<Angle> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> Result<'bump, Angle> {
         Angle::parse_internal(input, false)
     }
 
-    fn parse_internal(input: &mut Parser, allow_unitless_zero: bool) -> Result<Angle> {
+    fn parse_internal<'bump>(
+        input: &mut Parser<'_, 'bump>,
+        allow_unitless_zero: bool,
+    ) -> Result<'bump, Angle> {
         if let Ok(calc_value) = input.try_parse(Calc::<Angle>::parse) {
             if let Calc::Value(value) = calc_value {
                 return Ok(*value);
@@ -47,7 +50,7 @@ impl Angle {
         }
 
         let location = input.current_source_location();
-        let token = input.next()?.clone();
+        let token = *input.next()?;
         match &token {
             Token::Dimension(dim) => {
                 let value = dim.num.value;
@@ -70,7 +73,9 @@ impl Angle {
         Err(location.new_unexpected_token_error(token))
     }
 
-    pub(crate) fn parse_with_unitless_zero(input: &mut Parser) -> Result<Angle> {
+    pub(crate) fn parse_with_unitless_zero<'bump>(
+        input: &mut Parser<'_, 'bump>,
+    ) -> Result<'bump, Angle> {
         Angle::parse_internal(input, true)
     }
 
@@ -170,16 +175,12 @@ impl Angle {
         self.add(other)
     }
 
-    pub(crate) fn add(self, rhs: Angle) -> Angle {
+    fn add(self, rhs: Angle) -> Angle {
         Angle::op(self, rhs, (), |_: (), a: f32, b: f32| a + b)
     }
 
     pub(crate) fn try_add(self, rhs: Angle) -> Option<Angle> {
         Some(Angle::Deg(self.to_degrees() + rhs.to_degrees()))
-    }
-
-    pub(crate) fn eql(self, rhs: Angle) -> bool {
-        self.to_degrees() == rhs.to_degrees()
     }
 
     pub(crate) fn mul_f32(self, other: f32) -> Angle {
@@ -196,9 +197,8 @@ impl Angle {
         crate::generic::partial_cmp_f32(self.to_degrees(), other.to_degrees())
     }
 
-    pub(crate) fn op<C>(self, other: Angle, ctx: C, op_fn: fn(C, f32, f32) -> f32) -> Angle {
+    fn op<C>(self, other: Angle, ctx: C, op_fn: fn(C, f32, f32) -> f32) -> Angle {
         // PERF: not sure if this is faster
-        // PORT NOTE: reshaped for borrowck — Zig used packed-tag bit-twiddling switch; Rust match on (tag, tag) is equivalent.
         match (self, other) {
             (Angle::Deg(a), Angle::Deg(b)) => Angle::Deg(op_fn(ctx, a, b)),
             (Angle::Rad(a), Angle::Rad(b)) => Angle::Rad(op_fn(ctx, a, b)),
@@ -206,7 +206,6 @@ impl Angle {
             (Angle::Turn(a), Angle::Turn(b)) => Angle::Turn(op_fn(ctx, a, b)),
             _ => Angle::Deg(op_fn(ctx, self.to_degrees(), other.to_degrees())),
         }
-        // PERF(port): was comptime monomorphization (fn-ptr arg) — profile if it shows up on a hot path.
     }
 
     pub(crate) fn sign(self) -> f32 {
@@ -224,7 +223,6 @@ impl Angle {
 impl crate::generics::CssEql for Angle {
     #[inline]
     fn eql(&self, other: &Self) -> bool {
-        // Spec angle.zig:200-202 — `lhs.toDegrees() == rhs.toDegrees()`.
         // NOT structural variant comparison: Deg(180) eql Rad(PI) eql Turn(0.5).
         self.to_degrees() == other.to_degrees()
     }
@@ -233,5 +231,3 @@ impl crate::generics::CssEql for Angle {
 /// A CSS [`<angle-percentage>`](https://www.w3.org/TR/css-values-4/#typedef-angle-percentage) value.
 /// May be specified as either an angle or a percentage that resolves to an angle.
 pub(crate) type AnglePercentage = DimensionPercentage<Angle>;
-
-// ported from: src/css/values/angle.zig

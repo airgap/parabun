@@ -20,6 +20,7 @@
 #pragma once
 
 #include "JSDOMGlobalObject.h"
+#include <JavaScriptCore/FunctionPrototype.h>
 #include <JavaScriptCore/InternalFunction.h>
 
 #include "ZigGlobalObject.h"
@@ -28,6 +29,10 @@
 namespace WebCore {
 
 JSC_DECLARE_HOST_FUNCTION(callThrowTypeErrorForJSDOMConstructor);
+// Interfaces that cannot be constructed at all report "Illegal constructor" for
+// both call and construct; the message above only makes sense for a constructable
+// interface invoked without `new`.
+JSC_DECLARE_HOST_FUNCTION(throwTypeErrorForJSDOMConstructorNotConstructable);
 
 // Base class for all callable constructor objects in the JSC bindings.
 class JSDOMConstructorBase : public JSC::InternalFunction {
@@ -49,10 +54,23 @@ public:
     static JSC::GCClient::IsoSubspace* subspaceForImpl(JSC::VM&);
 
     JSDOMGlobalObject* globalObject() const { return uncheckedDowncast<JSDOMGlobalObject>(Base::globalObject()); }
-    ScriptExecutionContext* scriptExecutionContext() const { return globalObject()->scriptExecutionContext(); }
+    // What the constructor makes belongs to the context the calling script runs in.
+    ScriptExecutionContext* scriptExecutionContext() const { return globalObject()->currentScriptExecutionContext(); }
     Bun::ErrorCode errorCode() const { return m_errorCode; }
 
+    // The `length` / `name` / `prototype` prologue shared by every `initializeProperties`.
+    void initializeBaseProperties(JSC::VM&, unsigned length, ASCIILiteral name, JSC::JSObject* prototype);
+
 protected:
+    // The constructor of the interface that JSClass inherits from, or Function.prototype.
+    template<typename JSClass> static JSC::JSValue parentConstructor(JSC::VM& vm, const JSDOMGlobalObject& globalObject)
+    {
+        if constexpr (requires { JSClass::Base::getConstructor(vm, &globalObject); })
+            return JSClass::Base::getConstructor(vm, &globalObject);
+        else
+            return globalObject.functionPrototype();
+    }
+
     JSDOMConstructorBase(JSC::VM& vm, JSC::Structure* structure,
         JSC::NativeFunction functionForConstruct,
         JSC::NativeFunction functionForCall = nullptr,

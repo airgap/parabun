@@ -4,6 +4,7 @@
 // transport singletons live in the backend files.
 
 #include "root.h"
+#include "RemovableFeatures.h"
 #include "JSWebView.h"
 #include "ChromeBackend.h"
 #include "WebKitBackend.h"
@@ -32,7 +33,7 @@ using namespace WebViewProto;
 // isReachableFromOpaqueRoots predicate reads the atomic activity count:
 // under `bun test` the closure → view → m_pendingNavigate → promise →
 // reaction → closure cycle has no external root (the test-function promise
-// goes out of Zig scope after runTestCallback returns). This IS the root.
+// goes out of scope after runTestCallback returns). This IS the root.
 // ---------------------------------------------------------------------------
 
 class JSWebViewWeakOwner final : public JSC::WeakHandleOwner {
@@ -63,7 +64,17 @@ void settleSlot(JSGlobalObject* g, JSWebView* v,
     if (ok)
         p->resolve(g, g->vm(), value);
     else
-        p->reject(g->vm(), g, value);
+        p->reject(g->vm(), value);
+}
+
+void rejectSlotAsHandled(JSGlobalObject* g, JSWebView* v,
+    WriteBarrier<JSPromise>& slot, JSValue err)
+{
+    JSPromise* p = slot.get();
+    if (!p) return;
+    slot.clear();
+    v->m_pendingActivityCount.fetch_sub(1, std::memory_order_release);
+    p->rejectAsHandled(g->vm(), err);
 }
 
 // --- WebViewEventTarget ----------------------------------------------------
@@ -98,7 +109,7 @@ JSWebView* JSWebView::create(Structure* structure, WebCore::JSDOMGlobalObject* g
     // moved the impl into m_wrapped; read it back via wrapped(). The Weak's
     // owner is our existing activity-count predicate — same one the backend
     // routing tables use.
-    instance->wrapped().setWrapper(instance, &webViewWeakOwner(), nullptr);
+    instance->wrapped().setWrapper(instance, &webViewWeakOwner());
     return instance;
 }
 
@@ -117,7 +128,11 @@ JSWebView::~JSWebView()
     if (m_closed) return;
     if (m_backend == WebViewBackend::Chrome) {
         auto& t = CDP::transport();
-        if (!m_sessionId.isEmpty()) t.m_sessions.remove(m_sessionId);
+        // Only this view's own entry: a browser spawned after a retire can reuse the session id string.
+        if (!m_sessionId.isEmpty()) {
+            auto it = t.m_sessions.find(m_sessionId);
+            if (it != t.m_sessions.end() && it->value == m_viewId) t.m_sessions.remove(it);
+        }
         if (m_viewId) t.m_views.remove(m_viewId);
         t.updateKeepAlive();
         return;
@@ -133,12 +148,13 @@ JSWebView::~JSWebView()
 
 void JSWebView::destroy(JSCell* cell)
 {
+    BUN_REMOVABLE_DEFINITION(WebView, JSWebView::destroy);
     static_cast<JSWebView*>(cell)->~JSWebView();
 }
 
 Structure* JSWebView::createStructure(VM& vm, JSGlobalObject* globalObject, JSValue prototype)
 {
-    return Structure::create(vm, globalObject, prototype, TypeInfo(ObjectType, StructureFlags), info());
+    return Bun::createClassStructure(vm, globalObject, prototype, JSC::TypeInfo(ObjectType, StructureFlags), info());
 }
 
 template<typename Visitor>
@@ -373,6 +389,14 @@ JSWebView* JSWebView::createChrome(JSGlobalObject* g, Structure* structure,
     // synchronous and the attach chain owned by the navigate promise (which
     // resolves on Page.loadEventFired, so one await covers the whole sequence).
     return view;
+}
+
+void retireWebViewsForTestIsolation(Zig::GlobalObject* global)
+{
+    CDP::transport().retireGlobal(global);
+#if OS(DARWIN)
+    WK::client().retireGlobal(global);
+#endif
 }
 
 // --- Setup -----------------------------------------------------------------

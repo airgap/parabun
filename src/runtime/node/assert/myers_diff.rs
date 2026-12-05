@@ -6,67 +6,24 @@
 //!
 //! Run tests with `cargo test -p bun_runtime myers_diff`
 
-use core::fmt;
 use core::marker::PhantomData;
 
-/// Comptime diff configuration. Defaults are usually sufficient.
-///
-/// PORT NOTE: In Zig this is passed as a `comptime opts: Options` struct param.
-/// Rust cannot pass a struct as a const generic on stable, so the only
-/// behaviorally-meaningful field (`check_comma_disparity`) is hoisted to a
-/// `const CHECK_COMMA_DISPARITY: bool` generic on `Differ`. The two sizing
-/// fields only fed `std.heap.stackFallback`, which is dropped (see PERF notes
-/// in `diff`).
-#[derive(Clone, Copy)]
-pub struct Options {
-    /// Guesstimate for the number of bytes `expected` and `actual` will be.
-    /// Defaults to 256.
-    ///
-    /// Used to reserve space on the stack for the edit graph.
-    pub avg_input_size: usize,
-    /// How much stack space to reserve for edit trace frames. Defaults to 64.
-    pub initial_trace_capacity: usize,
-    /// When `true`, string lines that are only different by a trailing comma
-    /// are considered equal. Not used when comparing chars. Defaults to
-    /// `false`.
-    pub check_comma_disparity: bool,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            avg_input_size: 256,
-            initial_trace_capacity: 64,
-            check_comma_disparity: false,
-        }
-    }
-}
-
-// By limiting maximum string and buffer lengths, we can store u32s in the
-// edit graph instead of usize's, halving our memory footprint. The
-// downside is that `(2 * (actual.len + expected.len))` must be less than
-// 4Gb. If this becomes a problem in real user scenarios, we can adjust this.
-//
-// Note that overflows are much more likely to occur in real user scenarios
-// than in our own testing, so overflow checks _must_ be handled. Do _not_
-// use `assert` unless you also use `@setRuntimeSafety(true)`.
-//
-// TODO: make this configurable in `Options`?
+// Positions are stored as u32, which halves the memory of a level.
 const MAXLEN: u64 = u32::MAX as u64;
-const MAX_TRACE_BYTES: usize = 64 * 1024 * 1024;
+// Bounds the work of a diff and the changes it prints. Node limits only the length of the inputs.
+const MAX_LEVELS_TIMES_DIAGONALS: usize = 16 * 1024 * 1024;
 // Type aliasing to make future refactors easier
 #[allow(non_camel_case_types)]
 type uint = u32;
 #[allow(non_camel_case_types)]
 type int = i64; // must be large enough to hold all valid values of `uint` w/o overflow.
 
-/// PORT NOTE: Zig's `Differ` switches on the concrete `Line` type at comptime
-/// to pick an equality function (char `==` for `u8`/`u16`, `areStrLinesEqual`
-/// for slice types) and to detect "is this a pointer/slice" inside
-/// `backtrack`. Rust expresses both via this trait — implement it for any new
-/// line type instead of extending the type-switch.
-pub trait Line: Copy {
-    /// `@typeInfo(Line) == .pointer` in the Zig.
+/// `Differ` needs a per-`Line`-type equality function (char `==` for
+/// `u8`/`u16`, string-line equality for slice types) and a way to detect
+/// "is this a pointer/slice" inside `backtrack`. Both are expressed via this
+/// trait — implement it for any new line type.
+pub(crate) trait Line: Copy {
+    /// Whether this line type is a pointer/slice type.
     const IS_POINTER: bool;
     /// Equality with optional trailing-comma tolerance.
     fn line_eq<const CHECK_COMMA_DISPARITY: bool>(a: Self, b: Self) -> bool;
@@ -121,10 +78,8 @@ impl<'a> Line for &'a [u16] {
         matches!(self.last(), Some(&c) if c == u16::from(b','))
     }
 }
-// TODO(port): Zig also accepted `[:0]const u8`, `[:0]u8`, `[]u8`, `[:0]const u16`,
-// `[:0]u16`, `[]u16` — in Rust these all coerce to `&[u8]`/`&[u16]`, so the two
-// slice impls above cover them. Add `&bun_core::ZStr` / `&bun_core::WStr` impls
-// if callers pass those directly.
+// All borrowed byte/char-slice variants coerce to `&[u8]`/`&[u16]`, so the
+// two slice impls above cover them.
 
 /// diffs two sets of lines, returning the minimal number of edits needed to
 /// make them equal.
@@ -147,28 +102,15 @@ impl<'a> Line for &'a [u16] {
 /// - [Node- `myers_diff.js`](https://github.com/nodejs/node/blob/main/lib/internal/assert/myers_diff.js)
 /// - [An O(ND) Difference Algorithm and Its Variations](http://www.xmailserver.org/diff2.pdf)
 ///
-/// PORT NOTE: Zig's `Differ(Line, opts)` is a thin wrapper that picks an `eql`
-/// based on `Line` and delegates to `DifferWithEql`. In Rust the `eql` dispatch
-/// is the `Line` trait, so the two collapse into one type. To supply a custom
-/// equality function (Zig's `DifferWithEql`), implement `Line` for your type.
-pub struct Differ<L, const CHECK_COMMA_DISPARITY: bool = false>(PhantomData<L>);
-
-/// struct.
-pub type DifferWithEql<L, const CHECK_COMMA_DISPARITY: bool = false> =
-    Differ<L, CHECK_COMMA_DISPARITY>;
+/// The `eql` dispatch is the `Line` trait. To supply a custom equality
+/// function, implement `Line` for your type.
+pub(crate) struct Differ<L, const CHECK_COMMA_DISPARITY: bool = false>(PhantomData<L>);
 
 impl<L: Line, const CHECK_COMMA_DISPARITY: bool> Differ<L, CHECK_COMMA_DISPARITY> {
-    // `V = [-MAX, MAX]`.
-    // PORT NOTE: `graph_initial_size` (Zig) only fed `stackFallback`; dropped.
-
     #[inline]
-    pub(crate) fn eql(a: L, b: L) -> bool {
+    fn eql(a: L, b: L) -> bool {
         L::line_eq::<CHECK_COMMA_DISPARITY>(a, b)
     }
-
-    // PORT NOTE: Zig `pub const LineType = L;` would be an inherent associated
-    // type in Rust, which is unstable (rust#8995). Dropped — callers spell `L`
-    // directly via the `Differ<L, ..>` generic param.
 
     /// Compute the shortest edit path (diff) between two sets of lines.
     ///
@@ -179,148 +121,81 @@ impl<L: Line, const CHECK_COMMA_DISPARITY: bool> Differ<L, CHECK_COMMA_DISPARITY
     /// - [Node- `myers_diff.js`](https://github.com/nodejs/node/blob/main/lib/internal/assert/myers_diff.js)
     /// - [An O(ND) Difference Algorithm and Its Variations](http://www.xmailserver.org/diff2.pdf)
     pub(crate) fn diff(actual: &[L], expected: &[L]) -> Result<DiffList<L>, Error> {
-        // Edit graph's allocator
-        // PERF(port): was stack-fallback (graph_initial_size bytes) — profile if it shows up on a hot path
-        // Match point trace's allocator
-        // PERF(port): was stack-fallback (opts.initial_trace_capacity bytes) — profile if it shows up on a hot path
+        let max = actual.len() + expected.len();
+        if max as u64 > MAXLEN {
+            return Err(Error::InputsTooLarge);
+        }
+        let max_levels = MAX_LEVELS_TIMES_DIAGONALS / (2 * max + 1);
 
-        // const MAX \in [0, M+N]
-        // let V: int array = [-MAX..MAX]. V is a flattened representation of the edit graph.
-        let (max, graph_size): (uint, uint) = 'blk: {
-            // This is to preserve overflow protections even when runtime safety
-            // checks are disabled. We don't know what kind of stuff users are
-            // diffing in the wild.
-            let _max: usize = actual.len() + expected.len();
-            let _graph_size: usize = (2 * _max) + 1;
+        // `trace[d]` is the state before edit level `d` is searched.
+        let mut trace: Vec<Level> = vec![Level {
+            low: 1,
+            furthest: vec![0],
+        }];
+        let mut low: int = 0;
+        let mut high: int = 0;
 
-            if (_max as u64) > MAXLEN {
-                return Err(Error::InputsTooLarge);
-            }
-            if (_graph_size as u64) > MAXLEN {
-                return Err(Error::DiffTooLarge);
-            }
+        while trace.len() <= max_levels {
+            let width = us((high - low) / 2) + 1;
+            let previous = &trace[trace.len() - 1];
+            let first_above = previous.index_above(low);
+            let mut furthest: Vec<uint> = Vec::with_capacity(width);
+            let mut next_low = low - 1;
+            let mut next_high = high + 1;
 
-            // const m:
-
-            break 'blk (
-                u32::try_from(_max).expect("int cast"),
-                u32::try_from(_graph_size).expect("int cast"),
-            );
-        };
-
-        let mut graph: Vec<uint> = vec![0; graph_size as usize];
-        // (Zig: `defer graph_alloc.free(graph)` — Drop handles it.)
-        // (Zig: `@memset(graph, 0)` — vec! already zeroed.)
-        // graph.len = graph_size; — already sized.
-
-        let mut trace: Vec<Box<[uint]>> = Vec::new();
-        // reserve enough space for each frame to avoid realloc on ptr list. Lists may end up in the heap, but
-        // this list is at the very from (and ∴ on stack).
-        trace.reserve_exact((max as usize) + 1);
-        // (Zig: defer { for frame free; trace.deinit() } — Drop handles it.)
-
-        // ================================================================
-        // ==================== actual implementation =====================
-        // ================================================================
-
-        for _diff_level in 0..=(max as usize) {
-            let diff_level: int = i64::try_from(_diff_level).expect("int cast"); // why is this always usize?
-            let trace_bytes = (_diff_level + 1)
-                .saturating_mul(graph_size as usize)
-                .saturating_mul(core::mem::size_of::<uint>());
-            if trace_bytes > MAX_TRACE_BYTES {
-                return Err(Error::DiffTooLarge);
-            }
-            // const new_trace = try TraceFrame.initCapacity(trace_alloc, graph.len);
-            let new_trace: Box<[uint]> = graph.clone().into_boxed_slice();
-            // PERF(port): was appendAssumeCapacity — profile if it shows up on a hot path
-            trace.push(new_trace);
-
-            let diag_start: int = -diff_level;
-            let diag_end: int = diff_level;
-
-            // for k ← -D in steps of 2 do
-            let mut diag_idx = diag_start;
-            while diag_idx <= diag_end {
-                // if k = -D or K ≠ D and V[k-1] < V[k+1] then
-                //     x ← V[k+1]
-                // else
-                //     x ← V[k-1] + 1
-                debug_assert!(diag_idx + i64::from(max) >= 0); // sanity check. Fine to be stripped in release.
-                let k: uint = u(diag_idx + i64::from(max));
-
-                let uk = k as usize;
-                let mut x: uint = if diag_idx == diag_start
-                    || (diag_idx != diag_end && graph[uk - 1] < graph[uk + 1])
-                {
-                    graph[uk + 1]
+            for idx in 0..width {
+                let diag_idx = low + 2 * i(idx);
+                let above = first_above + idx;
+                let mut x = if previous.comes_from_above(above) {
+                    previous.furthest[above] as usize
                 } else {
-                    graph[uk - 1] + 1
+                    previous.furthest[above - 1] as usize + 1
                 };
+                let mut y = us(i(x) - diag_idx);
 
-                // y = x - diag_idx
-                let mut y: usize = 'blk: {
-                    let x2: int = i64::from(x);
-                    let y: int = x2 - diag_idx;
-                    debug_assert!(y >= 0 && (y as u64) <= MAXLEN); // sanity check. Fine to be stripped in release.
-                    break 'blk usize::try_from(y).expect("int cast");
-                };
-
-                while (x as usize) < actual.len()
-                    && y < expected.len()
-                    && Self::eql(actual[x as usize], expected[y])
-                {
+                while x < actual.len() && y < expected.len() && Self::eql(actual[x], expected[y]) {
                     x += 1;
                     y += 1;
                 }
-                graph[k as usize] = x;
-                if (x as usize) >= actual.len() && y >= expected.len() {
-                    // todo: arena
-                    return Self::backtrack(&trace, actual, expected);
-                }
+                furthest.push(u(x));
 
-                diag_idx += 2;
+                // After a diagonal has used up an input, no shortest path continues along it or beyond it.
+                if x == actual.len() {
+                    if y == expected.len() {
+                        return Ok(Self::backtrack(&trace, actual, expected));
+                    }
+                    next_high = diag_idx - 1;
+                    break;
+                }
+                if y == expected.len() {
+                    next_low = diag_idx + 1;
+                }
             }
+
+            trace.push(Level { low, furthest });
+            low = next_low;
+            high = next_high;
         }
 
-        unreachable!(
-            "unreachable. Diffing should always reach the end of either `actual` or `expected` first."
-        );
+        Err(Error::DiffTooLarge)
     }
 
-    fn backtrack(
-        trace: &[Box<[uint]>],
-        actual: &[L],
-        expected: &[L],
-    ) -> Result<DiffList<L>, Error> {
-        let max = i(actual.len() + expected.len());
+    fn backtrack(trace: &[Level], actual: &[L], expected: &[L]) -> DiffList<L> {
         let mut x = i(actual.len());
         let mut y = i(expected.len());
 
         let mut result: DiffList<L> = Vec::new();
-        if trace.is_empty() {
-            return Ok(result);
-        }
 
-        // for (let diffLevel = trace.length - 1; diffLevel >= 0; diffLevel--) {
-        let mut diff_level: usize = trace.len();
-        while diff_level > 0 {
-            diff_level -= 1;
-            let graph = &trace[diff_level];
-            let diagonal_index: int = x - y;
-
-            let diag_offset = u(diagonal_index + max);
-            let prev_diagonal_index: int = if diagonal_index == -i(diff_level)
-                || (diagonal_index != i(diff_level)
-                    && graph[us(diag_offset - 1)] < graph[us(diag_offset + 1)])
-            {
-                diagonal_index + 1
+        for (diff_level, level) in trace.iter().enumerate().rev() {
+            let above = level.index_above(x - y);
+            let idx = if level.comes_from_above(above) {
+                above
             } else {
-                diagonal_index - 1
+                above - 1
             };
 
-            let prev_x: int = i(graph[us(prev_diagonal_index + max)]); // v[prevDiagonalIndex + max]
-            let prev_y: int = prev_x - prev_diagonal_index;
+            let prev_x: int = i(level.furthest[idx]);
+            let prev_y: int = prev_x - (level.low + 2 * i(idx));
 
             result.reserve(us((x - prev_x).max(y - prev_y)));
             while x > prev_x && y > prev_y {
@@ -338,7 +213,6 @@ impl<L: Line, const CHECK_COMMA_DISPARITY: bool> Differ<L, CHECK_COMMA_DISPARITY
                     }
                 };
 
-                // PERF(port): was appendAssumeCapacity — profile if it shows up on a hot path
                 result.push(Diff {
                     kind: DiffKind::Equal,
                     value: line,
@@ -363,11 +237,36 @@ impl<L: Line, const CHECK_COMMA_DISPARITY: bool> Differ<L, CHECK_COMMA_DISPARITY
             }
         }
 
-        Ok(result)
+        result
     }
 }
 
-// shorthands for int casting since I'm tired of writing `@as(int, @intCast(x))` everywhere
+/// The furthest `x` on each diagonal (`x - y`) at one edit level, without
+/// diagonals that no shortest path can still use. Node keeps every diagonal.
+struct Level {
+    low: int,
+    /// `furthest[n]` is the furthest `x` on diagonal `low + 2 * n`.
+    furthest: Vec<uint>,
+}
+
+impl Level {
+    /// Index in `furthest` of diagonal `diagonal + 1`, past the end if that one is not kept.
+    /// Diagonal `diagonal - 1` is one before it.
+    #[inline]
+    fn index_above(&self, diagonal: int) -> usize {
+        us((diagonal + 1 - self.low) / 2)
+    }
+
+    /// Whether the diagonal between those at `above - 1` and `above` is entered from the one at
+    /// `above`: it is the only one of the two that is kept, or it reaches strictly further.
+    #[inline]
+    fn comes_from_above(&self, above: usize) -> bool {
+        above == 0
+            || (above < self.furthest.len() && self.furthest[above - 1] < self.furthest[above])
+    }
+}
+
+// shorthands for int casting
 #[inline]
 fn u<N: TryInto<uint>>(n: N) -> uint
 where
@@ -397,8 +296,6 @@ where
 #[cfg(test)]
 #[inline]
 fn are_lines_equal<L: Line, const CHECK_COMMA_DISPARITY: bool>(a: L, b: L) -> bool {
-    // PORT NOTE: Zig switched on the concrete type here; the `Line` trait impls
-    // encode the same dispatch.
     L::line_eq::<CHECK_COMMA_DISPARITY>(a, b)
 }
 
@@ -410,8 +307,6 @@ where
     // used to compare the same object. May be true on shallow copies.
     // TODO: check Godbolt
     // if (a.ptr == b.ptr) return true;
-
-    // []const u8 -> u8  (Zig: @typeInfo(T).pointer.child — here `C` is that child.)
 
     if !CHECK_COMMA_DISPARITY {
         return a == b;
@@ -429,65 +324,28 @@ where
 // =================================== TYPES ===================================
 // =============================================================================
 
-/// Generic equality function. Returns `true` if two lines are equal.
-pub type LineCmp<L> = fn(L, L) -> bool;
-
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
 pub enum Error {
     #[error("DiffTooLarge")]
     DiffTooLarge,
     #[error("InputsTooLarge")]
     InputsTooLarge,
-    #[error("OutOfMemory")]
-    OutOfMemory,
 }
 
-bun_core::oom_from_alloc!(Error);
-
-// TODO(port): narrow error set — `From<Error> for bun_core::Error` provided by
-// the `IntoStaticStr` derive convention (see PORTING.md §Type map).
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum DiffKind {
+pub(crate) enum DiffKind {
     Insert,
     Delete,
     Equal,
 }
 
-impl fmt::Display for DiffKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            DiffKind::Insert => f.write_str("+"),
-            DiffKind::Delete => f.write_str("-"),
-            DiffKind::Equal => f.write_str(" "),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
-pub struct Diff<T> {
-    pub kind: DiffKind,
+pub(crate) struct Diff<T> {
+    pub(crate) kind: DiffKind,
     pub value: T,
 }
 
-impl<T: PartialEq> Diff<T> {
-    pub fn eql(&self, other: &Self) -> bool {
-        // PORT NOTE: Zig used `mem.eql(T, self.value, other.value)` which only
-        // compiles for slice `T`; `PartialEq` covers both slice and char cases.
-        self.kind == other.kind && self.value == other.value
-    }
-}
-
-impl<T: fmt::Display> fmt::Display for Diff<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // TODO(port): Zig picked a format specifier ({c}/{u}/{s}) based on
-        // @typeInfo(T). For `&[u8]` callers, wrap value in `bstr::BStr::new`
-        // at the call site instead of `from_utf8`.
-        write!(f, "{} {}", self.kind, self.value)
-    }
-}
-
-pub type DiffList<T> = Vec<Diff<T>>;
+pub(crate) type DiffList<T> = Vec<Diff<T>>;
 
 // =============================================================================
 
@@ -557,28 +415,6 @@ mod tests {
         ));
     }
 
-    // const CharList = DiffList(u8);
-    // const CDiff = Diff(u8);
-    // const CharDiffer = Differ(u8, .{});
-    //
-    // fn testCharDiff(actual: []const u8, expected: []const u8, expected_diff: []const Diff(u8)) !void {
-    //     const allocator = t.allocator;
-    //     const actual_diff = try CharDiffer.diff(allocator, actual, expected);
-    //     defer actual_diff.deinit();
-    //     try t.expectEqualSlices(Diff(u8), expected_diff, actual_diff.items);
-    // }
-    //
-    // test CharDiffer {
-    //     const TestCase = std.meta.Tuple(&[_]type{ []const CDiff, []const u8, []const u8 });
-    //     const test_cases = &[_]TestCase{
-    //         .{ &[_]CDiff{}, "foo", "foo" },
-    //     };
-    //     for (test_cases) |test_case| {
-    //         const expected_diff, const actual, const expected = test_case;
-    //         try testCharDiff(actual, expected, expected_diff);
-    //     }
-    // }
-
     type StrDiffer<'a> = Differ<&'a [u8], true>;
 
     #[test]
@@ -620,21 +456,18 @@ mod tests {
     }
 }
 
-pub fn split<T>(s: &[T]) -> Vec<&[T]>
+pub(crate) fn split<T>(s: &[T]) -> Vec<&[T]>
 where
     T: PartialEq + Copy + From<u8>,
 {
-    // PORT NOTE: Zig restricted T to u8/u16 via @compileError; the From<u8>
-    // bound expresses the same constraint (need to compare against '\n').
+    // The From<u8> bound restricts T to char-like types (need to compare
+    // against '\n').
     let newline: T = T::from(b'\n');
     //
     // thing
     let mut lines: Vec<&[T]> = Vec::with_capacity(s.len() >> 4);
-    // (Zig: errdefer lines.deinit — Drop handles it.)
     for l in s.split(|c| *c == newline) {
         lines.push(l);
     }
     lines
 }
-
-// ported from: src/runtime/node/assert/myers_diff.zig
