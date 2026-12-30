@@ -1,0 +1,19 @@
+{
+  "name": "@lyku/para-gunjump",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "ParaBun ahead-of-time program and native kernel compiler",
+  "license": "MIT",
+  "exports": {
+    ".": "./index.mjs",
+    "./runtime.hpp": "./runtime.hpp"
+  },
+  "bin": {
+    "para-gunjump": "./cli.mjs"
+  },
+  "files": ["*.mjs", "runtime.hpp"],
+  "dependencies": {
+    "acorn": "8.19.0"
+  }
+}

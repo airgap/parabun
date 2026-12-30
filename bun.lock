@@ -70,6 +70,16 @@
       "name": "@lyku/para-decimal",
       "version": "0.0.0-dev",
     },
+    "packages/para-gunjump": {
+      "name": "@lyku/para-gunjump",
+      "version": "0.0.1",
+      "bin": {
+        "para-gunjump": "./cli.mjs",
+      },
+      "dependencies": {
+        "acorn": "8.19.0",
+      },
+    },
     "packages/para-mcp": {
       "name": "@lyku/para-mcp",
       "version": "0.0.0-dev",
@@ -253,6 +263,8 @@
     "@lyku/para-csv": ["@lyku/para-csv@workspace:packages/para-csv"],
 
     "@lyku/para-decimal": ["@lyku/para-decimal@workspace:packages/para-decimal"],
+
+    "@lyku/para-gunjump": ["@lyku/para-gunjump@workspace:packages/para-gunjump"],
 
     "@lyku/para-mcp": ["@lyku/para-mcp@workspace:packages/para-mcp"],
 

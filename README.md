@@ -519,6 +519,10 @@ sudo ln -sf $(pwd)/build/debug/bun-debug /usr/local/bin/parabun
 sudo ln -sf $(pwd)/build/debug/bun-debug /usr/local/bin/pb
 ```
 
+### Gunjump compiler preview
+
+[Gunjump](packages/para-gunjump/) compiles Para applications and lowers numeric functions to C++20, native libraries or WebAssembly. From the repository root, run `parabun run gunjump --help` with workspace dependencies installed. When running through a nested build script such as `bun bd`, set `PARABUN` to the absolute path of the ParaBun binary so the driver uses the intended compiler. The [interactive guide](https://para.script.dev/gunjump/) includes a WebAssembly example and the [ROTOR MORTIS case study](https://para.script.dev/docs/rotor-mortis/).
+
 ## Language Extensions
 
 All extensions are opt-in, desugar at parse time, and work in any `.pts`/`.pjs` file (plus `.ts` via the VS Code TypeScript plugin). Standard `.ts`/`.js` files are unaffected.

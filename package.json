@@ -19,6 +19,7 @@
     "./packages/para-transpile",
     "./packages/para-preprocess",
     "./packages/para-ui-native",
+    "./packages/para-gunjump",
     "./editors/lsp"
   ],
   "devDependencies": {
@@ -40,6 +41,7 @@
     "@types/node": "26.2.0"
   },
   "scripts": {
+    "gunjump": "node packages/para-gunjump/cli.mjs",
     "build": "bun --silent run build:debug",
     "ci:find": "bun scripts/find-build.ts",
     "ci:status": "bun scripts/find-build.ts --status",
