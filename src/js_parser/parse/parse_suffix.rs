@@ -1,6 +1,7 @@
 #![warn(unused_must_use)]
 use crate::Error;
 use bun_collections::VecExt;
+use bun_sort::SortByNumber;
 
 use crate::lexer::T;
 use crate::p::P;
@@ -2325,7 +2326,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
             }
             children.retain(Option::is_some);
-            callbacks.sort_by_key(|entry| entry.as_ref().unwrap().loc.start);
+            callbacks.sort_by_number(|entry| entry.as_ref().unwrap().loc.start);
             p.current_scope.children.extend(callbacks);
         }
 

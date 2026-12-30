@@ -14,6 +14,12 @@ const outDir = process.argv[2] ? resolve(process.argv[2]) : join(import.meta.dir
 
 await Bun.write(join(outDir, "package.json"), JSON.stringify({ ...pkg, version: BUN_VERSION }, null, 2));
 
+// The tarball cannot resolve a reference to a sibling workspace.
+const paraTypes = "../para-bun-types/parabun.d.ts";
+const index = await Bun.file(join(import.meta.dir, "../index.d.ts")).text();
+await Bun.write(join(outDir, "parabun.d.ts"), Bun.file(join(import.meta.dir, "..", paraTypes)));
+await Bun.write(join(outDir, "index.d.ts"), index.replace(paraTypes, "./parabun.d.ts"));
+
 // copy CLAUDE.md
 let claude = Bun.file(join(import.meta.dir, "../../../src/cli/init/rule.md"));
 if (await claude.exists()) {

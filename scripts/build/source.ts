@@ -1046,19 +1046,15 @@ function emitNestedCmake(
     args.push(`-DCMAKE_OSX_SYSROOT=${cfg.osxSysroot}`);
   }
 
-  // Linux cross-compile: tell cmake the project is targeting a different
-  // arch than the host. Without this, cmake's find_package() walks the
-  // host's library paths and "finds" host-arch libs that fail to link
-  // (libpng's find_package(ZLIB) hits /usr/lib/x86_64-linux-gnu/libz.so
-  // when cross-compiling to aarch64). FIND_ROOT_PATH=/ + LIBRARY=ONLY
-  // restricts library/header lookup to the cross sysroot's tree, where
-  // crossbuild-essential-arm64 puts /usr/aarch64-linux-gnu/lib/.
-  if (cfg.linux && cfg.arm64 && cfg.host.arch !== "aarch64") {
+  // Nested codecs must find libraries and assemble SIMD sources for the same target as Bun.
+  if (cfg.linux && cfg.abi !== "android" && cfg.crossTarget !== undefined && cfg.sysroot !== undefined) {
     args.push(`-DCMAKE_SYSTEM_NAME=Linux`);
-    args.push(`-DCMAKE_SYSTEM_PROCESSOR=aarch64`);
-    args.push(`-DCMAKE_C_COMPILER_TARGET=aarch64-linux-gnu`);
-    args.push(`-DCMAKE_CXX_COMPILER_TARGET=aarch64-linux-gnu`);
-    args.push(`-DCMAKE_FIND_ROOT_PATH=/raid/parabun/.cache/jammy-arm64-sysroot/root`);
+    args.push(`-DCMAKE_SYSTEM_PROCESSOR=${cfg.arm64 ? "aarch64" : "x86_64"}`);
+    args.push(`-DCMAKE_C_COMPILER_TARGET=${cfg.crossTarget}`);
+    args.push(`-DCMAKE_CXX_COMPILER_TARGET=${cfg.crossTarget}`);
+    args.push(`-DCMAKE_ASM_COMPILER_TARGET=${cfg.crossTarget}`);
+    args.push(`-DCMAKE_SYSROOT=${cfg.sysroot}`);
+    args.push(`-DCMAKE_FIND_ROOT_PATH=${cfg.sysroot}`);
     args.push(`-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER`);
     args.push(`-DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY`);
     args.push(`-DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY`);
@@ -1085,14 +1081,6 @@ function emitNestedCmake(
   }
   args.push(`-DCMAKE_C_FLAGS=${cflags}`);
   args.push(`-DCMAKE_CXX_FLAGS=${cxxflags}`);
-
-  // Cross-compile from x86_64 to aarch64-linux: a project that enables ASM
-  // as a separate language reads only CMAKE_ASM_FLAGS on the assembly path.
-  if (cfg.linux && cfg.arm64 && cfg.host.arch !== "aarch64") {
-    args.push(
-      `-DCMAKE_ASM_FLAGS=--target=aarch64-linux-gnu --sysroot=/raid/parabun/.cache/jammy-arm64-sysroot/root --gcc-install-dir=/raid/parabun/.cache/jammy-arm64-sysroot/root/usr/lib/gcc/aarch64-linux-gnu/12`,
-    );
-  }
 
   // Dep-specific -D args go LAST so a dep can override anything above.
   for (const [k, v] of Object.entries(spec.args)) {

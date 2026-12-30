@@ -1841,7 +1841,7 @@ function launchGaussianBlurRGBAu8(input: Uint8Array, w: number, h: number, radiu
 }
 
 // ─── Kernel launch: reduce (sum / min / max) ──────────────────────────────
-// REDUCE_GRID blocks × 256 threads each, two-stage. Block phase computes
+// CUDA_REDUCE_GRID blocks × 256 threads each, two-stage. Block phase computes
 // a per-block partial via tree reduction; host phase sums / mins / maxes
 // the GRID partials. Identity values match the JS conventions (sum→0,
 // min→+∞, max→-∞), so an empty input falls out correctly without a
@@ -1853,7 +1853,7 @@ function launchGaussianBlurRGBAu8(input: Uint8Array, w: number, h: number, radiu
 // CPU reduce will beat this on a one-shot call. The held-handle path is
 // the production case.
 const REDUCE_BLOCK = 256;
-const REDUCE_GRID = 1024;
+const CUDA_REDUCE_GRID = 1024;
 
 function launchReduceF32(input: Float32Array | GpuHandle, op: "sum" | "min" | "max"): number {
   if (!probeDevOps()) {
@@ -1870,7 +1870,7 @@ function launchReduceF32(input: Float32Array | GpuHandle, op: "sum" | "min" | "m
   }
 
   const aBytes = BigInt(n * 4);
-  const partialsBytes = BigInt(REDUCE_GRID * 4);
+  const partialsBytes = BigInt(CUDA_REDUCE_GRID * 4);
 
   let dA: bigint;
   let aOwned: boolean;
@@ -1906,7 +1906,7 @@ function launchReduceF32(input: Float32Array | GpuHandle, op: "sum" | "min" | "m
   const pN = new Uint32Array([n]);
   const paramPtrs = new BigUint64Array([BigInt(ptr(pIn)), BigInt(ptr(pOut)), BigInt(ptr(pN))]);
 
-  const r = s.cuLaunchKernel(fn, REDUCE_GRID, 1, 1, REDUCE_BLOCK, 1, 1, 0, 0n, ptr(paramPtrs), null);
+  const r = s.cuLaunchKernel(fn, CUDA_REDUCE_GRID, 1, 1, REDUCE_BLOCK, 1, 1, 0, 0n, ptr(paramPtrs), null);
   if (r !== 0) {
     s.cuMemFree_v2(dPartials);
     if (aOwned) s.cuMemFree_v2(dA);
@@ -1918,9 +1918,9 @@ function launchReduceF32(input: Float32Array | GpuHandle, op: "sum" | "min" | "m
     throw new Error("parabun:gpu cuda: cuCtxSynchronize failed");
   }
 
-  // Pull partials back, run final reduction on host. REDUCE_GRID = 1024
+  // Pull partials back, run final reduction on host. CUDA_REDUCE_GRID = 1024
   // floats is 4 KB — DtoH is essentially free vs the kernel time.
-  const partials = new Float32Array(REDUCE_GRID);
+  const partials = new Float32Array(CUDA_REDUCE_GRID);
   if (s.cuMemcpyDtoH_v2(ptr(partials), dPartials, partialsBytes) !== 0) {
     s.cuMemFree_v2(dPartials);
     if (aOwned) s.cuMemFree_v2(dA);
@@ -1935,7 +1935,7 @@ function launchReduceF32(input: Float32Array | GpuHandle, op: "sum" | "min" | "m
   if (op === "sum") {
     let sum = 0;
     let c = 0;
-    for (let i = 0; i < REDUCE_GRID; i++) {
+    for (let i = 0; i < CUDA_REDUCE_GRID; i++) {
       const y = partials[i] - c;
       const t = sum + y;
       c = t - sum - y;
@@ -1945,7 +1945,7 @@ function launchReduceF32(input: Float32Array | GpuHandle, op: "sum" | "min" | "m
   }
   if (op === "min") {
     let m = Infinity;
-    for (let i = 0; i < REDUCE_GRID; i++) {
+    for (let i = 0; i < CUDA_REDUCE_GRID; i++) {
       const v = partials[i];
       if (Number.isNaN(v)) return NaN;
       if (v < m) m = v;
@@ -1954,7 +1954,7 @@ function launchReduceF32(input: Float32Array | GpuHandle, op: "sum" | "min" | "m
   }
   // max
   let m = -Infinity;
-  for (let i = 0; i < REDUCE_GRID; i++) {
+  for (let i = 0; i < CUDA_REDUCE_GRID; i++) {
     const v = partials[i];
     if (Number.isNaN(v)) return NaN;
     if (v > m) m = v;
@@ -2229,7 +2229,7 @@ function launchScanF32(input: Float32Array | GpuHandle): Float32Array | null {
 }
 
 // ─── Kernel launch: argmin / argmax ───────────────────────────────────────
-// Same shape as launchReduceF32 — REDUCE_GRID blocks × 256 threads each
+// Same shape as launchReduceF32 — CUDA_REDUCE_GRID blocks × 256 threads each
 // emit per-block (value, index) partials, then the host scans the partials
 // for the global winner. Returns the index. Empty input throws (matches
 // gpu.ts argMin / argMax conventions); all-NaN input returns NaN.
@@ -2405,7 +2405,7 @@ function launchVarianceF32(input: Float32Array | GpuHandle, ddof: number): numbe
   const s = cudaLib!.symbols;
   const ptr = ffiPtr!;
   const aBytes = BigInt(n * 4);
-  const partialsBytes = BigInt(REDUCE_GRID * 4);
+  const partialsBytes = BigInt(CUDA_REDUCE_GRID * 4);
 
   // Stage input on device (or reuse the held buffer).
   let dA: bigint;
@@ -2446,7 +2446,7 @@ function launchVarianceF32(input: Float32Array | GpuHandle, ddof: number): numbe
     const pOut = new BigUint64Array([dPartials]);
     const pN = new Uint32Array([n]);
     const params = new BigUint64Array([BigInt(ptr(pIn)), BigInt(ptr(pOut)), BigInt(ptr(pN))]);
-    const r = s.cuLaunchKernel(devOpsFns!.reduceSum, REDUCE_GRID, 1, 1, REDUCE_BLOCK, 1, 1, 0, 0n, ptr(params), null);
+    const r = s.cuLaunchKernel(devOpsFns!.reduceSum, CUDA_REDUCE_GRID, 1, 1, REDUCE_BLOCK, 1, 1, 0, 0n, ptr(params), null);
     if (r !== 0) {
       cleanup();
       throw new Error(`parabun:gpu cuda: cuLaunchKernel(reduce_sum for variance) failed (${r})`);
@@ -2458,14 +2458,14 @@ function launchVarianceF32(input: Float32Array | GpuHandle, ddof: number): numbe
     throw new Error("parabun:gpu cuda: cuCtxSynchronize after pass 1 failed");
   }
 
-  const partials = new Float32Array(REDUCE_GRID);
+  const partials = new Float32Array(CUDA_REDUCE_GRID);
   if (s.cuMemcpyDtoH_v2(ptr(partials), dPartials, partialsBytes) !== 0) {
     cleanup();
     throw new Error("parabun:gpu cuda: cuMemcpyDtoH(partials pass 1) failed");
   }
   let totalSum = 0;
   let c = 0;
-  for (let i = 0; i < REDUCE_GRID; i++) {
+  for (let i = 0; i < CUDA_REDUCE_GRID; i++) {
     const y = partials[i] - c;
     const t = totalSum + y;
     c = t - totalSum - y;
@@ -2482,7 +2482,7 @@ function launchVarianceF32(input: Float32Array | GpuHandle, ddof: number): numbe
     const params = new BigUint64Array([BigInt(ptr(pIn)), BigInt(ptr(pOut)), BigInt(ptr(pN)), BigInt(ptr(pMean))]);
     const r = s.cuLaunchKernel(
       devOpsFns!.varianceSumsq,
-      REDUCE_GRID,
+      CUDA_REDUCE_GRID,
       1,
       1,
       REDUCE_BLOCK,
@@ -2504,7 +2504,7 @@ function launchVarianceF32(input: Float32Array | GpuHandle, ddof: number): numbe
     throw new Error("parabun:gpu cuda: cuCtxSynchronize after pass 2 failed");
   }
 
-  const partials2 = new Float32Array(REDUCE_GRID);
+  const partials2 = new Float32Array(CUDA_REDUCE_GRID);
   if (s.cuMemcpyDtoH_v2(ptr(partials2), dPartials, partialsBytes) !== 0) {
     cleanup();
     throw new Error("parabun:gpu cuda: cuMemcpyDtoH(partials pass 2) failed");
@@ -2513,7 +2513,7 @@ function launchVarianceF32(input: Float32Array | GpuHandle, ddof: number): numbe
 
   let sumSq = 0;
   let c2 = 0;
-  for (let i = 0; i < REDUCE_GRID; i++) {
+  for (let i = 0; i < CUDA_REDUCE_GRID; i++) {
     const y = partials2[i] - c2;
     const t = sumSq + y;
     c2 = t - sumSq - y;
@@ -5172,7 +5172,7 @@ extern "C" __global__ void gaussian_blur_rgba_u8(
 // Two-stage tree reduction. Each block reduces a strided slice of the input
 // into one float partial; the host (or a second kernel launch in fancier
 // implementations) sums the partials. Block size is fixed at 256, grid is
-// driven by the launcher (REDUCE_GRID = 1024 — same shape as dotF32).
+// driven by the launcher (CUDA_REDUCE_GRID = 1024 — same shape as dotF32).
 //
 // Shared-mem layout: 256 floats, one per thread. Final 32-thread reduction
 // uses warp-shuffle (__shfl_down_sync) so no syncthreads in the last stage.
@@ -5416,7 +5416,7 @@ extern "C" __global__ void scan_add_offsets_f32(
 // into shared memory pairwise, with the lower index winning on equal
 // values (matches JS .reduce()-with-< first-occurrence convention).
 // Each block emits one (value, index) partial; the host scans the
-// REDUCE_GRID partials for the global winner.
+// CUDA_REDUCE_GRID partials for the global winner.
 //
 // NaN handling: skipped during the per-thread walk (NaN compares false
 // to anything via lt / gt, so we won't accidentally pick it as the
