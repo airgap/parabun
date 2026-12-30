@@ -778,6 +778,8 @@ Operators bind tighter-to-looser in the order listed, so `data |> transform ..! 
 
 ## Bun (upstream)
 
+ParaBun development happens in Gitea. [airgap/parabun](https://github.com/airgap/parabun) mirrors the `main` branch and `parabun-*` release tags. The GitHub fork tracks [oven-sh/bun](https://github.com/oven-sh/bun) for upstream merges.
+
 Parabun is built on top of Bun — every stock Bun feature works as documented at [bun.com/docs](https://bun.com/docs). The `parabun` binary is a drop-in for `bun` with the runtime modules and language extensions above layered on top.
 
 - Upstream runtime/bundler/test-runner/package-manager docs: [bun.com/docs](https://bun.com/docs)
