@@ -18,6 +18,7 @@ export const libpng: Dependency = {
     kind: "github-archive",
     repo: "pnggroup/libpng",
     commit: LIBPNG_COMMIT,
+    sha256: "743fde0418eddeb341094f76dbfacfd0375ef5a7c3be97bb5402b0c8d273f553",
   }),
 
   // libpng's CMakeLists references zlib via find_package; we inject our

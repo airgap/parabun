@@ -7,10 +7,9 @@
 
 pub use crate::w;
 
+pub(crate) mod code_units;
 #[path = "escapeRegExp.rs"]
 pub mod escape_reg_exp;
-#[path = "HashedString.rs"]
-pub mod hashed_string;
 #[path = "StringBuilder.rs"]
 pub mod string_builder;
 #[path = "StringJoiner.rs"]
@@ -39,7 +38,7 @@ pub mod identifier;
 
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicUsize, Ordering};
-pub use wtf::{WTFStringImpl, WTFStringImplExt, WTFStringImplStruct};
+pub use wtf::{SharedString, WTFStringImpl, WTFStringImplExt, WTFStringImplStruct};
 
 // ──────────────────────────────────────────────────────────────────────────
 // `String` — 6-variant tagged WTFString-or-EncodedSlice, 24 bytes on 64-bit.
@@ -287,8 +286,7 @@ impl String {
             Some(atom)
         }
     }
-    /// Atomized strings are interned in a thread-local table; falls back to a
-    /// regular WTF copy if atomization fails. Cannot be used cross-thread.
+    /// An atom is an entry of the one atom table of the process; falls back to a regular WTF copy when `bytes` cannot be made an atom. The rules for handing the result to another thread are under "Cross-thread string hazards" in `src/CLAUDE.md`.
     pub fn create_atom_if_possible(bytes: &[u8]) -> Self {
         if bytes.is_empty() {
             return Self::EMPTY;
@@ -531,15 +529,19 @@ impl String {
             core::ptr::null_mut()
         }
     }
+    pub fn from_wtf(wtf: crate::WTFString) -> Self {
+        if wtf.length() == 0 {
+            return Self::EMPTY;
+        }
+        Self::adopt_wtf_impl(wtf.into_raw())
+    }
     /// The `WTF::StringImpl` of a WTF-backed string, with this string's ref on it.
     pub fn into_wtf(self) -> Option<crate::WTFString> {
         let wtf = self.leak_wtf_impl();
         // SAFETY: non-null, and `leak_wtf_impl` has given up the ref.
         (!wtf.is_null()).then(|| unsafe { crate::WTFString::adopt(wtf) })
     }
-    /// An isolated copy of a WTF-backed impl (+1, `clone()` for other tags),
-    /// for handing the value to one other thread; not for sharing one impl
-    /// between VMs.
+    /// A copy of a WTF-backed impl (+1, `clone()` for other tags) for a value that goes to another thread: an addon's external string stays on its own thread, and a slice lets go of the longer string it keeps alive.
     pub fn thread_isolated_copy(&self) -> String {
         let copy = if self.tag == Tag::WTFStringImpl {
             BunString__threadIsolatedCopy(self)
@@ -549,24 +551,24 @@ impl String {
         debug_assert!(copy.is_thread_isolated());
         copy
     }
-    /// Make a WTF-backed impl safe to hand to any number of threads/VMs:
-    /// isolated if it was an atom/symbol/substring, pre-hashed, and never
-    /// atomized in place; hand it out with `clone()`.
+    /// For a WTF-backed impl that several threads/VMs will hold: copies an atom/symbol/substring; hand it out with `clone()`. A holder's property key makes it an atom in place, at any moment. Copy an addon's external string first.
     pub fn make_thread_shareable(&mut self) {
         if self.tag == Tag::WTFStringImpl {
             BunString__makeThreadShareable(self)
         }
         debug_assert!(self.is_thread_shareable());
     }
-    /// What [`thread_isolated_copy`] yields: no thread-affine state (not an
-    /// atom, symbol or substring), so the value may be handed to one other
-    /// thread. Non-WTF tags are inert and always qualify.
+    /// An external string, whose owner gets the characters back.
+    #[inline]
+    pub fn borrows_characters(&self) -> bool {
+        self.tag == Tag::WTFStringImpl && self.as_wtf().borrows_characters()
+    }
+    /// What [`thread_isolated_copy`] yields: an impl of its own (not an atom, symbol or substring). Non-WTF tags are inert and always qualify.
     #[inline]
     pub(crate) fn is_thread_isolated(&self) -> bool {
         self.tag != Tag::WTFStringImpl || self.as_wtf().is_thread_isolated()
     }
-    /// What [`make_thread_shareable`] yields: isolated, pre-hashed and never
-    /// atomized in place, so any number of threads may hold it.
+    /// What [`make_thread_shareable`] yields: no symbol or substring. It can be an atom: a holder's property key makes it one.
     #[inline]
     pub(crate) fn is_thread_shareable(&self) -> bool {
         self.tag != Tag::WTFStringImpl || self.as_wtf().is_thread_shareable()
@@ -1007,23 +1009,18 @@ impl Default for String {
         Self::EMPTY
     }
 }
-// SAFETY: `String` is a tag + raw ptr to a `WTF::StringImpl` (or a borrowed
-// `EncodedSlice` slice / static / dead sentinel). All non-WTF tags are trivially
-// `Send + Sync` (no interior mutability, no refcount). A `WTF::StringImpl`'s
-// refcount is atomic; the hazards are per-thread atom tables and the lazily
-// computed hash/flags (see "Cross-thread string hazards" in `src/CLAUDE.md`).
-//
-// We keep the blanket impls to match the C++ `BunString`
-// FFI contract (the type must round-trip by value through `extern "C"` and sit
-// in `Send + Sync` containers), and instead enforce the invariant at the
-// boundary: code that moves a `String` to one other thread calls
-// [`String::thread_isolated_copy`], code that shares one impl between
-// threads/VMs calls [`String::make_thread_shareable`] (asserting
-// [`String::is_thread_isolated`] / [`String::is_thread_shareable`]).
+// SAFETY: a `String` is a tag and a raw pointer to a `WTF::StringImpl`, or a
+// borrowed `EncodedSlice` slice / static / dead sentinel with no interior
+// mutability and no refcount. A `WTF::StringImpl`'s count, hash and flags are
+// one atomic word and the process has one atom table, so any thread may hold,
+// read and drop one. The type does not see an addon's external string, whose
+// characters the addon takes back on its own thread: code that moves a
+// `String` to another thread calls [`String::thread_isolated_copy`], and code
+// that shares one impl between threads/VMs copies an addon's string and then
+// calls [`String::make_thread_shareable`] ("Cross-thread string hazards" in
+// `src/CLAUDE.md`).
 unsafe impl Send for String {}
-// SAFETY: same contract as the `Send` impl above — a hand-off requires
-// `is_thread_isolated()`, sharing `is_thread_shareable()`; non-WTF tags are
-// inert and trivially `Sync`.
+// SAFETY: same contract as the `Send` impl above.
 unsafe impl Sync for String {}
 
 impl Drop for String {
@@ -1336,7 +1333,7 @@ impl<'a> EncodedSlice<'a> {
     }
 
     /// Exact UTF-8 byte length needed to encode this string.
-    pub(crate) fn utf8_byte_length(self) -> usize {
+    pub fn utf8_byte_length(self) -> usize {
         if self.is_utf8() {
             return self.len;
         }
@@ -1467,7 +1464,7 @@ impl<'a> EncodedSlice<'a> {
     }
     /// Clamp `len`, preserving the pointer (and its tag bits) verbatim.
     #[inline]
-    pub(crate) fn trunc(self, len: usize) -> Self {
+    pub fn trunc(self, len: usize) -> Self {
         Self::from_tagged_ptr(self.tagged_ptr(), self.len.min(len))
     }
     /// Borrowed-or-owned UTF-8: borrows when UTF-8-tagged or all-ASCII 8-bit,
@@ -1668,30 +1665,8 @@ pub use crate::{WStr, ZStr};
 
 pub use crate::StringPointer;
 
-pub use hashed_string::HashedString;
 pub use mutable_string::MutableString;
 pub use string_builder::StringBuilder;
-
-// ──────────────────────────────────────────────────────────────────────────
-// `encoding` — Node.js Buffer encoding tag. Self-contained.
-// ──────────────────────────────────────────────────────────────────────────
-pub mod encoding {
-    #[repr(u8)]
-    #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
-    pub enum Encoding {
-        #[default]
-        Utf8 = 0,
-        Ucs2,
-        Utf16le,
-        Latin1,
-        Ascii,
-        Base64,
-        Base64url,
-        Hex,
-        Buffer,
-    }
-}
-pub use encoding::Encoding as NodeEncoding;
 
 // ──────────────────────────────────────────────────────────────────────────
 // `lexer` — identifier predicates. Thin `u32`-taking wrapper over the
@@ -1927,7 +1902,9 @@ pub mod lexer {
         (0x1E6F5, 0x1E6F5),
     ];
 
-    fn is_in_ranges(ranges: &[(u32, u32)], c: u32) -> bool {
+    /// `ranges` are in order, and each includes both its ends.
+    #[inline]
+    pub fn is_in_ranges(ranges: &[(u32, u32)], c: u32) -> bool {
         let after = ranges.partition_point(|range| range.0 <= c);
         after > 0 && c <= ranges[after - 1].1
     }
@@ -2011,6 +1988,26 @@ pub mod lexer_tables {
     pub fn strict_mode_reserved_word_remap(s: &[u8]) -> Option<&'static [u8]> {
         STRICT_MODE_RESERVED_WORD_REMAP.get(s).copied()
     }
+
+    /// `name in Object.prototype`, which is what `name in object` comes down to if `name` isn't an own property.
+    #[inline]
+    pub fn is_in_object_prototype(name: &[u8]) -> bool {
+        matches!(
+            name,
+            b"__defineGetter__"
+                | b"__defineSetter__"
+                | b"__lookupGetter__"
+                | b"__lookupSetter__"
+                | b"__proto__"
+                | b"constructor"
+                | b"hasOwnProperty"
+                | b"isPrototypeOf"
+                | b"propertyIsEnumerable"
+                | b"toLocaleString"
+                | b"toString"
+                | b"valueOf"
+        )
+    }
 }
 
 /// Process-wide WTF::StringImpl character-count cap, exported for C++ as
@@ -2089,18 +2086,27 @@ pub mod printer {
 
     const MALFORMED: i32 = -1;
 
-    /// Same algorithm as `bun_js_printer::write_pre_quoted_string`, except malformed UTF-8 becomes U+FFFD.
-    /// PERF: (quote_char, ascii_only, json, encoding) are runtime params —
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum StringSyntax {
+        Json,
+        Js { quote_char: u8 },
+    }
+
+    /// Same algorithm as `bun_js_printer::write_pre_quoted_string`.
+    /// PERF: (syntax, ascii_only, encoding) are runtime params —
     /// profile if it shows up on a hot path.
     pub fn write_pre_quoted_string<W: PrinterWriter + ?Sized>(
         text_in: &[u8],
         writer: &mut W,
-        quote_char: u8,
+        syntax: StringSyntax,
         ascii_only: bool,
-        json: bool,
         encoding: StrEncoding,
     ) -> crate::CrateResult<()> {
-        debug_assert!(!json || quote_char == b'"');
+        let json = syntax == StringSyntax::Json;
+        let quote_char = match syntax {
+            StringSyntax::Json => b'"',
+            StringSyntax::Js { quote_char } => quote_char,
+        };
         // utf16 view over the same bytes (only used when encoding == Utf16).
         // Callers pass 2-byte-aligned even-length input for Utf16; `cast_slice`
         // panics (rather than UB) if that contract is violated.
@@ -2151,8 +2157,8 @@ pub mod printer {
                 } else {
                     writer.write_all("\u{FFFD}".as_bytes())?;
                 }
-                // One byte, not `width`, so the bytes after a truncated sequence survive.
-                i += 1;
+                // Not `width`, so the bytes after a truncated sequence survive.
+                i += usize::from(strings::utf8_codepoint_with_fffd(&text_in[i..]).len);
                 continue;
             }
 
@@ -2323,9 +2329,15 @@ pub mod printer {
         ascii_only: bool,
     ) -> crate::CrateResult<()> {
         // PERF: consider pre-growing via an estimated UTF-8 length — profile if it shows up on a hot path.
-        bytes.append_char(b'"')?;
-        write_pre_quoted_string(text, bytes, b'"', ascii_only, true, StrEncoding::Utf8)?;
-        bytes.append_char(b'"').expect("unreachable");
+        bytes.append_char(b'"');
+        write_pre_quoted_string(
+            text,
+            bytes,
+            StringSyntax::Json,
+            ascii_only,
+            StrEncoding::Utf8,
+        )?;
+        bytes.append_char(b'"');
         Ok(())
     }
 }

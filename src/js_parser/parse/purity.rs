@@ -136,22 +136,13 @@ struct Ctx<'a> {
     is_nested: bool,
 }
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// True when the current scope is lexically inside a function body/args
     /// (i.e. the pure function being declared is *nested*, not module-level).
     pub(crate) fn purity_is_nested(&self) -> bool {
-        let mut s = self.current_scope_ref();
-        loop {
-            match s.kind {
-                scope::Kind::FunctionArgs | scope::Kind::FunctionBody => return true,
-                scope::Kind::Entry => return false,
-                _ => {}
-            }
-            match s.parent {
-                Some(parent) => s = parent,
-                None => return false,
-            }
-        }
+        self.open_scopes().any(|s| {
+            matches!(s.kind, scope::Kind::FunctionArgs | scope::Kind::FunctionBody)
+        })
     }
 
     /// True when `name` is declared as a member of the current scope or any
@@ -161,16 +152,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     /// free reference would resolve against (outer-function locals, module
     /// declarations, …).
     fn name_in_enclosing_scope(&self, name: &[u8]) -> bool {
-        let mut s = self.current_scope_ref();
-        loop {
-            if s.members.contains_key(name) {
-                return true;
-            }
-            match s.parent {
-                Some(parent) => s = parent,
-                None => return false,
-            }
-        }
+        self.open_scopes().any(|s| s.members.contains_key(name))
     }
 
     /// Enforce purity on a parsed `pure function` statement, returning the
@@ -242,7 +224,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 self.enforce_purity(args.slice(), body.slice(), None, is_nested)?;
                 // Parabun: flag the arrow so pipeline-inline fusion can recognise
                 // it (mirrors Zig `data.is_pure = true`).
-                a.is_pure = true;
+                a.flags |= bun_ast::flags::Arrow::IsPure;
             }
             ExprData::EFunction(f) => {
                 let name = f

@@ -90,6 +90,7 @@ export const libjpegTurbo: Dependency = {
     kind: "github-archive",
     repo: "libjpeg-turbo/libjpeg-turbo",
     commit: LIBJPEG_TURBO_COMMIT,
+    sha256: "43c8dbcc6326306181e5a0a8081d50c3d37bab93beea38a5bb6c9eb0fddc191f",
   }),
 
   // fatal-clears-warning.patch: after tj3DecompressHeader() and tj3Decompress8(),

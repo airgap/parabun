@@ -24,6 +24,7 @@ export const rnnoise: Dependency = {
     kind: "github-archive",
     repo: "xiph/rnnoise",
     commit: RNNOISE_COMMIT,
+    sha256: "faf014ce63c13c42235cbf2bec45be3977f14600b77ed4cbd314fce424f41781",
   }),
 
   build: () => ({

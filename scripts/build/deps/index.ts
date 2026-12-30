@@ -20,7 +20,6 @@ import { libwebp } from "./libwebp.ts";
 import { lolhtml } from "./lolhtml.ts";
 import { lsqpack } from "./lsqpack.ts";
 import { lsquic } from "./lsquic.ts";
-import { mimalloc } from "./mimalloc.ts";
 import { minimp3 } from "./minimp3.ts";
 import { nodejsHeaders } from "./nodejs-headers.ts";
 import { rnnoise } from "./rnnoise.ts";
@@ -53,7 +52,6 @@ export const allDeps: readonly Dependency[] = [
   lolhtml,
   rustArgon2,
   lsqpack,
-  mimalloc,
   sqlite,
   tinycc,
   boringssl,
@@ -77,7 +75,6 @@ export {
   lolhtml,
   lsqpack,
   lsquic,
-  mimalloc,
   minimp3,
   nodejsHeaders,
   rnnoise,

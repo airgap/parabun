@@ -126,6 +126,8 @@ unsafe extern "C" {
     fn NapiEnv__ref(env: *mut NapiEnv);
     /// The reference to its VM's handle the env holds (`BunVmHandleRef`).
     fn NapiEnv__vmHandle(env: *mut NapiEnv) -> *const bun_jsc::vm_handle::Shared;
+    /// `NapiEnv::isOnJSThread`.
+    fn NapiEnv__isOnJSThread(env: *mut NapiEnv) -> bool;
     fn napi_set_last_error(env: napi_env, status: napi_status) -> napi_status;
     fn NapiUngatedScope__construct(storage: *mut c_void, env: *mut NapiEnv);
     fn NapiUngatedScope__destruct(storage: *mut c_void);
@@ -147,6 +149,12 @@ impl NapiEnv {
     pub(crate) fn vm_handle(&self) -> bun_jsc::VmHandle {
         // SAFETY: the env holds a reference for its whole lifetime.
         unsafe { bun_jsc::VmHandle::clone_from_ref(NapiEnv__vmHandle(self.as_mut_ptr())) }
+    }
+
+    /// Any thread holding an env ref, also once the env's VM has gone.
+    fn is_on_js_thread(&self) -> bool {
+        // SAFETY: `self` is a live C++-owned napi_env. The thread that it compares with is fixed when it is made.
+        unsafe { NapiEnv__isOnJSThread(self.as_mut_ptr()) }
     }
 
     /// Convert err to an extern napi_status, and store the error code in env so that it can be
@@ -280,7 +288,7 @@ fn env_is_null() -> napi_status {
 /// a Rust API that uses a never-null napi_env, use `&NapiEnv`; an entry point written in Rust takes `Option<&NapiEnv>`.
 pub(super) type napi_env = *mut NapiEnv;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Contents are not used by any Rust code
     pub struct Ref;
 }
@@ -819,8 +827,10 @@ unsafe extern "C" fn napi_create_string_latin1(
         return env.ok();
     }
 
-    let (string, bytes) = bun_core::String::create_uninitialized_latin1(slice.len());
-    bytes.copy_from_slice(slice);
+    let string = bun_core::String::clone_latin1(slice);
+    if string.is_dead() {
+        return env.generic_failure();
+    }
 
     let js = match string.into_js(env.to_js()) {
         Ok(v) => v,
@@ -915,6 +925,9 @@ unsafe extern "C" fn napi_create_string_utf16(
     }
 
     let (string, chars) = bun_core::String::create_uninitialized_utf16(slice.len());
+    if string.is_dead() {
+        return env.generic_failure();
+    }
     bun_core::slice_as_bytes_mut(chars).copy_from_slice(bun_core::slice_as_bytes(slice));
 
     if cfg!(debug_assertions) {
@@ -2169,7 +2182,7 @@ static NAPI_NODE_VERSION_GLOBAL: napi_node_version = napi_node_version {
     release: b"node\0",
 };
 
-bun_opaque::opaque_ffi! { pub struct struct_napi_async_cleanup_hook_handle__; }
+bun_opaque::opaque_handle! { pub struct struct_napi_async_cleanup_hook_handle__; }
 type napi_async_cleanup_hook_handle = *mut struct_napi_async_cleanup_hook_handle__;
 type napi_async_cleanup_hook = Option<extern "C" fn(napi_async_cleanup_hook_handle, *mut c_void)>;
 
@@ -2496,11 +2509,7 @@ unsafe extern "C" fn Bun__napi_register_cleanup_zig(env: &NapiEnv) {
     let rare_data = env.to_js().bun_vm().rare_data();
     // SAFETY: fn contract.
     unsafe {
-        rare_data.push_cleanup_hook(
-            env.to_js(),
-            env.as_mut_ptr().cast::<c_void>(),
-            Bun__napi_cleanup_env_cpp,
-        )
+        rare_data.push_cleanup_hook(env.as_mut_ptr().cast::<c_void>(), Bun__napi_cleanup_env_cpp)
     };
 }
 
@@ -2515,7 +2524,6 @@ unsafe extern "C" fn Bun__napi_run_finalizers_after_teardown_wait(env: &NapiEnv)
     // SAFETY: fn contract.
     unsafe {
         rare_data.push_cleanup_hook_after_teardown_wait(
-            env.to_js(),
             env.as_mut_ptr().cast::<c_void>(),
             NapiEnv__runFinalizers,
         )
@@ -2603,6 +2611,24 @@ unsafe extern "C" fn Bun__napi_enqueue_finalizer(
     this.enqueue();
 }
 
+/// [`Bun__napi_enqueue_finalizer`] for a thread that is not `env`'s: it takes over the caller's reference to `env` and writes no count. `false` if the VM of `env` has closed: `fun` is never called then.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__napi_post_finalizer(
+    env: *mut NapiEnv,
+    fun: NapiFinalizeFunction,
+    data: *mut c_void,
+    hint: *mut c_void,
+) -> bool {
+    let this = Finalizer {
+        fun,
+        // SAFETY: the reference that the caller gives up.
+        env: unsafe { NapiEnvRef::adopt(env) },
+        data,
+        hint,
+    };
+    NapiFinalizerTask::init(this).post()
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // ThreadSafeFunction
 // ──────────────────────────────────────────────────────────────────────────
@@ -2625,8 +2651,6 @@ pub(crate) struct ThreadSafeFunction {
     /// Its handle is weak: addon threads hold the function for as long as they like, so the VM cannot wait for it.
     js: VmBound<TsfnJsSide>,
     tracker: Debugger::AsyncTaskTracker,
-    /// The context whose script created the function: its calls run in it.
-    context: bun_jsc::ContextId,
     /// Zero means the size is unlimited.
     max_queue_size: usize,
     ctx: AddonData,
@@ -2637,7 +2661,7 @@ type TsfnQueue = LinearFifo<AddonData, DynamicBuffer<AddonData>>;
 
 struct TsfnShared {
     queue: TsfnQueue,
-    thread_count: i64,
+    thread_count: usize,
     closing: ClosingState,
     /// The reference that a dispatch runs on. `None` while one is queued or running.
     dispatch_ref: Option<Arc<ThreadSafeFunction>>,
@@ -2659,6 +2683,8 @@ struct TsfnJsSide {
     /// functions as able to be destroyed nor does napi_ref_threadsafe_function
     /// prevent it from being destroyed.
     poll_ref: KeepAlive,
+    /// The context whose script created the function: its calls run in it.
+    context: bun_jsc::ContextId,
     /// Armed in the function's context until the JS thread lets go of the function (`finalize`,
     /// `env_teardown`): once the context has stopped, the function no longer keeps the loop
     /// alive, whoever asked it to. Addon threads can still call it and it is finalized as usual.
@@ -2732,7 +2758,7 @@ impl TsfnShared {
 
     /// Node's MaybeDelete. Drop the result after unlocking.
     fn take_if_orphaned(&mut self) -> Option<Arc<ThreadSafeFunction>> {
-        if self.closing == ClosingState::Finalized && self.thread_count <= 0 {
+        if self.closing == ClosingState::Finalized && self.thread_count == 0 {
             return self.threads_ref.take();
         }
         None
@@ -2868,15 +2894,13 @@ impl ThreadSafeFunction {
     }
 
     fn dequeue(&self, shared: &mut TsfnShared) -> Option<DispatchStep> {
-        let was_blocked = self.is_blocked(shared);
         let item = shared.queue.read_item()?;
 
         if shared.queue.readable_length() == 0 && shared.thread_count == 0 {
             shared.closing = ClosingState::Closing;
-            if self.max_queue_size > 0 {
-                self.blocking_condvar.signal();
-            }
-        } else if was_blocked && !self.is_blocked(shared) {
+        }
+        // Each free slot is for one waiter, also when the queue was not full.
+        if self.max_queue_size > 0 {
             self.blocking_condvar.signal();
         }
 
@@ -2895,14 +2919,14 @@ impl ThreadSafeFunction {
                 // env torn down; nothing to call into.
                 return Ok(());
             };
-            self.deliver(target, item)
+            self.deliver(js, target, item)
                 .or_else(|err| bun_jsc::task::report_error_or_terminate(target.env.to_js(), err))
         })
     }
 
     /// One queued call: a JS entry of its own, so what it leaves pending is
     /// the `Err`, for the caller's landing frame to fold.
-    fn deliver(&self, target: &TsfnTarget, item: AddonData) -> JsResult<()> {
+    fn deliver(&self, js_side: &TsfnJsSide, target: &TsfnTarget, item: AddonData) -> JsResult<()> {
         let env: &NapiEnv = &target.env;
         let global_object = env.to_js();
         let _dispatch = self.tracker.dispatch(global_object);
@@ -2922,7 +2946,7 @@ impl ThreadSafeFunction {
             Some(v) => napi_value::create(env, v),
             None => napi_value(0),
         };
-        env.complete_in_context(self.context, || {
+        env.complete_in_context(js_side.context, || {
             // SAFETY: the addon's callback, with its context and an item it queued.
             unsafe { call_js(env.as_mut_ptr(), js, self.ctx, item) }
         });
@@ -2966,7 +2990,7 @@ impl ThreadSafeFunction {
         if shared.is_closing() {
             // `env_teardown` sets `closing` under this same lock, so an env that
             // dies while we wait above lands here, never below.
-            if shared.thread_count <= 0 {
+            if shared.thread_count == 0 {
                 return NapiStatus::invalid_arg;
             }
             // Consumes this thread's reference, like Node's `Push`, so a thread
@@ -3072,7 +3096,7 @@ impl ThreadSafeFunction {
                 Some(target) if !was_closing => {
                     while let Some(item) = queued.read_item() {
                         // The env's cleanup hook is each delivery's landing frame.
-                        crate::dispatch::fold(self.deliver(target, item));
+                        crate::dispatch::fold(self.deliver(js, target, item));
                     }
                 }
                 _ => self.hand_back(queued),
@@ -3113,12 +3137,15 @@ impl ThreadSafeFunction {
         if shared.is_closing() {
             return NapiStatus::closing;
         }
-        shared.thread_count += 1;
+        let Some(thread_count) = shared.thread_count.checked_add(1) else {
+            return NapiStatus::generic_failure;
+        };
+        shared.thread_count = thread_count;
         NapiStatus::ok
     }
 
     fn release(&self, shared: &mut TsfnShared, abort: bool) -> NapiStatus {
-        if shared.thread_count <= 0 {
+        if shared.thread_count == 0 {
             return NapiStatus::invalid_arg;
         }
 
@@ -3176,6 +3203,9 @@ unsafe extern "C" fn napi_create_threadsafe_function(
     let result = get_out!(env, result_);
     let func = func_.get();
 
+    if initial_thread_count == 0 {
+        return env.invalid_arg();
+    }
     if call_js_cb.is_none()
         && (func.is_empty_or_undefined_or_null()
             || (!func.is_callable() && !func.is_async_context_frame()))
@@ -3196,7 +3226,7 @@ unsafe extern "C" fn napi_create_threadsafe_function(
     let function = ThreadSafeFunction::new(ThreadSafeFunction {
         shared: Guarded::new(TsfnShared {
             queue: TsfnQueue::init(),
-            thread_count: i64::try_from(initial_thread_count).expect("int cast"),
+            thread_count: initial_thread_count,
             closing: ClosingState::NotClosing,
             dispatch_ref: None,
             threads_ref: None,
@@ -3207,6 +3237,7 @@ unsafe extern "C" fn napi_create_threadsafe_function(
             vm,
             TsfnJsSide {
                 poll_ref: KeepAlive::init(),
+                context: vm.context_of_caller().id(),
                 abort_handle: bun_jsc::AbortHandle::for_owner::<TsfnJsSide>(),
                 target: Cell::new(None),
                 finalizer_fun: Cell::new(thread_finalize_cb),
@@ -3214,7 +3245,6 @@ unsafe extern "C" fn napi_create_threadsafe_function(
             },
         ),
         tracker: Debugger::AsyncTaskTracker::init(vm),
-        context: vm.context_of_caller().id(),
         max_queue_size,
         ctx: context,
         call_js: call_js_cb,
@@ -4733,21 +4763,15 @@ impl NapiFinalizerTask {
     }
 
     pub(crate) fn schedule(self: Box<Self>) {
-        // `bun_vm()` reads a thread-local that is null on a GC thread, so check the thread first.
-        if !VirtualMachine::is_loaded() {
-            // Off the JS thread (e.g. an external buffer finalized from a GC
-            // helper thread): post through the env's VM handle. If the VM is
-            // already torn down the finalizer can never run; free the task but
-            // not the env ref — the env's count is not atomic and the env goes
-            // with its VM — as the cleanup-hooks-already-ran case below does.
-            let handle = self.finalizer.env.vm_handle();
-            if let Posted::Refused(task) = handle.post::<Self>(self) {
-                let _ = core::mem::ManuallyDrop::new(task.finalizer.env);
+        // A thread of another VM has a VM too, so the env says whether this is its thread.
+        let vm = match VirtualMachine::get_or_null() {
+            Some(vm) if self.finalizer.env.is_on_js_thread() => vm,
+            // e.g. an external buffer finalized on the collector's thread.
+            _ => {
+                let _ = self.post();
+                return;
             }
-            return;
-        }
-
-        let vm: &VirtualMachine = self.finalizer.env.to_js().bun_vm();
+        };
 
         if vm.is_shutting_down() {
             if vm.has_run_cleanup_hooks() {
@@ -4766,14 +4790,23 @@ impl NapiFinalizerTask {
             let this = bun_core::heap::into_raw(self);
             // SAFETY: the hook owns the box from here.
             unsafe {
-                vm.rare_data().push_cleanup_hook(
-                    vm.global(),
-                    this.cast::<c_void>(),
-                    Self::run_as_cleanup_hook,
-                )
+                vm.rare_data()
+                    .push_cleanup_hook(this.cast::<c_void>(), Self::run_as_cleanup_hook)
             };
         } else {
             vm.event_loop().enqueue_task(Task::from_boxed(self));
+        }
+    }
+
+    /// Off the env's thread, or on it once it has no VM. `false` if the env's VM has closed: the finalizer never runs, and the task's reference to the env is never dropped, because its count is not atomic.
+    fn post(self: Box<Self>) -> bool {
+        let handle = self.finalizer.env.vm_handle();
+        match handle.post::<Self>(self) {
+            Posted::Queued => true,
+            Posted::Refused(task) => {
+                let _ = core::mem::ManuallyDrop::new(task.finalizer.env);
+                false
+            }
         }
     }
 

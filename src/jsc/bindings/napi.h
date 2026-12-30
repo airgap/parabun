@@ -23,6 +23,7 @@
 #include <wtf/ListHashSet.h>
 #include <wtf/Lock.h>
 #include <wtf/SetForScope.h>
+#include <wtf/Threading.h>
 
 #include <optional>
 #include <unordered_set>
@@ -33,7 +34,7 @@ extern "C" void Bun__napi_register_cleanup_zig(napi_env env);
 extern "C" void Bun__napi_threadsafe_function_env_teardown(napi_env env, void* tsfn);
 extern "C" void Bun__napi_run_finalizers_after_teardown_wait(napi_env env);
 extern "C" void Bun__napi_suppress_crash_on_abort_if_desired();
-extern "C" void Bun__crashHandler(const char* message, size_t message_len);
+extern "C" void Bun__crashHandler(FfiSlice<char> message);
 
 namespace Zig {
 class NapiRef;
@@ -156,10 +157,10 @@ struct napi_async_cleanup_hook_handle__ {
     }
 };
 
-#define NAPI_ABORT(message)                                    \
-    do {                                                       \
-        Bun__napi_suppress_crash_on_abort_if_desired();        \
-        Bun__crashHandler(message "", sizeof(message "") - 1); \
+#define NAPI_ABORT(message)                                        \
+    do {                                                           \
+        Bun__napi_suppress_crash_on_abort_if_desired();            \
+        Bun__crashHandler({ message "", sizeof(message "") - 1 }); \
     } while (0)
 
 #define NAPI_RELEASE_ASSERT(assertion, ...)                                                                         \
@@ -177,7 +178,8 @@ struct NapiEnv : public WTF::RefCounted<NapiEnv> {
 
 public:
     NapiEnv(Zig::GlobalObject* globalObject, const napi_module& napiModule)
-        : m_globalObject(globalObject)
+        : charactersOfAddons(WebCore::clientData(JSC::getVM(globalObject))->charactersOfAddons)
+        , m_globalObject(globalObject)
         , m_napiModule(napiModule)
         , m_vm(JSC::getVM(globalObject))
         , m_vmHandle(*WebCore::clientData(JSC::getVM(globalObject))->vmHandle)
@@ -194,6 +196,12 @@ public:
     // (a finalizer fired off the JS thread) posts work to the VM. Lives as long
     // as the env, which can outlive the JSC VM's client data.
     const ::BunVmHandleRef* vmHandle() const { return m_vmHandle.ptr(); }
+
+    // Reads nothing of the VM: any thread that holds an env ref can ask, also once the VM has gone.
+    bool isOnJSThread() const { return &WTF::Thread::currentSingleton() == m_jsThread.ptr(); }
+
+    // Only the JS thread reads and writes it.
+    const Box<HashCountedSet<const void*>> charactersOfAddons;
 
     void cleanup()
     {
@@ -447,14 +455,25 @@ public:
         }
     }
 
+    // An addon's finalizer only ever runs on the JS thread, and no other thread reads the VM to get it there.
     void doFinalizer(napi_finalize finalize_cb, void* data, void* finalize_hint)
     {
+        if (isOnJSThread()) [[likely]] {
+            doFinalizerOnJSThread(finalize_cb, data, finalize_hint);
+            return;
+        }
+        // The collector's thread, in a collection's end phase: the JS thread is stopped, so the env's count, which is not atomic, can be taken.
+        Bun__napi_enqueue_finalizer(this, finalize_cb, data, finalize_hint);
+    }
+
+    void doFinalizerOnJSThread(napi_finalize finalize_cb, void* data, void* finalize_hint)
+    {
+        ASSERT(isOnJSThread());
         if (!finalize_cb) {
             return;
         }
 
-        // A collection's end phase can run on the collector thread; an addon's finalizer only ever runs on the JS thread.
-        if (inGC() && (mustDeferFinalizers() || WTF::Thread::mayBeGCThread())) {
+        if (inGC() && mustDeferFinalizers()) {
             Bun__napi_enqueue_finalizer(this, finalize_cb, data, finalize_hint);
         } else {
             finalize_cb(this, data, finalize_hint);
@@ -663,6 +682,8 @@ public:
 private:
     JSC::VM& m_vm;
     const Ref<const ::BunVmHandleRef> m_vmHandle;
+    // The thread that made this env: the JS thread of m_vm. Held so that no later thread gets its address.
+    const Ref<WTF::Thread> m_jsThread { WTF::Thread::currentSingleton() };
     Napi::HookSet m_cleanupHooks;
     JSC::Strong<JSC::Unknown> m_pendingException;
     size_t m_cleanupHookCounter = 0;

@@ -68,7 +68,7 @@ enum CfgVal<'a> {
     Ident(&'a [u8]),
 }
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     // ── small expr builders ─────────────────────────────────────────────────
 
     fn sx_str(&mut self, s: &'a [u8], loc: js_ast::Loc) -> Expr {
@@ -146,7 +146,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let ref_str: &'a [u8] = bun_alloc::arena_format!(
             in self.arena,
             "#{}",
-            std::str::from_utf8(name.slice()).unwrap_or("")
+            std::str::from_utf8(name).unwrap_or("")
         )
         .into_bump_str()
         .as_bytes();
@@ -380,7 +380,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     ) -> SResult<Stmt> {
         let name = p.lexer.identifier;
         let name_loc = p.lexer.loc();
-        let name_ref = p.declare_symbol(symbol::Kind::Constant, name_loc, name)?;
+        let name_ref = p.declare_symbol(symbol::Kind::Constant, name_loc, name);
         p.lexer.next()?;
 
         // `schema NAME from <expr>` / `schema NAME = <expr>` — register the
@@ -626,9 +626,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let body_loc = js_ast::Loc {
             start: args_loc.start + 1,
         };
-        p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, args_loc)?;
-        let v_ref = p.declare_symbol(symbol::Kind::Hoisted, args_loc, b"v")?;
-        p.push_scope_for_parse_pass(scope::Kind::FunctionBody, body_loc)?;
+        p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, args_loc);
+        let v_ref = p.declare_symbol(symbol::Kind::Hoisted, args_loc, b"v");
+        p.push_scope_for_parse_pass(scope::Kind::FunctionBody, body_loc);
 
         let mut stmts: std::vec::Vec<Stmt> = std::vec::Vec::new();
 
@@ -812,7 +812,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let fn_name: &'a [u8] = bun_alloc::arena_format!(in p.arena, "__pa_{}", std::str::from_utf8(name).unwrap_or(""))
             .into_bump_str()
             .as_bytes();
-        let fn_ref = p.declare_symbol(symbol::Kind::Constant, name_loc, fn_name)?;
+        let fn_ref = p.declare_symbol(symbol::Kind::Constant, name_loc, fn_name);
         let parse_ident = p.new_expr(E::Identifier::init(fn_ref), body_loc);
         let validate_ident = p.new_expr(E::Identifier::init(fn_ref), body_loc);
 
@@ -1134,9 +1134,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         );
 
         // .some((x) => <inner-mismatch>(x)) — needs its own arrow scopes.
-        p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, inner_args_loc)?;
-        let x_ref = p.declare_symbol(symbol::Kind::Hoisted, inner_args_loc, b"x")?;
-        p.push_scope_for_parse_pass(scope::Kind::FunctionBody, inner_body_loc)?;
+        p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, inner_args_loc);
+        let x_ref = p.declare_symbol(symbol::Kind::Hoisted, inner_args_loc, b"x");
+        p.push_scope_for_parse_pass(scope::Kind::FunctionBody, inner_body_loc);
         let x_expr = p.new_expr(E::Identifier::init(x_ref), inner_args_loc);
         let inner_mismatch = Self::build_type_mismatch_test(p, x_expr, inner_type, inner_args_loc)?;
         p.pop_scope();

@@ -120,6 +120,7 @@ export const libwebp: Dependency = {
     kind: "github-archive",
     repo: "webmproject/libwebp",
     commit: LIBWEBP_COMMIT,
+    sha256: "e132c8f473def045f3893d7cbc58d0c05a6258a05dfcb3aec2de3e92d9c7efb8",
   }),
 
   build: cfg => ({

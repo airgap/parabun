@@ -47,7 +47,6 @@ fn request_for(options: &AotOptions, thread_count: NonZeroUsize) -> EngineReques
     EngineRequest {
         options,
         identity: IDENTITY,
-        image_form: None,
         thread_count,
         lists_inlined_strings: false,
     }
@@ -295,22 +294,6 @@ fn engine_defaults_are_preserved() {
 }
 
 #[test]
-fn image_form_of_the_target_replaces_the_default() {
-    let options = AotOptions::default();
-    let mut request = request_for(&options, THREAD_COUNT);
-    let mut record: CompileOptions = zeroed();
-    record.target.image_form = ImageForm::PositionIndependent;
-    fill_record(&mut record, &request);
-    assert_eq!(record.target.image_form, ImageForm::PositionIndependent);
-    request.image_form = Some(TargetImageForm::Absolute);
-    fill_record(&mut record, &request);
-    assert_eq!(record.target.image_form, ImageForm::Absolute);
-    request.image_form = Some(TargetImageForm::PositionIndependent);
-    fill_record(&mut record, &request);
-    assert_eq!(record.target.image_form, ImageForm::PositionIndependent);
-}
-
-#[test]
 fn heap_size_replaces_default_reference_width() {
     let huge_heap = AotOptions {
         heap: HeapSize::Huge,
@@ -503,27 +486,20 @@ fn sections_are_read_as_typed_elements() {
 #[test]
 fn callbacks_return_function_source() {
     let types = bun_sema::erasure::PackedTypeRanges::default();
-    let mut texts = SourceTexts::new(vec![
+    let texts = SourceTexts::new(vec![
         Some(ModuleSource::new(b"/p/a.js", TEXT).with_function_source(Some(types))),
         None,
         Some(ModuleSource::new(b"/p/b.js", TEXT)),
     ]);
-    let mut owner = ProgramOwner {
-        program: None,
-        frees_on_pool_thread: false,
-        texts: &mut texts,
-    };
-    let owner = (&raw mut owner).cast::<c_void>();
-    // SAFETY: `owner` is a `ProgramOwner` that outlives the calls, and nothing changes its `texts`.
-    let sizes = [0, 1, 2, 3].map(|module| unsafe { function_source_size(owner, module) });
+    let sizes = [0, 1, 2, 3].map(|module| function_source_size(&texts, module));
     assert_eq!(sizes, [TEXT.len(), 0, 0, 0]);
     let mut destination = [0u8; TEXT.len()];
     for module in [1, 2, 3] {
-        // SAFETY: as above, and the function source of the module is empty.
-        unsafe { copy_function_source(owner, module, destination.as_mut_ptr()) };
+        // SAFETY: the function source of the module is empty.
+        unsafe { copy_function_source(&texts, module, destination.as_mut_ptr()) };
         assert_eq!(destination, [0; TEXT.len()]);
     }
-    // SAFETY: as above, and `destination` has room for the size that was returned.
-    unsafe { copy_function_source(owner, 0, destination.as_mut_ptr()) };
+    // SAFETY: `destination` has room for the size that was returned.
+    unsafe { copy_function_source(&texts, 0, destination.as_mut_ptr()) };
     assert_eq!(destination, TEXT);
 }

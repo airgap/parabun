@@ -187,7 +187,7 @@ bool JSBarOwner::isReachableFromOpaqueRoots(Handle<Unknown> h, void* ctx,
 }
 ```
 
-For DOM wrappers the owner is `JSDOMWrapperOwner<JSBar>` (`src/jsc/bindings/JSDOMWrapperCache.h`), which keeps an `ActiveDOMObject` with pending activity alive and then asks `JSBar::isReachableFromOpaqueRoots(visitor, reason)`.
+For DOM wrappers the owner is `JSDOMWrapperOwner<JSBar>` (`src/jsc/bindings/JSDOMWrapperCache.h`), which asks `JSBar::isReachableFromOpaqueRoots(visitor, reason)`.
 
 The opaque-root set is just a `HashSet<void*>` rebuilt each cycle. It's how DOM trees stay alive as a unit.
 
@@ -291,7 +291,7 @@ void JSFoo::analyzeHeap(JSCell* cell, HeapAnalyzer& analyzer) {
     analyzer.setWrappedObjectForCell(cell, &thisObject->wrapped());
     analyzer.setLabelForCell(cell, thisObject->wrapped().url().string());
     if (auto* child = thisObject->m_callback.get())
-        analyzer.analyzePropertyNameEdge(cell, child, vm.propertyNames->callback.impl());
+        analyzer.analyzePropertyNameEdge(cell, child, JSC::Identifiers::callbackAtom().impl());
 }
 ```
 

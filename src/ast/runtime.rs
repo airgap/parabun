@@ -45,47 +45,7 @@ impl ReplaceableExport {
     }
 }
 
-/// Newtype (not a bare alias) so we can hang `get_ptr` (which borrows
-/// immutably) and expose a `.entries` accessor that satisfies the
-/// `replace_exports.entries.len` shape used by `visitStmt`.
-#[derive(Default)]
-pub struct ReplaceableExportMap {
-    /// Backing map. Named `entries` so `replace_exports.entries.len()`
-    /// resolves (`StringArrayHashMap` derefs to `ArrayHashMap`, which has
-    /// `.len()`).
-    pub entries: StringArrayHashMap<ReplaceableExport>,
-}
-
-impl core::ops::Deref for ReplaceableExportMap {
-    type Target = StringArrayHashMap<ReplaceableExport>;
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.entries
-    }
-}
-impl core::ops::DerefMut for ReplaceableExportMap {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.entries
-    }
-}
-
-impl ReplaceableExportMap {
-    #[inline]
-    pub fn count(&self) -> usize {
-        self.entries.count()
-    }
-    /// Immutable lookup (`&V`); `get_ptr_mut` is the `&mut V` form. Call
-    /// sites in the visitor only read through it.
-    #[inline]
-    pub fn get_ptr(&self, key: &[u8]) -> Option<&ReplaceableExport> {
-        self.entries.get(key)
-    }
-    #[inline]
-    pub fn contains(&self, key: &[u8]) -> bool {
-        self.entries.contains(key)
-    }
-}
+pub type ReplaceableExportMap = StringArrayHashMap<ReplaceableExport>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReactCompilerMode {
@@ -103,6 +63,22 @@ impl ReactCompilerMode {
     #[inline]
     pub fn is_ssr(self) -> bool {
         matches!(self, Self::Ssr)
+    }
+}
+
+/// What a file is to `bun test`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TestRunRole {
+    None,
+    Import,
+    /// A test file or a preload.
+    EntryPoint,
+}
+
+impl TestRunRole {
+    #[inline]
+    pub fn injects_globals(self) -> bool {
+        !matches!(self, Self::None)
     }
 }
 
@@ -191,10 +167,11 @@ pub struct Imports {
     pub __paraSchemaIngest: Ref,
     pub __paraSchemaRegister: Ref,
     pub __paraTsSchema: Ref,
+    pub(crate) __importSource: Ref,
 }
 
 impl Imports {
-    pub const ALL: [&'static [u8]; 39] = [
+    pub const ALL: [&'static [u8]; 40] = [
         b"__name",
         b"__require",
         b"__export",
@@ -234,12 +211,13 @@ impl Imports {
         b"__paraSchemaIngest",
         b"__paraSchemaRegister",
         b"__paraTsSchema",
+        b"__importSource",
     ];
 
     /// Rust stable cannot sort in `const`; precomputed here and verified by
     /// the test in `tests` below.
     #[cfg(test)]
-    const ALL_SORTED: [&'static [u8]; 39] = [
+    const ALL_SORTED: [&'static [u8]; 40] = [
         b"$$typeof",
         b"__EARLY_RETURN_SENTINEL",
         b"__MEMO_CACHE_SENTINEL",
@@ -250,6 +228,7 @@ impl Imports {
         b"__export",
         b"__exportDefault",
         b"__exportValue",
+        b"__importSource",
         b"__jsonParse",
         b"__legacyDecorateClassTS",
         b"__legacyDecorateParamTS",
@@ -283,46 +262,47 @@ impl Imports {
 
     /// When generating the list of runtime imports, we sort it for determinism.
     /// This is a lookup table so we don't need to resort the strings each time
-    pub const ALL_SORTED_INDEX: [usize; 39] = [
-        15, // __name
-        36, // __require
-        7,  // __export
-        35, // __reExport
-        9,  // __exportValue
-        8,  // __exportDefault
-        14, // __merge
-        11, // __legacyDecorateClassTS
-        12, // __legacyDecorateParamTS
-        13, // __legacyMetadataTS
-        33, // __publicField
-        29, // __privateIn
-        28, // __privateGet
-        27, // __privateAdd
-        31, // __privateSet
-        30, // __privateMethod
-        6,  // __decoratorStart
-        5,  // __decoratorMetadata
-        37, // __runInitializers
-        4,  // __decorateElement
-        0,  // $$typeof
-        38, // __using
-        3,  // __callDispose
-        10, // __jsonParse
-        32, // __promiseAll
-        2,  // __MEMO_CACHE_SENTINEL
-        1,  // __EARLY_RETURN_SENTINEL
-        34, // __rawTemplate
-        24, // __parabunMemo
-        25, // __parabunRange
-        26, // __parabunRangeInclusive
-        17, // __paraFromSchema
-        16, // __paraDec
-        22, // __parabunAsyncDefer0
-        23, // __parabunDefer0
-        18, // __paraSchemaDecl
-        19, // __paraSchemaIngest
-        20, // __paraSchemaRegister
-        21, // __paraTsSchema
+    pub const ALL_SORTED_INDEX: [usize; 40] = [
+        16, // __name
+        37, // __require
+        7, // __export
+        36, // __reExport
+        9, // __exportValue
+        8, // __exportDefault
+        15, // __merge
+        12, // __legacyDecorateClassTS
+        13, // __legacyDecorateParamTS
+        14, // __legacyMetadataTS
+        34, // __publicField
+        30, // __privateIn
+        29, // __privateGet
+        28, // __privateAdd
+        32, // __privateSet
+        31, // __privateMethod
+        6, // __decoratorStart
+        5, // __decoratorMetadata
+        38, // __runInitializers
+        4, // __decorateElement
+        0, // $$typeof
+        39, // __using
+        3, // __callDispose
+        11, // __jsonParse
+        33, // __promiseAll
+        2, // __MEMO_CACHE_SENTINEL
+        1, // __EARLY_RETURN_SENTINEL
+        35, // __rawTemplate
+        25, // __parabunMemo
+        26, // __parabunRange
+        27, // __parabunRangeInclusive
+        18, // __paraFromSchema
+        17, // __paraDec
+        23, // __parabunAsyncDefer0
+        24, // __parabunDefer0
+        19, // __paraSchemaDecl
+        20, // __paraSchemaIngest
+        21, // __paraSchemaRegister
+        22, // __paraTsSchema
+        10, // __importSource
     ];
 
     pub const NAME: &'static [u8] = b"bun:wrap";
@@ -370,6 +350,7 @@ impl Imports {
             36 => self.__paraSchemaIngest,
             37 => self.__paraSchemaRegister,
             38 => self.__paraTsSchema,
+            39 => self.__importSource,
             _ => return None,
         };
         r.to_nullable()
@@ -417,6 +398,7 @@ impl Imports {
             36 => Some(&mut self.__paraSchemaIngest),
             37 => Some(&mut self.__paraSchemaRegister),
             38 => Some(&mut self.__paraTsSchema),
+            39 => Some(&mut self.__importSource),
             _ => None,
         }
     }

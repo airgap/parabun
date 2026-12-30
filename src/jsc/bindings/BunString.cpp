@@ -1,6 +1,7 @@
 
 
 #include "BunString.h"
+#include "ConvertUTF8.h"
 #include "helpers.h"
 #include "root.h"
 #include "headers-handwritten.h"
@@ -14,8 +15,6 @@
 #include "JavaScriptCore/PutPropertySlot.h"
 
 #include "wtf/SIMDUTF.h"
-#include "JSDOMURL.h"
-#include "DOMURL.h"
 #include "ZigGlobalObject.h"
 #include "IDLTypes.h"
 #include "MimallocWTFMalloc.h"
@@ -26,12 +25,10 @@
 #include <JavaScriptCore/JSONObject.h>
 #include <wtf/text/AtomString.h>
 #include <wtf/text/WTFString.h>
+#include <wtf/unicode/UTF8Conversion.h>
 
 #include "JSDOMWrapperCache.h"
-#include "JSDOMAttribute.h"
 #include "JSDOMBinding.h"
-#include "JSDOMConstructor.h"
-#include "JSDOMConvertAny.h"
 #include "JSDOMConvertBase.h"
 #include "JSDOMConvertBoolean.h"
 #include "JSDOMConvertInterface.h"
@@ -49,11 +46,11 @@
 using namespace JSC;
 extern "C" BunString BunString__fromBytes(const char* bytes, size_t length);
 
-// Cold path for the Rust-side inlined `deref()`: caller has already brought
-// the refcount to zero via `fetch_sub`, so this is destroy-only.
-extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__WTFStringImpl__destroy(WTF::StringImpl* impl)
+// For the Rust-side inlined `deref()`, which has found the last reference or a count that another thread has just written.
+// Not StringImpl::deref(): a compare-exchange right after a failed one mostly succeeds, and the contention would go unseen.
+extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__WTFStringImpl__derefSlowCase(WTF::StringImpl* impl)
 {
-    WTF::StringImpl::destroy(impl);
+    WTF::StringImpl::derefSlowCase(impl);
 }
 
 extern "C" [[ZIG_EXPORT(nothrow)]] bool BunString__fromJS(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encodedValue, [[ZIG_NONNULL]] BunString* bunString)
@@ -82,6 +79,48 @@ extern "C" [[ZIG_EXPORT(nothrow)]] BunString BunString__tryCreateAtom(const char
     return { BunStringTag::Dead, {} };
 }
 
+template<typename CharacterType>
+static WTF::String tryCopyToString(std::span<const CharacterType> characters)
+{
+    std::span<CharacterType> copy;
+    auto impl = WTF::StringImpl::tryCreateUninitialized(characters.size(), copy);
+    if (!impl) [[unlikely]]
+        return {};
+    memcpySpan(copy, characters);
+    return WTF::String(WTF::move(impl));
+}
+
+// Unlike String::fromUTF8ReplacingInvalidSequences, this reads each sequence once and returns null if an allocation fails.
+static NEVER_INLINE WTF::String convertInvalidUTF8ToString(std::span<const unsigned char> bytes)
+{
+    WTF::Vector<char16_t, 1024> units;
+    if (!units.tryGrow(bytes.size())) [[unlikely]]
+        return {};
+    return tryCopyToString<char16_t>(WTF::Unicode::convertReplacingInvalidSequences(byteCast<char8_t>(bytes), units.mutableSpan()).buffer);
+}
+
+static WTF::String convertNonASCIIUTF8ToString(std::span<const unsigned char> bytes)
+{
+    {
+        std::span<char16_t> units;
+        auto impl = WTF::StringImpl::tryCreateUninitialized(simdutf::utf16_length_from_utf8(bytes), units);
+        if (!impl) [[unlikely]]
+            return {};
+        if (Bun::convertUTF8Exactly(bytes, units)) [[likely]]
+            return WTF::String(WTF::move(impl));
+    }
+    return convertInvalidUTF8ToString(bytes);
+}
+
+WTF::String Zig::convertUTF8ToString(std::span<const unsigned char> bytes)
+{
+    if (bytes.empty())
+        return bytes.data() ? WTF::emptyString() : WTF::String();
+    if (simdutf::validate_ascii(bytes))
+        return tryCopyToString(byteCast<Latin1Character>(bytes));
+    return convertNonASCIIUTF8ToString(bytes);
+}
+
 extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue BunString__createUTF8ForJS(JSC::JSGlobalObject* globalObject, [[ZIG_NONNULL]] const char* ptr, size_t length)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -101,21 +140,16 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue BunString__createUT
             return {};
         }
         memcpy(characters.data(), ptr, length);
-        return JSValue::encode(jsString(vm, WTF::String(impl.releaseNonNull())));
+        return JSValue::encode(jsString(vm, impl.releaseNonNull()));
     }
 
-    std::span bytes { reinterpret_cast<const unsigned char*>(ptr), length };
-    // convertUTF8ToString crashes if the allocation fails, so only use it for small or invalid input.
-    constexpr size_t minFallibleLength = 64 * 1024;
-    auto str = length >= minFallibleLength && simdutf::validate_utf8(ptr, length)
-        ? Zig::tryConvertValidUTF8ToString(bytes)
-        : Zig::convertUTF8ToString(bytes);
+    auto str = convertNonASCIIUTF8ToString({ reinterpret_cast<const unsigned char*>(ptr), length });
     if (str.isNull()) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
         return {};
     }
     scope.assertNoException();
-    return JSValue::encode(jsString(vm, WTF::move(str)));
+    return JSValue::encode(jsString(vm, str.releaseImpl()));
 }
 
 namespace Bun {
@@ -156,7 +190,7 @@ JSC::JSValue BunString::transferToJS(JSC::JSGlobalObject* globalObject) &&
         ASSERT((this->impl.wtf->isStatic() || this->impl.wtf->refCount() > 0) && !this->impl.wtf->isEmpty());
         auto str = WTF::String(adoptRef(*this->impl.wtf));
         *this = { .tag = BunStringTag::Dead };
-        return jsString(vm, WTF::move(str));
+        return jsString(vm, str.releaseImpl());
     }
 
     // EncodedSlice / StaticEncodedSlice: copies (the bytes are borrowed).
@@ -164,7 +198,7 @@ JSC::JSValue BunString::transferToJS(JSC::JSGlobalObject* globalObject) &&
         Bun::assertStaticStringIsNotCommon(this->impl.encoded);
     WTF::String str = this->toWTFString();
     *this = { .tag = BunStringTag::Dead };
-    return jsString(vm, WTF::move(str));
+    return jsString(vm, str.releaseImpl());
 }
 
 extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue BunString__transferToJS([[ZIG_NONNULL]] BunString* bunString, JSC::JSGlobalObject* globalObject)
@@ -203,7 +237,7 @@ extern "C" JSC::EncodedJSValue BunString__toErrorInstance(const BunString* str, 
         break;
     }
     // Not JSC::createError(): it asserts the message is not empty, and `new Error("")` is valid.
-    JSC::JSObject* result = JSC::ErrorInstance::create(globalObject->vm(), globalObject->errorStructure(type), message, JSValue(), nullptr, JSC::TypeNothing, type, true);
+    JSC::JSObject* result = JSC::ErrorInstance::create(globalObject->vm(), globalObject->errorStructure(type), message.impl(), JSValue(), nullptr, JSC::TypeNothing, type, true);
     JSC::EnsureStillAliveScope ensureAlive(result);
     return JSValue::encode(result);
 }
@@ -240,14 +274,14 @@ JSC::JSString* toJS(JSC::JSGlobalObject* globalObject, BunString bunString)
         ASSERT(bunString.impl.wtf->hasAtLeastOneRef() && !bunString.impl.wtf->isEmpty());
 #endif
 
-        return JSC::jsString(globalObject->vm(), String(bunString.impl.wtf));
+        return JSC::jsString(globalObject->vm(), bunString.impl.wtf);
     }
 
     if (bunString.tag == BunStringTag::StaticEncodedSlice) {
         assertStaticStringIsNotCommon(bunString.impl.encoded);
         if (auto* name = nameOfProgram(globalObject->vm(), bunString.impl.encoded))
-            return JSC::jsString(globalObject->vm(), String(*name));
-        return JSC::jsString(globalObject->vm(), Zig::toStringStatic(bunString.impl.encoded));
+            return JSC::jsString(globalObject->vm(), name);
+        return JSC::jsString(globalObject->vm(), Zig::toStringStatic(bunString.impl.encoded).impl());
     }
 
     if (bunString.tag == BunStringTag::EncodedSlice) {
@@ -257,24 +291,36 @@ JSC::JSString* toJS(JSC::JSGlobalObject* globalObject, BunString bunString)
     UNREACHABLE();
 }
 
-JSC::Identifier toIdentifier(JSC::VM& vm, const BunString& bunString)
+JSC::Identifier toIdentifier(JSC::VM& vm, const BunString& bunString, NameIs guess)
 {
     ASSERT(!bunString.isDead());
     if (bunString.isEmpty()) {
-        return vm.propertyNames->emptyIdentifier;
+        return JSC::Identifiers::emptyIdentifier();
     }
     if (bunString.tag == BunStringTag::StaticEncodedSlice) {
         if (auto* name = nameOfProgram(vm, bunString.impl.encoded))
             return JSC::Identifier::fromUid(vm, name);
+        if (auto name = Zig::cacheableName(bunString.impl.encoded))
+            return toIdentifier(vm, *name, guess);
         return JSC::Identifier::fromString(vm, Zig::toStringStatic(bunString.impl.encoded));
     }
+    // The guess is about characters that Rust lends. A string of its own asks no cache: it is the atom already, or the table makes the atom from it.
+    if (bunString.tag == BunStringTag::EncodedSlice) {
+        if (auto name = Zig::cacheableName(bunString.impl.encoded))
+            return toIdentifier(vm, *name, guess);
+    }
     return JSC::Identifier::fromString(vm, bunString.toWTFString());
+}
+
+JSC::Identifier toIdentifier(JSC::VM& vm, const BunString& bunString)
+{
+    return toIdentifier(vm, bunString, NameIs::Common);
 }
 
 extern "C" [[ZIG_EXPORT(nothrow)]] BunString BunString__threadIsolatedCopy(const BunString* str)
 {
     if (str->tag == BunStringTag::WTFStringImpl)
-        return { BunStringTag::WTFStringImpl, { .wtf = &str->impl.wtf->isolatedCopy().leakRef() } };
+        return { BunStringTag::WTFStringImpl, { .wtf = &copyCharacters(*str->impl.wtf).leakRef() } };
     return *str;
 }
 
@@ -288,7 +334,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] void BunString__makeThreadShareable(BunString
 
 OwnedString toStringRef(JSC::JSGlobalObject* globalObject, JSValue value)
 {
-    auto str = value.toWTFString(globalObject);
+    WTF::String str = value.toWTFString(globalObject);
     if (str.isNull()) [[unlikely]] {
         return {};
     }
@@ -334,47 +380,35 @@ BunString toStringView(StringView view)
     };
 }
 
-// We don't want to ban atomiziation for tiny strings that are potentially going
-// to appear as properties/identifiers in JS. So we should only do this for long
-// strings that are unlikely to ever be atomized.
-static constexpr unsigned int kMinCrossThreadShareableLength = 256;
-
-// An isolated copy still gets handed to (possibly several) receiving threads —
-// BroadcastChannel fans a single SerializedScriptValue out to N contexts, each
-// of which deserializes the same stored string — so the copy needs the same
-// pre-hash + never-atomize treatment as a directly-shared original. Otherwise
-// a receiver atomizes it into its own thread's table, or writes the flags word, which StringImpl::setMutableFlags() stores atomically only above one reference. Static strings are immortal, pre-hashed and safe to share as-is.
-Ref<WTF::StringImpl> threadShareableCopy(const WTF::StringImpl& impl)
+Ref<WTF::StringImpl> copyCharacters(const WTF::StringImpl& impl)
 {
-    Ref<WTF::StringImpl> copy = impl.isolatedCopy();
-    if (!copy->isStatic()) {
-        copy->hash();
-        copy->setNeverAtomize();
-    }
-    return copy;
+    return impl.is8Bit() ? WTF::StringImpl::create(impl.span8()) : WTF::StringImpl::create(impl.span16());
+}
+
+WTF::String copyCharacters(const WTF::String& string)
+{
+    return string.isNull() ? WTF::String() : WTF::String(copyCharacters(*string.impl()));
+}
+
+template<typename CharacterType>
+static RefPtr<WTF::StringImpl> tryCopyCharacters(std::span<const uint8_t> bytes)
+{
+    std::span<CharacterType> characters;
+    auto impl = WTF::StringImpl::tryCreateUninitialized(bytes.size() / sizeof(CharacterType), characters);
+    memcpySpan(asWritableBytes(characters), bytes.first(characters.size_bytes()));
+    return impl;
+}
+
+RefPtr<WTF::StringImpl> tryCopyCharacters(std::span<const uint8_t> bytes, bool is8Bit)
+{
+    return is8Bit ? tryCopyCharacters<Latin1Character>(bytes) : tryCopyCharacters<char16_t>(bytes);
 }
 
 Ref<WTF::StringImpl> makeThreadShareable(WTF::StringImpl& impl)
 {
     if (impl.isAtom() || impl.isSymbol() || impl.isSubString())
-        return threadShareableCopy(impl);
-    if (!impl.isStatic()) {
-        impl.hash();
-        // Already set means other threads may hold this impl, and there is nothing to write.
-        if (impl.canBecomeAtom())
-            impl.setNeverAtomize();
-    }
+        return copyCharacters(impl);
     return impl;
-}
-
-WTF::String toCrossThreadShareable(const WTF::String& string)
-{
-    auto* impl = string.impl();
-    if (!impl)
-        return string;
-    if (impl->length() < kMinCrossThreadShareableLength)
-        return threadShareableCopy(*impl);
-    return makeThreadShareable(*impl);
 }
 
 std::optional<UTF8View> UTF8View::tryCreate(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, WTF::StringView view)
@@ -434,19 +468,10 @@ extern "C" [[ZIG_EXPORT(nothrow)]] BunString BunString__fromLatin1Unitialized(si
 extern "C" BunString BunString__fromUTF8(const char* bytes, size_t length)
 {
     ASSERT(length > 0);
-    if (simdutf::validate_utf8(bytes, length)) {
-        size_t u16Length = simdutf::utf16_length_from_utf8(bytes, length);
-        std::span<char16_t> ptr;
-        auto impl = WTF::StringImpl::tryCreateUninitialized(u16Length, ptr);
-        if (!impl) [[unlikely]] {
-            return uninitializedStringFailure<char16_t>(u16Length);
-        }
-        RELEASE_ASSERT(simdutf::convert_utf8_to_utf16(bytes, length, ptr.data()) == u16Length);
-        return { BunStringTag::WTFStringImpl, { .wtf = impl.leakRef() } };
-    }
-
-    auto str = Zig::convertUTF8ToString(std::span { reinterpret_cast<const unsigned char*>(bytes), length });
+    auto str = convertNonASCIIUTF8ToString({ reinterpret_cast<const unsigned char*>(bytes), length });
     if (str.isNull()) [[unlikely]] {
+        if (simdutf::validate_utf8(bytes, length))
+            return uninitializedStringFailure<char16_t>(simdutf::utf16_length_from_utf8(bytes, length));
         return { .tag = BunStringTag::Dead };
     }
     auto impl = str.releaseImpl();
@@ -524,14 +549,12 @@ extern "C" BunString BunString__createStaticExternal(const char* bytes, size_t l
 extern "C" BunString BunString__createStaticExternalLatin1WithHash(const char* bytes, size_t length, unsigned hash)
 {
     Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::createStatic({ reinterpret_cast<const Latin1Character*>(bytes), length }, hash);
-    impl->setNeverAtomize();
     return { BunStringTag::WTFStringImpl, { .wtf = &impl.leakRef() } };
 }
 
 extern "C" BunString BunString__createStaticExternalUTF16WithHash(const char16_t* units, size_t length, unsigned hash)
 {
     Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::createStatic({ units, length }, hash);
-    impl->setNeverAtomize();
     return { BunStringTag::WTFStringImpl, { .wtf = &impl.leakRef() } };
 }
 
@@ -597,39 +620,23 @@ extern "C" size_t URL__originLength(const char* latin1_slice, size_t len)
     WTF::String string = WTF::StringView(latin1_slice, len, true).toString();
     if (!string)
         return 0;
-    WTF::URL url(string);
+    WTF::URL url(string.impl());
     if (!url.isValid())
         return 0;
     return url.pathStart();
-}
-
-extern "C" JSC::EncodedJSValue BunString__toJSDOMURL(JSC::JSGlobalObject* lexicalGlobalObject, const BunString* bunString)
-{
-    auto& globalObject = *uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
-    auto& vm = globalObject.vm();
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
-
-    auto str = bunString->toWTFString(BunString::ZeroCopy);
-
-    auto object = WebCore::DOMURL::create(str, String());
-    auto jsValue = WebCore::toJSNewlyCreated<WebCore::IDLInterface<WebCore::DOMURL>>(*lexicalGlobalObject, globalObject, throwScope, WTF::move(object));
-    RETURN_IF_EXCEPTION(throwScope, {});
-    auto* jsDOMURL = uncheckedDowncast<WebCore::JSDOMURL>(jsValue.asCell());
-    vm.heap.reportExtraMemoryAllocated(jsDOMURL, jsDOMURL->wrapped().memoryCostForGC());
-    RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(jsValue));
 }
 
 extern "C" BunString URL__getHrefFromJS(EncodedJSValue encodedValue, JSC::JSGlobalObject* globalObject)
 {
     auto throwScope = DECLARE_THROW_SCOPE(globalObject->vm());
     JSC::JSValue value = JSC::JSValue::decode(encodedValue);
-    auto str = value.toWTFString(globalObject);
+    WTF::String str = value.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(throwScope, { BunStringTag::Dead });
     if (str.isEmpty()) {
         return { BunStringTag::Dead };
     }
 
-    auto url = WTF::URL(str);
+    auto url = WTF::URL(str.impl());
     if (!url.isValid() || url.isEmpty())
         return { BunStringTag::Dead };
 
@@ -639,7 +646,7 @@ extern "C" BunString URL__getHrefFromJS(EncodedJSValue encodedValue, JSC::JSGlob
 extern "C" BunString URL__getHref(const BunString* input, bool excludeFragment)
 {
     auto&& str = input->toWTFString();
-    auto url = WTF::URL(str);
+    auto url = WTF::URL(str.impl());
     if (!url.isValid() || url.isEmpty())
         return { BunStringTag::Dead };
 
@@ -651,7 +658,7 @@ extern "C" BunString URL__getHref(const BunString* input, bool excludeFragment)
 extern "C" BunString URL__pathFromFileURL(const BunString* input)
 {
     auto&& str = input->toWTFString();
-    auto url = WTF::URL(str);
+    auto url = WTF::URL(str.impl());
     if (!url.isValid() || url.isEmpty())
         return { BunStringTag::Dead };
 
@@ -662,11 +669,11 @@ extern "C" BunString URL__getHrefJoin(const BunString* baseStr, const BunString*
 {
     auto base = baseStr->toWTFString();
     auto relative = relativeStr->toWTFString();
-    auto url = WTF::URL(WTF::URL(base), relative);
+    auto url = WTF::URL(WTF::URL(base.impl()), relative.impl());
     if (!url.isValid() || url.isEmpty())
         return { BunStringTag::Dead };
 
-    return Bun::toStringRef(excludeFragment ? url.stringWithoutFragmentIdentifier() : url.string()).leak();
+    return Bun::toStringRef(excludeFragment ? url.stringWithoutFragmentIdentifier() : RefPtr<WTF::StringImpl> { url.string() }).leak();
 }
 
 // `whatwg::URL` in src/url/lib.rs is the storage.
@@ -677,12 +684,86 @@ extern "C" bool URL__fromString(void* storage, const BunString* input, const WTF
 {
     auto string = input->toWTFString();
     auto* url = base
-        ? new (NotNull, storage) WTF::URL(*base, string.isNull() ? emptyString() : string)
-        : new (NotNull, storage) WTF::URL(WTF::move(string));
+        ? new (NotNull, storage) WTF::URL(*base, string.isNull() ? WTF::StringImpl::empty() : string.impl())
+        : new (NotNull, storage) WTF::URL(string.releaseImpl());
     if (url->isValid())
         return true;
     url->~URL();
     return false;
+}
+
+extern "C" void URL__fromStringImpl(void* storage, WTF::StringImpl& input, const WTF::URL* base)
+{
+    if (base)
+        new (NotNull, storage) WTF::URL(*base, &input);
+    else
+        new (NotNull, storage) WTF::URL(&input);
+}
+
+extern "C" void URL__copy(void* storage, const WTF::URL* url)
+{
+    new (NotNull, storage) WTF::URL(*url);
+}
+
+extern "C" bool URL__isValid(const WTF::URL* url)
+{
+    return url->isValid();
+}
+
+extern "C" const WTF::StringImpl* URL__string(const WTF::URL* url)
+{
+    auto* string = url->string();
+    return string ? string : WTF::StringImpl::empty();
+}
+
+extern "C" bool URL__hasSpecialScheme(const WTF::URL* url)
+{
+    return url->hasSpecialScheme();
+}
+
+extern "C" bool URL__protocolIsInHTTPFamily(const WTF::URL* url)
+{
+    return url->protocolIsInHTTPFamily();
+}
+
+extern "C" bool URL__isDefaultPort(const WTF::URL* url, uint16_t port)
+{
+    return WTF::isDefaultPortForProtocol(port, url->protocol());
+}
+
+extern "C" EncodedSlice URL__fragmentIdentifierWithLeadingNumberSign(const WTF::URL* url)
+{
+    return Zig::toEncodedSlice(url->fragmentIdentifierWithLeadingNumberSign());
+}
+
+extern "C" BunString URL__fileSystemPath(const WTF::URL* url)
+{
+    return Bun::toStringRef(url->fileSystemPath()).leak();
+}
+
+extern "C" void URL__setHostAndPort(WTF::URL* url, const EncodedSlice* value)
+{
+    url->setHostAndPort(Zig::toStringView(*value));
+}
+
+extern "C" void URL__setPort(WTF::URL* url, uint16_t port)
+{
+    url->setPort(port);
+}
+
+extern "C" void URL__removePort(WTF::URL* url)
+{
+    url->setPort(std::nullopt);
+}
+
+extern "C" void URL__removeQuery(WTF::URL* url)
+{
+    url->setQuery({});
+}
+
+extern "C" void URL__removeFragmentIdentifier(WTF::URL* url)
+{
+    url->removeFragmentIdentifier();
 }
 
 extern "C" void URL__deinit(WTF::URL* url)
@@ -697,12 +778,12 @@ extern "C" EncodedSlice URL__protocol(const WTF::URL* url)
 
 extern "C" EncodedSlice URL__encodedUsername(const WTF::URL* url)
 {
-    return Zig::toEncodedSlice(url->encodedUser());
+    return Zig::toEncodedSlice(url->username());
 }
 
 extern "C" EncodedSlice URL__encodedPassword(const WTF::URL* url)
 {
-    return Zig::toEncodedSlice(url->encodedPassword());
+    return Zig::toEncodedSlice(url->password());
 }
 
 extern "C" EncodedSlice URL__query(const WTF::URL* url)
@@ -718,6 +799,31 @@ extern "C" EncodedSlice URL__fragmentIdentifier(const WTF::URL* url)
 extern "C" bool URL__hasOpaquePath(const WTF::URL* url)
 {
     return url->hasOpaquePath();
+}
+
+extern "C" bool URL__hasFragmentIdentifier(const WTF::URL* url)
+{
+    return url->hasFragmentIdentifier();
+}
+
+extern "C" EncodedSlice URL__queryWithLeadingQuestionMark(const WTF::URL* url)
+{
+    return Zig::toEncodedSlice(url->queryWithLeadingQuestionMark());
+}
+
+extern "C" BunString URL__protocolHostAndPort(const WTF::URL* url)
+{
+    return Bun::toStringRef(url->protocolHostAndPort()).leak();
+}
+
+extern "C" void URL__setProtocol(WTF::URL* url, const EncodedSlice* value)
+{
+    url->setProtocol(Zig::toStringView(*value));
+}
+
+extern "C" void URL__removeCredentials(WTF::URL* url)
+{
+    url->removeCredentials();
 }
 
 extern "C" void URL__setUsername(WTF::URL* url, const EncodedSlice* value)
@@ -757,12 +863,12 @@ extern "C" BunString URL__href(WTF::URL* url)
 
 extern "C" BunString URL__username(WTF::URL* url)
 {
-    return Bun::toStringRef(url->user()).leak();
+    return Bun::toStringRef(url->decodedUsername()).leak();
 }
 
 extern "C" BunString URL__password(WTF::URL* url)
 {
-    return Bun::toStringRef(url->password()).leak();
+    return Bun::toStringRef(url->decodedPassword()).leak();
 }
 
 /// Returns the host WITHOUT the port.
@@ -919,24 +1025,66 @@ extern "C" BunString BunString__createExternalGloballyAllocatedUTF16(
     return { BunStringTag::WTFStringImpl, { .wtf = &impl.leakRef() } };
 }
 
-// What isolatedCopy() yields: no atom-table membership and no base impl.
+// What BunString__threadIsolatedCopy yields: no atom-table membership and no base impl.
 extern "C" [[ZIG_EXPORT(nothrow)]] bool WTFStringImpl__isThreadIsolated(
     const WTF::StringImpl* wtf)
 {
     return !wtf->isAtom() && !wtf->isSymbol() && !wtf->isSubString();
 }
 
-// What BunString__makeThreadShareable yields: isolated, and no holder can
-// mutate it (hash already computed, never atomized in place).
+// What BunString__makeThreadShareable yields: no base impl. A property key of any holder makes it an atom.
 extern "C" [[ZIG_EXPORT(nothrow)]] bool WTFStringImpl__isThreadShareable(
     const WTF::StringImpl* wtf)
 {
-    return WTFStringImpl__isThreadIsolated(wtf) && (wtf->isStatic() || (wtf->hasHash() && !wtf->canBecomeAtom()));
+    return !wtf->isSymbol() && !wtf->isSubString();
 }
 
 extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__WTFStringImpl__ensureHash(WTF::StringImpl* str)
 {
     str->hash();
+}
+
+extern "C" const WTF::StringImpl* WTFStringImpl__empty() { return WTF::StringImpl::empty(); }
+
+extern "C" WTF::StringImpl* WTFStringImpl__tryCreateUninitialized8(size_t length)
+{
+    std::span<Latin1Character> characters;
+    return WTF::StringImpl::tryCreateUninitialized(length, characters).leakRef();
+}
+
+extern "C" WTF::StringImpl* WTFStringImpl__tryCreateUninitialized16(size_t length)
+{
+    std::span<char16_t> characters;
+    return WTF::StringImpl::tryCreateUninitialized(length, characters).leakRef();
+}
+
+extern "C" size_t WTFStringImpl__costDuringGC(WTF::StringImpl& string) { return string.costDuringGC(); }
+
+extern "C" WTF::StringImpl* WTFStringImpl__toWellFormed(WTF::StringImpl* string)
+{
+    return WTF::replaceUnpairedSurrogatesWithReplacementCharacter(WTF::String(adoptRef(*string))).releaseImpl().leakRef();
+}
+
+extern "C" bool WTFStringImpl__borrowsCharacters(const WTF::StringImpl& string) { return string.isExternal(); }
+
+extern "C" bool WTFStringImpl__ownsCharacters(const WTF::StringImpl& string) { return WTF::AtomStringImpl::ownsCharacters(string); }
+
+extern "C" uint32_t WTFStringImpl__hash(const WTF::StringImpl& string) { return string.hash(); }
+
+static std::span<const uint8_t> bytesOf(const WTF::StringImpl& string) { return string.is8Bit() ? asBytes(string.span8()) : asBytes(string.span16()); }
+
+extern "C" WTF::StringImpl* WTFStringImpl__shareInPlace(WTF::StringImpl& string, JSC::JSGlobalObject* globalObject)
+{
+    if (bytesOf(string).size() < Bun::minBytesOfSharedString || !WTFStringImpl__isThreadIsolated(&string))
+        return nullptr;
+    if (string.isExternal() && WebCore::clientData(globalObject->vm())->charactersOfAddons->contains(bytesOf(string).data()))
+        return nullptr;
+    return &Bun::makeThreadShareable(string).leakRef();
+}
+
+extern "C" WTF::StringImpl* WTFStringImpl__tryCopyToShare(const WTF::StringImpl& string)
+{
+    return Bun::tryCopyCharacters(bytesOf(string), string.is8Bit()).leakRef();
 }
 
 extern "C" JSC::EncodedJSValue JSC__JSValue__upsertBunStringArray(
@@ -955,14 +1103,17 @@ extern "C" JSC::EncodedJSValue JSC__JSValue__upsertBunStringArray(
     JSC::JSValue newValue = JSC::JSValue::decode(encodedValue);
     auto& vm = global->vm();
     Identifier id = Bun::toIdentifier(vm, *key);
-    auto existingValue = target->getIfPropertyExists(global, id);
+    JSC::PropertySlot slot(target, JSC::PropertySlot::InternalMethodType::GetOwnProperty);
+    bool exists = target->methodTable()->getOwnPropertySlot(target, global, id, slot);
     RETURN_IF_EXCEPTION(scope, {});
 
-    if (!existingValue.isEmpty()) {
+    if (exists) {
+        auto existingValue = slot.getValue(global, id);
+        RETURN_IF_EXCEPTION(scope, {});
         // If existing value is already an array, push to it
         if (existingValue.isObject() && existingValue.getObject()->inherits<JSC::JSArray>()) {
             JSC::JSArray* array = uncheckedDowncast<JSC::JSArray>(existingValue.getObject());
-            array->push(global, newValue);
+            array->putDirectIndex(global, array->length(), newValue);
         } else {
             // Create new array with both values
             JSC::JSArray* array = JSC::constructEmptyArray(global, nullptr, 2);

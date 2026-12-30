@@ -128,6 +128,7 @@ export const zlib: Dependency = {
     kind: "github-archive",
     repo: "zlib-ng/zlib-ng",
     commit: ZLIB_COMMIT,
+    sha256: "a56cdb86aa7c4afe6cb07ca6fafa5e6ff5028f47fd41c8ddf94cf57ed0d383e5",
   }),
 
   patches: [

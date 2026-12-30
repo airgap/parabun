@@ -1551,19 +1551,30 @@ node:net.Socket.prototype destroySoon("a", 1)
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:net.Socket.prototype _writev()
-  throws TypeError: undefined is not an object <- every receiver
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
 node:net.Socket.prototype _writev("a", 1)
-  throws TypeError: undefined is not an object <- every receiver
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
+  throws TypeError: null is not an object <- null
 node:net.Socket.prototype _write()
-  throws TypeError: what is called is not a function, stores _pendingData _pendingEncoding <- every object
-  throws TypeError: Attempted to assign to readonly property. <- a number, a string
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: what is called is not a function, stores _pendingData _pendingEncoding <- an heir of the prototype object, a proxy of such an heir, the prototype object
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:net.Socket.prototype _write("a", 1)
+  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
+  throws TypeError: what is called is not a function, stores _pendingData _pendingEncoding <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.Socket.prototype _writeGeneric()
   throws TypeError: what is called is not a function, stores _pendingData _pendingEncoding <- every object
   throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
+node:net.Socket.prototype _writeGeneric("a", 1)
+  throws TypeError ERR_INVALID_ARG_TYPE: The "list" argument must be an instance of Array. Received type number (1) <- every receiver
 node:net.Socket.prototype [kAttach]()
   throws TypeError: undefined is not an object <- every receiver
 node:net.Socket.prototype [kAttach]("a", 1)
@@ -4242,10 +4253,7 @@ node:fs.Dir.prototype closeSync("a", 1)
   throws TypeError: null is not an object <- null
 node:fs.Dir.prototype path, read
   throws TypeError ERR_INVALID_THIS: Value of "this" must be of type Dir <- every object
-  throws TypeError: 7 is not an Object. <- a number
-  throws TypeError: "text" is not an Object. <- a string
-  throws TypeError: undefined is not an Object. <- undefined
-  throws TypeError: null is not an Object. <- null
+  throws TypeError: this is not an Object. <- a number, a string, undefined, null
 node:fs.Dir.prototype [Symbol.dispose]()
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined

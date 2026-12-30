@@ -1800,7 +1800,7 @@ JSC_DEFINE_HOST_FUNCTION(functionDecode,
     }
 
     if (!ok) {
-        throwTypeError(globalObject, scope, makeString("parabun:image.decode: "_s, String::fromUTF8(errMsg)));
+        throwTypeError(globalObject, scope, makeString("parabun:image.decode: "_s, String::fromUTF8(errMsg)).impl());
         return {};
     }
 
@@ -1820,7 +1820,7 @@ JSC_DEFINE_HOST_FUNCTION(functionDecode,
     obj->putDirect(vm, JSC::Identifier::fromString(vm, "width"_s), jsNumber(width));
     obj->putDirect(vm, JSC::Identifier::fromString(vm, "height"_s), jsNumber(height));
     obj->putDirect(vm, JSC::Identifier::fromString(vm, "channels"_s), jsNumber(channels));
-    obj->putDirect(vm, JSC::Identifier::fromString(vm, "format"_s), jsString(vm, String::fromUTF8(format)));
+    obj->putDirect(vm, JSC::Identifier::fromString(vm, "format"_s), jsString(vm, String::fromUTF8(format).impl()));
     return JSValue::encode(obj);
 }
 
@@ -1856,7 +1856,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEncode,
     bool isPng = std::strcmp(formatStr.legacyCStringPointer(), "png") == 0;
     bool isWebp = std::strcmp(formatStr.legacyCStringPointer(), "webp") == 0;
     if (!isJpeg && !isPng && !isWebp) {
-        throwTypeError(globalObject, scope, makeString("parabun:image.encode: unknown format "_s, formatVal.toWTFString(globalObject)));
+        throwTypeError(globalObject, scope, makeString("parabun:image.encode: unknown format "_s, formatVal.toWTFString(globalObject)).impl());
         return {};
     }
 
@@ -1912,7 +1912,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEncode,
     }
 
     if (!ok) {
-        throwTypeError(globalObject, scope, makeString("parabun:image.encode: "_s, String::fromUTF8(errMsg)));
+        throwTypeError(globalObject, scope, makeString("parabun:image.encode: "_s, String::fromUTF8(errMsg)).impl());
         return {};
     }
 
@@ -2509,7 +2509,7 @@ JSC_DEFINE_HOST_FUNCTION(functionCrop,
                 String::number(x), ","_s, String::number(y), " "_s,
                 String::number(cw), "x"_s, String::number(ch),
                 ") extends past source bounds ("_s,
-                String::number(sw), "x"_s, String::number(sh), ")"_s));
+                String::number(sw), "x"_s, String::number(sh), ")"_s).impl());
         return {};
     }
 
@@ -2850,24 +2850,24 @@ JSC_DEFINE_HOST_FUNCTION(functionComposite,
         JSValue dataVal = obj->get(globalObject, JSC::Identifier::fromString(vm, "data"_s));
         if (scope.exception()) return false;
         if (!dataVal.isCell() || dataVal.asCell()->type() != JSC::Uint8ArrayType) {
-            throwTypeError(globalObject, scope, makeString(errPrefix, ".data must be a Uint8Array"_s));
+            throwTypeError(globalObject, scope, makeString(errPrefix, ".data must be a Uint8Array"_s).impl());
             return false;
         }
         auto* view = dynamicDowncast<JSC::JSArrayBufferView>(dataVal.asCell());
         void* raw = view->vector();
         if (!raw) {
-            throwTypeError(globalObject, scope, makeString(errPrefix, ".data is detached"_s));
+            throwTypeError(globalObject, scope, makeString(errPrefix, ".data is detached"_s).impl());
             return false;
         }
         outW = widthVal.toUInt32(globalObject);
         outH = heightVal.toUInt32(globalObject);
         outChannels = channelsVal.toUInt32(globalObject);
         if (outChannels != 3 && outChannels != 4) {
-            throwTypeError(globalObject, scope, makeString(errPrefix, ".channels must be 3 or 4 for compositing"_s));
+            throwTypeError(globalObject, scope, makeString(errPrefix, ".channels must be 3 or 4 for compositing"_s).impl());
             return false;
         }
         if (view->length() != static_cast<size_t>(outW) * outH * outChannels) {
-            throwTypeError(globalObject, scope, makeString(errPrefix, ".data length doesn't match width*height*channels"_s));
+            throwTypeError(globalObject, scope, makeString(errPrefix, ".data length doesn't match width*height*channels"_s).impl());
             return false;
         }
         outPtr = static_cast<const uint8_t*>(raw);
@@ -3426,13 +3426,13 @@ JSC_DEFINE_HOST_FUNCTION(functionRunPipeline,
         ok = decodeWebPBytes(inBytes, inLen, state.a, state.w, state.h, state.channels, errMsg, sizeof(errMsg));
     }
     if (!ok) {
-        throwTypeError(globalObject, scope, makeString("parabun:image.pipeline: decode: "_s, String::fromUTF8(errMsg)));
+        throwTypeError(globalObject, scope, makeString("parabun:image.pipeline: decode: "_s, String::fromUTF8(errMsg)).impl());
         return {};
     }
 
     // Run ops in order.
     auto* opsObj = asObject(opsArg);
-    JSValue lengthVal = opsObj->get(globalObject, vm.propertyNames->length);
+    JSValue lengthVal = opsObj->get(globalObject, JSC::Identifiers::lengthAtom());
     RETURN_IF_EXCEPTION(scope, {});
     if (!lengthVal.isNumber()) {
         throwTypeError(globalObject, scope, "parabun:image.pipeline: ops must have .length"_s);
@@ -3443,11 +3443,11 @@ JSC_DEFINE_HOST_FUNCTION(functionRunPipeline,
         JSValue opVal = opsObj->get(globalObject, i);
         RETURN_IF_EXCEPTION(scope, {});
         if (!opVal.isObject()) {
-            throwTypeError(globalObject, scope, makeString("parabun:image.pipeline: ops["_s, String::number(i), "] must be an object"_s));
+            throwTypeError(globalObject, scope, makeString("parabun:image.pipeline: ops["_s, String::number(i), "] must be an object"_s).impl());
             return {};
         }
         if (!applyPipelineOp(globalObject, scope, state, asObject(opVal), errMsg, sizeof(errMsg))) {
-            throwTypeError(globalObject, scope, makeString("parabun:image.pipeline: "_s, String::fromUTF8(errMsg)));
+            throwTypeError(globalObject, scope, makeString("parabun:image.pipeline: "_s, String::fromUTF8(errMsg)).impl());
             return {};
         }
     }
@@ -3480,11 +3480,11 @@ JSC_DEFINE_HOST_FUNCTION(functionRunPipeline,
     } else if (std::strcmp(outFormat, "webp") == 0) {
         encOk = encodeWebPBytes(state.current(), state.w, state.h, state.channels, quality, lossless, outBytes, errMsg, sizeof(errMsg));
     } else {
-        throwTypeError(globalObject, scope, makeString("parabun:image.pipeline: unknown out.format "_s, formatVal.toWTFString(globalObject)));
+        throwTypeError(globalObject, scope, makeString("parabun:image.pipeline: unknown out.format "_s, formatVal.toWTFString(globalObject)).impl());
         return {};
     }
     if (!encOk) {
-        throwTypeError(globalObject, scope, makeString("parabun:image.pipeline: encode: "_s, String::fromUTF8(errMsg)));
+        throwTypeError(globalObject, scope, makeString("parabun:image.pipeline: encode: "_s, String::fromUTF8(errMsg)).impl());
         return {};
     }
 

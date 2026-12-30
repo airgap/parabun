@@ -12,8 +12,8 @@ std::span<const uint8_t> bytesOfBlobOrBuffer(JSC::JSValue, bool& isShared);
 
 bool isSharedBuffer(JSC::JSValue);
 
-// Optional: ~MallocSpan calls free, of null too.
-using BytesCopy = std::optional<WTF::MallocSpan<uint8_t>>;
+// Optional: ~MallocSpan calls free, of null too. (StringImplMalloc: the bytes of a caller lie among bytes.)
+using BytesCopy = std::optional<WTF::MallocSpan<uint8_t, WTF::StringImplMalloc>>;
 
 // `bytes` become a copy of themselves, which `copy` holds, unless there are none. False if it threw: allocating can.
 bool copyBytes(JSC::JSGlobalObject&, std::span<const uint8_t>& bytes, BytesCopy& copy);
@@ -108,7 +108,7 @@ public:
     {
         auto& vm = JSC::getVM(&globalObject);
         auto scope = DECLARE_THROW_SCOPE(vm);
-        m_string = string->value(&globalObject);
+        m_string = string->value(&globalObject)->get();
         RETURN_IF_EXCEPTION(scope, false);
         return true;
     }

@@ -75,7 +75,7 @@ void throwErrno(JSGlobalObject* globalObject, ThrowScope& scope, const char* pre
 {
     throwTypeError(globalObject, scope,
         makeString(String::fromUTF8(prefix), ": "_s,
-            String::fromUTF8(::strerror(errno))));
+            String::fromUTF8(::strerror(errno))).impl());
 }
 
 // Read /sys/class/i2c-dev/<basename>/name. Returns empty string on failure
@@ -139,8 +139,8 @@ JSC_DEFINE_HOST_FUNCTION(functionListBuses,
         }
 
         JSObject* o = constructEmptyObject(globalObject, globalObject->objectPrototype());
-        o->putDirect(vm, Identifier::fromString(vm, "path"_s), jsString(vm, String::fromUTF8(path.c_str())));
-        o->putDirect(vm, Identifier::fromString(vm, "name"_s), jsString(vm, String::fromUTF8(name.c_str())));
+        o->putDirect(vm, Identifier::fromString(vm, "path"_s), jsString(vm, String::fromUTF8(path.c_str()).impl()));
+        o->putDirect(vm, Identifier::fromString(vm, "name"_s), jsString(vm, String::fromUTF8(name.c_str()).impl()));
         o->putDirect(vm, Identifier::fromString(vm, "funcs"_s),
             JSBigInt::createFrom(globalObject, static_cast<int64_t>(funcs)));
         arr->putDirectIndex(globalObject, idx++, o);
@@ -187,8 +187,8 @@ JSC_DEFINE_HOST_FUNCTION(functionBusInfo,
     std::string name = readBusName(base);
 
     JSObject* o = constructEmptyObject(globalObject, globalObject->objectPrototype());
-    o->putDirect(vm, Identifier::fromString(vm, "path"_s), jsString(vm, pathStr));
-    o->putDirect(vm, Identifier::fromString(vm, "name"_s), jsString(vm, String::fromUTF8(name.c_str())));
+    o->putDirect(vm, Identifier::fromString(vm, "path"_s), jsString(vm, pathStr.impl()));
+    o->putDirect(vm, Identifier::fromString(vm, "name"_s), jsString(vm, String::fromUTF8(name.c_str()).impl()));
     o->putDirect(vm, Identifier::fromString(vm, "funcs"_s),
         JSBigInt::createFrom(globalObject, static_cast<int64_t>(funcs)));
     return JSValue::encode(o);
@@ -247,13 +247,13 @@ static bool extractFdAddr(JSGlobalObject* globalObject, ThrowScope& scope,
 {
     if (callFrame->argumentCount() < 2) {
         throwTypeError(globalObject, scope,
-            makeString(String::fromUTF8(prefix), ": fd and addr required"_s));
+            makeString(String::fromUTF8(prefix), ": fd and addr required"_s).impl());
         return false;
     }
     JSValue fdVal = callFrame->argument(0);
     if (!fdVal.isBigInt()) {
         throwTypeError(globalObject, scope,
-            makeString(String::fromUTF8(prefix), ": fd must be a BigInt"_s));
+            makeString(String::fromUTF8(prefix), ": fd must be a BigInt"_s).impl());
         return false;
     }
     fdOut = static_cast<int>(JSBigInt::toBigInt64(dynamicDowncast<JSBigInt>(fdVal.asCell())));
@@ -261,7 +261,7 @@ static bool extractFdAddr(JSGlobalObject* globalObject, ThrowScope& scope,
     if (scope.exception()) return false;
     if (a > 0x7F) {
         throwTypeError(globalObject, scope,
-            makeString(String::fromUTF8(prefix), ": addr must be 0..127"_s));
+            makeString(String::fromUTF8(prefix), ": addr must be 0..127"_s).impl());
         return false;
     }
     addrOut = static_cast<uint16_t>(a);
@@ -402,7 +402,7 @@ JSC_DEFINE_HOST_FUNCTION(functionTransact,
     if (len == 0 || len > I2C_RDWR_IOCTL_MAX_MSGS) {
         throwTypeError(globalObject, scope,
             makeString("transact: segments length must be 1.."_s,
-                static_cast<unsigned>(I2C_RDWR_IOCTL_MAX_MSGS)));
+                static_cast<unsigned>(I2C_RDWR_IOCTL_MAX_MSGS)).impl());
         return {};
     }
 
@@ -713,7 +713,7 @@ JSC_DEFINE_HOST_FUNCTION(functionSmbusWriteBlock,
     if (blockLen == 0 || blockLen > I2C_SMBUS_BLOCK_MAX) {
         throwTypeError(globalObject, scope,
             makeString("smbusWriteBlock: block length must be 1.."_s,
-                static_cast<unsigned>(I2C_SMBUS_BLOCK_MAX)));
+                static_cast<unsigned>(I2C_SMBUS_BLOCK_MAX)).impl());
         return {};
     }
     union i2c_smbus_data data;

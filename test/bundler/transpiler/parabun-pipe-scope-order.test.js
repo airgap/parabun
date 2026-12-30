@@ -110,3 +110,20 @@ describe("pipe into parenthesized arrow — scope replay order (LYK-1129)", () =
     expect(stdout).toBe("15");
   });
 });
+
+it("keeps nested callback scopes inside the fused loop and source closures outside it", async () => {
+  const { stdout, exitCode } = await runFixture(
+    "pipe-scope-fused",
+    `
+      const values = [1, 2, 3];
+      const total = values
+        |> map(x => { const twice = () => x * 2; return twice() })
+        |> filter(y => { const keep = y > 3; return keep })
+        |> sum;
+      const tail = [() => total] |> (fns => fns[0]());
+      console.log(total, tail);
+    `,
+  );
+  expect(stdout).toBe("10 10");
+  expect(exitCode).toBe(0);
+});

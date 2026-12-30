@@ -1,12 +1,8 @@
 /**
  * Source acquisition and build emission for vendored dependencies.
  *
- * Per dep: a fetch edge (tarball → vendor/<name>/, output: the .ref stamp,
- * `restat = 1`), then the dep's own compile edges in our graph.
- *
- * restat means: if the output mtime is unchanged after the command (e.g. fetch
- * was a no-op because .ref already matches), ninja prunes downstream. This is
- * what makes incremental builds fast.
+ * Per dep: a fetch edge (tarball → vendor/<name>/, output: the .ref stamp),
+ * then the dep's own compile edges in our graph.
  *
  * Source lives in `vendor/<name>/` (gitignored). Build output lives in
  * `buildDir/deps/<name>/`. This supports "local" dep mode where the user edits
@@ -16,58 +12,31 @@
  * re-extraction after a failed patch doesn't re-download.
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { basename, isAbsolute, join, resolve } from "node:path";
+import { reportingReads } from "./codegen.ts";
 import { ar, cc, cxx, link, nasm, pch, type PrecompiledHeader } from "./compile.ts";
 import type { Config } from "./config.ts";
 import { assert } from "./error.ts";
 import { computeSourceIdentity, fetchCliPath } from "./fetch-cli.ts";
 import { computeDepFlags, computeTargetLinkFlags } from "./flags.ts";
-import { writeIfChanged } from "./fs.ts";
-import type { Ninja } from "./ninja.ts";
+import type { Graph } from "./graph.ts";
 import { quote, quoteArgs, slash } from "./shell.ts";
-import { streamPath } from "./stream.ts";
 import { toolIdentityFile } from "./tools.ts";
 
 /**
- * If the source dir exists with a stale (or missing) identity stamp,
- * delete it. Called at configure time so ninja's startup stat sees the
- * headers as missing — correctly marking dependent .o files dirty.
+ * Remove the identity stamp when it is not the one this configuration asks
+ * for, so that the fetch runs. vendor/ is shared: another build directory, on
+ * another branch, can have fetched another commit since this one's fetch ran.
  *
- * See emitFetch() comment for the full why.
- *
- * Only called for github-archive deps (via emitFetch). Local-mode deps
- * (WebKit) never go through here — their source is user-managed, we
- * never touch vendor/WebKit/. Identity is commit + patch-content, NOT
- * disk content, so hand-edits to vendor/<dep>/*.c are preserved (identity
- * still matches, no wipe).
+ * Identity is commit + patch-content, NOT disk content, so hand-edits to
+ * vendor/<dep>/*.c are preserved.
  */
-function invalidateStaleSource(srcDir: string, refStamp: string, commit: string, patchPaths: string[]): void {
-  if (!existsSync(srcDir)) return;
-
-  const patchContents = patchPaths.map(p => {
-    try {
-      return readFileSync(p, "utf8");
-    } catch {
-      // Missing patch → identity won't match → wipe. The fetch will
-      // fail later with a clearer "patch file not found" error.
-      return "<missing>";
-    }
-  });
-  const expected = computeSourceIdentity(commit, patchContents);
-
-  let current = "";
-  try {
-    current = readFileSync(refStamp, "utf8").trim();
-  } catch {
-    // .ref missing but srcDir exists — can't verify what's there. Could
-    // be stale from a previous commit, could be a manual rm. Either way:
-    // untrusted, wipe.
-  }
-
-  if (current !== expected) {
-    rmSync(srcDir, { recursive: true, force: true });
-  }
+function invalidateStaleSource(n: Graph, refStamp: string, commit: string, patchPaths: string[]): void {
+  if (!existsSync(refStamp)) return;
+  // A missing patch fails the fetch, with a clear error.
+  const patchContents = patchPaths.map(p => (existsSync(p) ? readFileSync(p, "utf8") : "<missing>"));
+  if (readFileSync(refStamp, "utf8").trim() !== computeSourceIdentity(commit, patchContents)) n.remove(refStamp);
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -85,10 +54,11 @@ export type Source =
       /**
        * Commit sha or tag. Both work for github archive URLs
        * (`/archive/<ref>.tar.gz`). Prefer commit shas — tags can move,
-       * breaking the identity hash. A tag works, but be aware a retag
-       * will silently change what we fetch.
+       * and then the fetch fails on `sha256`.
        */
       commit: string;
+      /** Of the files of the archive, before patches: `sha256OfTree` in download.ts. A fetch that fails on it prints it. */
+      sha256: string;
     }
   | {
       /**
@@ -124,7 +94,7 @@ export type Source =
        * we ship prebuilt .a files for them.
        *
        * Identity check: we write a `.identity` stamp file after successful
-       * extraction. If it matches on next fetch, skip download (restat prunes).
+       * extraction. If it matches on next fetch, skip download.
        * Simpler than WebKit's CMake approach (check package.json contents) —
        * we control the stamp, so we use a consistent mechanism.
        */
@@ -137,8 +107,10 @@ export type Source =
        * affect which tarball you need).
        */
       identity: string;
+      /** What the download must hash to. */
+      sha256?: string;
       /**
-       * Absolute path of the file that pins the download's sha256 (format:
+       * Instead of `sha256`: absolute path of the file that pins the download's sha256 (format:
        * `pinnedSha256` in download.ts). The fetch fails if it has no line for
        * `url`, or if the download hashes to something else.
        */
@@ -149,10 +121,11 @@ export type Source =
        * headers); nodejs-headers deletes openssl/uv (conflict with
        * BoringSSL/our uv headers). Most deps won't need it.
        *
-       * Paths, not a shell command — cross-platform via fs.rm, no quoting
-       * through ninja.
+       * Paths, not a shell command — cross-platform via fs.rm.
        */
       rmAfterExtract?: string[];
+      /** The graph follows from what the tarball holds (`Graph.followsFrom`), as it does from the Rust plans. */
+      contentsDecideGraph?: boolean;
       /**
        * Where extracted files land. Default: `vendor/<name>/`. Prebuilt deps
        * (WebKit, nodejs-headers) override to `cacheDir/<name>-<version>/`.
@@ -163,8 +136,26 @@ export type Source =
 /**
  * How to build a dependency once its source is available.
  */
+export interface NestedCmakeBuild {
+  kind: "nested-cmake";
+  /** CMake targets to build (cmake --build --target X --target Y). */
+  targets: string[];
+  /** cmake -D args beyond the toolchain/flag forwarding. No -D prefix. */
+  args: Record<string, string>;
+}
+
+export interface HeaderSubst {
+  /** Template path relative to srcDir (e.g. "zlib.h.in"). */
+  from: string;
+  /**
+   * Literal replacements applied via `String.split(from).join(to)` — no
+   * regex. cmake's `configure_file(@ONLY)` is exactly this: each `@VAR@`
+   * token swaps for a fixed string. Order is as given.
+   */
+  replace?: Array<[from: string, to: string]>;
+}
+
 export type BuildSpec =
-  | CargoBuild
   | DirectBuild
   | NestedCmakeBuild
   | {
@@ -195,7 +186,7 @@ export interface DirectSource {
  * the single-file groups its executables link.
  */
 export interface SourceGroup {
-  /** Also the group's ninja target. */
+  /** Also the group's target. */
   name: string;
   /** Relative to srcDir, or absolute (generated sources in the build dir). */
   sources: Array<string | DirectSource>;
@@ -215,7 +206,7 @@ export interface SourceGroup {
   link?: boolean;
 }
 
-/** A generator run at build time (WebKit's ruby/python/perl scripts): one `dep_gen` edge, stream.ts runs `cmd` in `cwd` with `env`. */
+/** A generator run at build time (WebKit's bun/python/perl scripts): one `dep_gen` edge that runs `cmd` in `cwd` with `env`. */
 export interface GenStep {
   kind?: "gen";
   /** Absolute. */
@@ -238,7 +229,7 @@ export interface GenStep {
  */
 export interface ExeStep {
   kind: "exe";
-  /** Absolute; the target's executable suffix is appended. Its basename is the ninja target. */
+  /** Absolute; the target's executable suffix is appended. Its basename is the target. */
   output: string;
   /** Source groups whose objects are linked in. */
   objectsFrom: string[];
@@ -246,20 +237,8 @@ export interface ExeStep {
 
 export type DirectStep = GenStep | ExeStep;
 
-/** A header derived from a template in the source tree. */
-export interface HeaderSubst {
-  /** Template path relative to srcDir (e.g. "zlib.h.in"). */
-  from: string;
-  /**
-   * Literal replacements applied via `String.split(from).join(to)` — no
-   * regex. cmake's `configure_file(@ONLY)` is exactly this: each `@VAR@`
-   * token swaps for a fixed string. Order is as given.
-   */
-  replace?: Array<[from: string, to: string]>;
-}
-
 /**
- * Compile sources directly into our ninja graph — no cmake/cargo sub-process.
+ * Compile sources directly into our graph — no cmake/cargo sub-process.
  *
  * Each source becomes a `cc`/`cxx`/`nasm` build edge; the objects go onto
  * bun's link line. Flags start from the dep globals (computeDepFlags) so
@@ -275,9 +254,7 @@ export interface DirectBuild {
   sources: Array<string | DirectSource>;
   /**
    * Compile sources as C++ even when they're .c files. Uses cxxflags from
-   * computeDepFlags and prepends `-x c++`. Mimalloc needs this — its public
-   * headers are read by both C++ TUs and the allocator implementation, and
-   * C/C++ can disagree on struct layout for trailing flexible arrays.
+   * computeDepFlags and prepends `-x c++`.
    */
   lang?: "c" | "cxx";
   /**
@@ -297,24 +274,21 @@ export interface DirectBuild {
   defines?: Record<string, string | number | true>;
   /** Extra C flags beyond computeDepFlags globals. */
   cflags?: string[];
+  /** Additions for the sources compiled as C++, after `cflags`. */
+  cxxflags?: string[];
   /** Flags for `.asm` sources (nasm). Separate because nasm doesn't share clang's argv shape. */
   nasmflags?: string[];
   /** Include dirs relative to srcDir (no -I prefix). "." for the root. */
   includes?: string[];
   /**
-   * Headers written to buildDir/deps/<name>/. Key is the output filename;
-   * buildDir is added to -I so sources find them. Two value forms:
-   *
-   *   string       Literal contents written at configure time. For
-   *                autotools-style `#include "config.h"` where we
-   *                hand-write the answers instead of probing.
-   *
-   *   HeaderSubst  Derived from a template in srcDir at build time
-   *                (ninja edge). For *.h.in files where the upstream
-   *                header is too large to inline but the substitution
-   *                is trivial.
+   * Headers, and other files that configure knows, in buildDir/deps/<name>/: from filename
+   * to contents; buildDir is added to -I so sources find them. For
+   * autotools-style `#include "config.h"` where we hand-write the answers
+   * instead of probing.
    */
   headers?: Record<string, string | HeaderSubst>;
+  /** Files in buildDir/deps/<name>/ that an earlier configuration left, and that would still be found. Absolute. */
+  stale?: string[];
   /**
    * Build-time host tool that generates headers the library sources
    * include. Compiled WITHOUT sanitizers — it runs once on the build
@@ -325,28 +299,22 @@ export interface DirectBuild {
   codegen?: DirectCodegen;
   /** Further source groups beside the top-level one (which may then be empty). */
   groups?: SourceGroup[];
-  /** Generators and executables, in any order; ninja orders them by their inputs/outputs. */
+  /** Generators and executables, in any order; they are ordered by their inputs/outputs. */
   steps?: DirectStep[];
   /**
    * Generated headers a CONSUMER's compile must wait for (JSC's DerivedSources,
-   * which bun includes). Order-only there: they are declared restat outputs,
-   * so the consumer's depfile tracks exactly the ones it reads. Absolute.
+   * which bun includes). Order-only there: the consumer's depfile
+   * tracks exactly the ones it reads. Absolute.
    */
   consumerOutputs?: string[];
   /** Libraries that join bun's link beside the objects: a step's outputs, or files outside the graph. Absolute. */
   libs?: string[];
   /**
-   * Files and directories of the source tree that `build()` read to describe
-   * this graph (WebKit's CMake lists and Sources.txt). Inputs of the
-   * reconfigure edge, so editing one and running ninja directly reconfigures.
-   */
-  configureInputs?: string[];
-  /**
    * Fail the build if any object of this dep still has an undefined
    * reference to one of these symbols (llvm-nm over the objects, once they
    * exist). Names are matched with and without the Mach-O leading
    * underscore. The use so far: deps whose allocations bun routes to
-   * mimalloc must not reach the C library's allocator behind its back, see
+   * src/malloc must not reach the C library's allocator behind its back, see
    * LIBC_ALLOCATION_SYMBOLS. Skipped when llvm-nm was not found (cfg.nm).
    */
   forbidUndefined?: readonly string[];
@@ -354,10 +322,10 @@ export interface DirectBuild {
 
 /**
  * The C library's heap entry points, for `DirectBuild.forbidUndefined`. Linux
- * and macOS redirect these to mimalloc for the whole link (deps/mimalloc.ts);
- * on Windows a dep reaches mimalloc only through its own allocator hooks, and
- * a stray malloc() lands on the C runtime heap without anything failing, so
- * the objects are the one place this is checkable.
+ * (src/global_allocator) and macOS (MimallocOverrideDarwin.cpp) redirect these
+ * to src/malloc for the whole link; on Windows a dep reaches it only through its
+ * own allocator hooks, and a stray malloc() lands on the C runtime heap without
+ * anything failing, so the objects are the one place this is checkable.
  */
 export const LIBC_ALLOCATION_SYMBOLS: readonly string[] = [
   "malloc",
@@ -384,43 +352,6 @@ export interface DirectCodegen {
   output: string;
 }
 
-/** Parabun: configure and build the dep with its own CMake lists (libpng, libopus). */
-export interface NestedCmakeBuild {
-  kind: "nested-cmake";
-  /** CMake targets to build (cmake --build --target X --target Y). */
-  targets: string[];
-  /** cmake -D args beyond the toolchain/flag forwarding. No -D prefix. */
-  args: Record<string, string>;
-}
-
-export interface CargoBuild {
-  kind: "cargo";
-  /**
-   * Subdirectory within the source dir containing the Cargo.toml to build.
-   * E.g. lolhtml's C bindings crate lives at `c-api/`, not the repo root
-   * (which is the pure-rust crate).
-   */
-  manifestDir: string;
-  /**
-   * Output library basename (no prefix/suffix). Cargo always names the output
-   * after the crate's `[lib] name`, which may differ from the directory name.
-   */
-  libName: string;
-  /**
-   * Rust target triple override. Cargo defaults to the host triple, which
-   * is usually what we want — but cross-compiles (e.g. arm64-windows on an
-   * x64 windows CI runner) need this explicitly.
-   *
-   * When set, cargo's output path changes to `<target-dir>/<triple>/<profile>/`.
-   */
-  rustTarget?: string;
-  /**
-   * RUSTFLAGS for this build. Passed via CARGO_ENCODED_RUSTFLAGS with
-   * unit-separator (\x1f) encoding so multi-word flags work.
-   */
-  rustflags?: string[];
-}
-
 /**
  * What a dependency provides to bun's build: libraries to link, headers to
  * include, defines to set. All paths are resolved to absolute during
@@ -431,8 +362,8 @@ export interface Provides {
    * Libraries of a `prebuilt` tarball to link: full file names, relative to
    * the extracted directory.
    *
-   * Ignored for every other source — emitDirect and emitCargo name what they
-   * produce and return those paths themselves.
+   * Ignored for every other source — emitDirect names what it produces
+   * and returns those paths itself.
    */
   libs: string[];
   /** Include directories. Paths relative to the dep's SOURCE directory. */
@@ -445,8 +376,6 @@ export interface Provides {
    * like `libs`. Only for a `prebuilt` source.
    */
   files?: string[];
-  /** The graph follows from what the tarball holds: ninja fetches it first and reconfigures, as for the Rust plans. */
-  contentsDecideGraph?: boolean;
   /**
    * Symbols that one of `libs` has to name: each stands for an option the tarball must have been compiled with, which
    * nothing else in it tells. The build fails where one is missing. Only for a `prebuilt` source.
@@ -456,7 +385,7 @@ export interface Provides {
 
 /**
  * Every vendored dependency (scripts/build/deps/<name>.ts). A dependency refers to another by name (`fetchDeps`),
- * and its ninja targets are built from its name (`<name>`, `clone-<name>`), so a misspelled
+ * and its targets are built from its name (`<name>`, `clone-<name>`), so a misspelled
  * one is a type error here rather than a missing target later.
  */
 export type DepName =
@@ -467,17 +396,16 @@ export type DepName =
   | "libopus"
   | "libpng"
   | "libwebp"
+  | "minimp3"
+  | "rnnoise"
+  | "zlib"
   | "lolhtml"
   | "lsqpack"
   | "lsquic"
-  | "mimalloc"
-  | "minimp3"
   | "nodejs"
-  | "rnnoise"
   | "rust-argon2"
   | "sqlite"
-  | "tinycc"
-  | "zlib";
+  | "tinycc";
 
 /**
  * A vendored dependency definition. Lives in scripts/build/deps/<name>.ts.
@@ -496,8 +424,8 @@ export interface Dependency {
   patches?: string[];
 
   /**
-   * Other deps whose headers this dep's sources include — e.g. a dep that
-   * needs zlib's `zlib.h`, which zlib's build generates.
+   * Other deps whose headers this dep's sources include — e.g. lsquic,
+   * which needs BoringSSL's `ssl.h`.
    *
    * Resolves to the named dep's `outputs` (generated headers + source stamp),
    * order-only inputs of this dep's compiles. Does NOT link the other dep.
@@ -535,7 +463,7 @@ export interface Dependency {
 export interface ResolvedDep {
   name: DepName;
   /**
-   * Absolute paths to .a/.lib files for link(). Populated by cargo/prebuilt
+   * Absolute paths to .a/.lib files for link(). Populated by prebuilt
    * deps, by `direct` deps when `cfg.archiveDeps` is on, and by DirectBuild.libs.
    */
   libs: string[];
@@ -550,19 +478,17 @@ export interface ResolvedDep {
   includes: string[];
   defines: string[];
   /**
-   * The final build output(s). Use these as implicit inputs on anything
-   * downstream that needs this dep built first.
+   * The final build output(s): what anything downstream that needs this
+   * dep built first waits for.
    * For prebuilt deps, these ARE the libs. For header-only deps, this is
    * the source stamp (.ref).
    */
   outputs: string[];
   /** DirectBuild.consumerOutputs: order-only inputs of consumers' compiles. */
   generatedHeaders: string[];
-  /** DirectBuild.configureInputs. */
-  configureInputs: string[];
   /**
    * Stamps of this dep's `forbidUndefined` checks (static `nm` scans of its
-   * objects) and of `requireDefined`'s. Ninja validations of whatever the objects go into next — the
+   * objects) and of `requireDefined`'s. Validations of whatever the objects go into next — the
    * per-dep archive here when cfg.archiveDeps, otherwise bun.ts's archive or
    * link — so they run with every build of it and gate nothing.
    */
@@ -570,13 +496,13 @@ export interface ResolvedDep {
 }
 
 // ───────────────────────────────────────────────────────────────────────────
-// Ninja rule registration (call once)
+// Rule registration (call once)
 // ───────────────────────────────────────────────────────────────────────────
 
 /**
- * Register ninja rules shared by all deps. Call once before any resolveDep().
+ * Register the rules shared by all deps. Call once before any resolveDep().
  */
-export function registerDepRules(n: Ninja, cfg: Config): void {
+export function registerDepRules(n: Graph, cfg: Config): void {
   // Shell quoting: tool/script paths may contain spaces (e.g. cargo
   // in "C:\Program Files\Rust\..."). quote() passes through safe paths
   // unchanged so there's no cost on the common case. Host shell syntax.
@@ -584,96 +510,49 @@ export function registerDepRules(n: Ninja, cfg: Config): void {
   const q = (p: string) => quote(p, hostWin);
   const fetchCli = q(fetchCliPath);
 
-  // stream.ts wraps commands to give live prefixed output while ninja runs
-  // them in parallel. Ninja buffers non-console subprocess output (confirmed
-  // in subprocess-posix.cc / status_printer.cc — BuildEdgeFinished receives
-  // the full buffer only when the command exits), but FDs > 2 are inherited
-  // through posix_spawn/CreateProcessA unchanged. build.ts dups stderr into
-  // FD 3; stream.ts writes prefixed lines to FD 3; output lands on the
-  // terminal directly. Deps run 4-at-a-time, every line streams live.
-  const stream = `${cfg.jsRuntime} ${q(streamPath)} $name`;
+  const stream = { name: "$name" };
+  const cmake = q(cfg.cmake ?? "cmake");
+  n.rule("dep_configure", {
+    command: `${cmake} --fresh -S$srcdir -B$builddir $args`,
+    description: "cmake $name",
+    stream,
+    pool: "dep",
+  });
+  n.rule("dep_build", {
+    command: `${cmake} --build $builddir --config $buildtype $targets`,
+    description: "build $name",
+    stream,
+    pool: "dep",
+  });
+  n.rule("dep_subst", {
+    command: `${cfg.jsRuntime} ${fetchCli} subst $in $out $pairs`,
+    description: "subst $out",
+  });
 
   // Fetch: downloads github archive tarball, extracts, patches, writes .ref.
-  // The command encodes: name, repo, commit, dest path, cache path, and patch
-  // files. If any of those change, the ninja command string changes, and ninja
-  // re-runs fetch. The fetch script is also an implicit input.
+  // The command encodes: name, repo, commit, pin, dest path, cache path, and patch
+  // files. If any of those change, the command changes, and the fetch
+  // re-runs. The fetch script is also an implicit input.
   n.rule("dep_fetch", {
-    command: `${stream} ${cfg.jsRuntime} ${fetchCli} dep $name $repo $commit $dest $cache $patches`,
+    command: `${cfg.jsRuntime} ${fetchCli} dep $name $repo $commit $sha256 $dest $cache $patches`,
     description: "fetch $name",
-    restat: true,
+    stream,
     pool: "dep",
   });
 
   // Prebuilt fetch: download tarball with pre-compiled .a/.lib files, extract,
   // write .identity stamp. Used for WebKit prebuilt (and any future deps that
   // ship prebuilts). Outputs are the lib files directly; stamp confirms
-  // identity for restat.
+  // identity.
   //
   // $rm_paths: space-separated paths (relative to dest) to delete after
   // extraction. Trailing positional args to fetch-cli, may be empty.
   n.rule("dep_fetch_prebuilt", {
-    command: `${stream} ${cfg.jsRuntime} ${fetchCli} prebuilt $name $url $dest $identity $sha256sums $rm_paths`,
+    command: `${cfg.jsRuntime} ${fetchCli} prebuilt $name $url $dest $identity $pin $rm_paths`,
     description: "fetch $name (prebuilt)",
-    restat: true,
+    stream,
     pool: "dep",
   });
-
-  // Parabun: nested cmake configure for libpng and libopus. --fresh (cmake
-  // 3.24+) drops the cache first: cmake keeps a cached -D value when a later
-  // configure stops passing it, and ninja only reruns this when $args changed.
-  n.rule("dep_configure", {
-    command: `${stream} --cwd=$srcdir ${q(cfg.cmake)} --fresh -B$builddir $args`,
-    description: "cmake $name",
-    restat: true,
-    pool: "dep",
-  });
-
-  // restat: an inner build that changed nothing prunes everything downstream.
-  n.rule("dep_build", {
-    command: `${stream} ${q(cfg.cmake)} --build $builddir --config $buildtype $targets`,
-    description: "build $name",
-    restat: true,
-    pool: "dep",
-  });
-
-  // Cargo build: runs `cargo build` in the manifest dir. Only registered
-  // if cargo is available — a missing rust toolchain makes ninja fail with
-  // a clear "unknown build rule 'dep_cargo'" instead of a cryptic sh error.
-  //
-  // Env is passed via stream.ts --env (ninja has no native env support).
-  // restat: cargo's incremental build doesn't touch unchanged outputs.
-  if (cfg.cargo !== undefined) {
-    n.rule("dep_cargo", {
-      command: `${stream} --cwd=$manifestdir $env ${q(cfg.cargo)} build $args`,
-      description: "cargo $name",
-      restat: true,
-      pool: "dep",
-    });
-    // Cross-compile variant: ensure the rust std for the target triple is
-    // installed before building. CI images install rustup as a different
-    // user/HOME than the build runs under, so the target may be missing even
-    // though `rustup target add` ran at image-build time. `rustup toolchain
-    // install --force` reinstalls missing components rather than trusting
-    // "the dir exists" — also repairs a partially auto-installed pinned
-    // toolchain (no distributable manifest, which would otherwise error with
-    // `Missing manifest in toolchain '<channel>-<host>'` before cargo even
-    // ran). ~70ms no-op when complete.
-    const rustup = q(join(dirname(cfg.cargo), `rustup${cfg.host.exeSuffix}`));
-    const cargoCrossEnsure =
-      cfg.rustToolchain !== undefined
-        ? `${stream} $env ${rustup} -q toolchain install ${cfg.rustToolchain} --force --no-self-update --component rust-src --target $rust_target`
-        : `${stream} $env ${rustup} -q target add $rust_target`;
-    // Windows: ninja runs commands via CreateProcess (no shell) — wrap in
-    // `cmd /c "..."` so `&&` is interpreted as a chain operator instead of
-    // being passed as a literal arg.
-    const cargoCrossChain = `${cargoCrossEnsure} && ${stream} --cwd=$manifestdir $env ${q(cfg.cargo)} build $args`;
-    n.rule("dep_cargo_cross", {
-      command: hostWin ? `cmd /c "${cargoCrossChain}"` : cargoCrossChain,
-      description: "cargo $name ($rust_target)",
-      restat: true,
-      pool: "dep",
-    });
-  }
 
   // DirectBuild host tool: compile+link in one clang invocation with NO
   // cfg target/arch flags — the tool runs on the build host. cc()/link()
@@ -687,61 +566,46 @@ export function registerDepRules(n: Ninja, cfg: Config): void {
 
   // DirectBuild codegen: runs a host tool built by this graph to produce a
   // header. cwd is the dep source dir so the tool sees its inputs; output
-  // path is absolute. restat: no-op if the header content is unchanged.
+  // path is absolute.
   n.rule("dep_codegen", {
-    command: `${stream} --cwd=$cwd $tool $args`,
+    command: "$tool $args",
     description: "codegen $name",
-    restat: true,
+    cwd: "$cwd",
+    stream,
   });
 
-  // DirectBuild `gen` steps. `$opts` are stream.ts's own: --cwd=DIR, --env=K=V,
-  // --stdout=PATH (for generators that print their output), so no `sh -c`,
-  // `cd`, `env` or `> $out` is spelled per host.
-  n.rule("dep_gen", {
-    command: `${stream} $opts $cmd`,
-    description: "gen $desc",
-    restat: true,
-  });
-
-  // DirectBuild header substitution: literal string replacement on a
-  // template file (cmake's configure_file(@ONLY) without the cmake).
-  // restat is what makes this cheap — if the output text is unchanged
-  // (unmodified template, same replacements), downstream .o files are
-  // pruned via their depfile entries.
-  n.rule("dep_subst", {
-    command: `${cfg.jsRuntime} ${fetchCli} subst $in $out $pairs`,
-    description: "subst $out",
-    restat: true,
+  // DirectBuild `gen` steps.
+  const generator = { description: "gen $desc", cwd: "$cwd", stream };
+  n.rule("dep_gen", { command: "$cmd", ...generator });
+  n.rule("dep_gen_bun", {
+    command: `${q(cfg.bun)} ${reportingReads(cfg, "bun")} $cmd`,
+    reportsReads: true,
+    ...generator,
   });
 
   // DirectBuild.forbidUndefined: llvm-nm over the dep's objects, listed in a
   // response file like the ar rule's (boringssl alone has ~330 of them).
-  // The stamp is only written when nothing is referenced, and (restat) left
+  // The stamp is only written when nothing is referenced, and left
   // alone when it already exists.
   n.rule("dep_check_undefined", {
     command: `${cfg.jsRuntime} ${fetchCli} check-undefined $name $nm $out.rsp $out $symbols`,
     description: "check $name undefined symbols",
-    rspfile: "$out.rsp",
-    rspfile_content: "$in_newline",
-    restat: true,
+    responseFile: true,
   });
 
   // Provides.requireDefined. The stamp is only written when every symbol is
-  // there, and (restat) left alone when it already exists.
+  // there, and left alone when it already exists.
   n.rule("dep_check_defined", {
     command: `${cfg.jsRuntime} ${fetchCli} check-defined $name $in $out $symbols`,
     description: "check $name was compiled as this build asks",
-    restat: true,
   });
 
-  // The `dep` pool: a cargo build spawns its own -j parallelism, and fetches
-  // share one network. Output streams live via FD 3 regardless — the pool is
-  // purely about scheduling, not display.
+  // Fetches share one network.
   n.pool("dep", 4);
 }
 
 // ───────────────────────────────────────────────────────────────────────────
-// Resolution — emit ninja rules, return absolute paths
+// Resolution — emit edges, return absolute paths
 // ───────────────────────────────────────────────────────────────────────────
 
 /**
@@ -785,14 +649,14 @@ export function depSource(cfg: Config, dep: Dependency): Source {
 }
 
 /**
- * Resolve a dependency: emit ninja rules for fetch → build,
+ * Resolve a dependency: emit edges for fetch → build,
  * return absolute paths for linking.
  *
  * If the dep is disabled (enabled() returns false), returns null. Caller
  * should skip.
  */
 export function resolveDep(
-  n: Ninja,
+  n: Graph,
   cfg: Config,
   dep: Dependency,
   resolved: ReadonlyMap<DepName, ResolvedDep>,
@@ -802,6 +666,7 @@ export function resolveDep(
   }
 
   const source = depSource(cfg, dep);
+  if (source.kind === "prebuilt" && source.contentsDecideGraph) n.followsFrom(prebuiltStamp(cfg, dep.name, source));
   const buildSpec = dep.build(cfg);
   const provides = dep.provides(cfg);
 
@@ -829,10 +694,10 @@ export function resolveDep(
   // we don't want patches changing between emitFetch and the hash check.
   const patches = dep.patches ?? [];
 
-  // DirectBuild sources are compiled in our ninja graph, so they are declared
-  // as implicit outputs of fetch: ninja then knows where they come from.
-  // Include the codegen tool source, its input, and any HeaderSubst
-  // templates — all read at build time from the fetched tree.
+  // DirectBuild sources are compiled in our graph, so they are declared
+  // as implicit outputs of fetch: the graph then knows where they come from.
+  // Include the codegen tool source and its input — both read at build time
+  // from the fetched tree.
   const directSources: string[] = [];
   if (buildSpec.kind === "direct") {
     assert(
@@ -854,42 +719,28 @@ export function resolveDep(
   }
 
   // ─── Step 1: source acquisition ───
-  // Emits a ninja node producing the "source is ready" stamp.
+  // Emits an edge producing the "source is ready" stamp.
   // For github-archive: this runs fetchCli which downloads/extracts/patches.
   // For local/in-tree: source is already on disk.
   let sourceStamp: string | undefined;
   if (source.kind === "github-archive") {
     sourceStamp = emitFetch(n, cfg, dep.name, source, patches, directSources);
   } else {
-    // Local/in-tree: no .ref to write. Use the build system's manifest file
-    // as the stamp — touching it triggers a rebuild.
-    //   cargo deps → Cargo.toml (in manifestDir)
-    //   direct/header-only → none: the sources are on disk before ninja
-    //     starts, so the compiler depfiles see edits directly. (Stamping the
-    //     directory would rebuild the PCH whenever a top-level entry moved.)
-    let stampDir: string;
-    let stampFile: string;
-    if (buildSpec.kind === "cargo") {
-      stampDir = resolve(srcDir, buildSpec.manifestDir);
-      stampFile = "Cargo.toml";
-    } else {
-      stampDir = srcDir;
-      stampFile = "";
-    }
-    sourceStamp = stampFile ? resolve(stampDir, stampFile) : undefined;
-
+    // Local/in-tree: no stamp. The sources are on disk before the build
+    // starts, so the compiler depfiles see edits directly. (Stamping the
+    // directory would rebuild the PCH whenever a top-level entry moved.)
     const modeName = source.kind === "in-tree" ? "in-tree" : "local";
-    assert(existsSync(sourceStamp ?? stampDir), `${modeName} dep "${dep.name}" source not found at ${stampDir}`, {
+    assert(existsSync(srcDir), `${modeName} dep "${dep.name}" source not found at ${srcDir}`, {
       hint:
         source.kind === "in-tree"
-          ? `Expected ${stampFile || "source"} at ${source.path}/ — check deps/${dep.name}.ts`
+          ? `Expected source at ${source.path}/ — check deps/${dep.name}.ts`
           : (source.hint ?? `Clone the dep to vendor/${dep.name}/ manually`),
     });
   }
 
   // ─── Resolve fetchDeps → order-only inputs of this dep's compiles ───
-  // Deps whose headers this one includes (a dep → zlib's generated
-  // zlib.h): they must exist first; the depfiles track their content.
+  // Deps whose headers this one includes (lsquic → BoringSSL's
+  // ssl.h): they must exist first; the depfiles track their content.
   const fetchDepStamps = (dep.fetchDeps ?? []).flatMap(d => {
     const r = resolved.get(d);
     assert(r, `${dep.name}: fetchDeps references '${d}' but it wasn't resolved first — fix allDeps ordering`);
@@ -902,13 +753,8 @@ export function resolveDep(
   let outputs: string[];
   let checks: string[] = [];
   let generatedHeaders: string[] = [];
-  let configureInputs: string[] = [];
 
-  if (buildSpec.kind === "cargo") {
-    const result = emitCargo(n, cfg, dep.name, buildSpec, { srcDir, sourceStamp: sourceStamp! }); // .ref or Cargo.toml
-    libs = result.libs;
-    outputs = result.libs;
-  } else if (buildSpec.kind === "nested-cmake") {
+  if (buildSpec.kind === "nested-cmake") {
     assert(source.kind === "github-archive", `${dep.name}: a nested-cmake dep is built from its fetched archive`);
     const result = emitNestedCmake(n, cfg, dep.name, buildSpec, {
       srcDir,
@@ -928,7 +774,6 @@ export function resolveDep(
     // are link inputs, not include-order dependencies).
     outputs = result.headerOutputs;
     generatedHeaders = buildSpec.consumerOutputs ?? [];
-    configureInputs = buildSpec.configureInputs ?? [];
   } else {
     // No build step. The fetch stamp (if any) is the only output.
     libs = [];
@@ -954,20 +799,19 @@ export function resolveDep(
     defines: provides.defines ?? [],
     outputs,
     generatedHeaders,
-    configureInputs,
     checks,
   };
 }
 
 /**
- * Emit a ninja fetch rule. Returns absolute path to the .ref stamp.
+ * Emit a fetch edge. Returns absolute path to the .ref stamp.
  *
  * The .ref stamp contains the "source identity": hash(commit + patch contents).
- * If the identity matches what's on disk, fetch is a no-op (and restat kicks in).
+ * If the identity matches what's on disk, fetch is a no-op.
  * If it doesn't match, fetch blows away the source dir and re-extracts.
  */
 function emitFetch(
-  n: Ninja,
+  n: Graph,
   cfg: Config,
   name: DepName,
   source: Extract<Source, { kind: "github-archive" }>,
@@ -978,37 +822,23 @@ function emitFetch(
   const refStamp = resolve(srcDir, ".ref");
   const patchPaths = patches.map(p => resolve(cfg.cwd, p));
 
-  // ─── Preemptive stale-source cleanup ───
-  // If vendor/<dep>/ exists but .ref is missing OR doesn't match the
-  // expected identity, wipe the source dir NOW (configure-time, before
-  // ninja starts). This forces header files to be missing when ninja does
-  // its startup stat, correctly marking .o files that depend on them as
-  // dirty — so they recompile on THIS build, not the next one.
-  //
-  // Without this: ninja stats everything at startup. Stale headers still
-  // have OLD mtimes. .o files look clean. Fetch runs, headers get NEW
-  // mtimes. Too late — ninja already scheduled .o as clean. You'd need
-  // a SECOND build to pick up the header changes. This closes that gap.
-  //
-  // Only deletes when identity is demonstrably wrong — normal no-op
-  // builds skip it (identity matches, nothing touched).
-  invalidateStaleSource(srcDir, refStamp, source.commit, patchPaths);
+  invalidateStaleSource(n, refStamp, source.commit, patchPaths);
 
   n.build({
     outputs: [refStamp],
-    // Source files our graph compiles. Declaring them as outputs tells
-    // ninja "fetch creates these" — otherwise ninja errors "missing and no
-    // known rule to make it" on fresh checkouts.
+    // Source files our graph compiles. On a fresh checkout they are
+    // missing, which an input may only be if an edge writes it.
     ...(compiledSources.length > 0 && { implicitOutputs: compiledSources }),
     rule: "dep_fetch",
     inputs: [],
     // fetch-cli.ts (which has fetchDep) + patch files. Not this file —
-    // it's configure-time ninja emission, not fetch logic.
+    // it's configure-time emission, not fetch logic.
     implicitInputs: [fetchCliPath, ...patchPaths],
     vars: {
       name,
       repo: source.repo,
       commit: source.commit,
+      sha256: quote(source.sha256, cfg.host.os === "windows"),
       dest: srcDir,
       cache: resolve(cfg.cacheDir, "tarballs"),
       // Pass patches space-separated. Shell-safe because patch paths are
@@ -1017,10 +847,14 @@ function emitFetch(
     },
   });
 
-  // Phony convenience target: `ninja clone-<name>`
+  // Phony convenience target: `--target=clone-<name>`
   n.phony(`clone-${name}`, [refStamp]);
 
   return refStamp;
+}
+
+function prebuiltStamp(cfg: Config, name: DepName, source: Extract<Source, { kind: "prebuilt" }>): string {
+  return resolve(source.destDir ?? depSourceDir(cfg, name), ".identity");
 }
 
 /**
@@ -1031,7 +865,7 @@ function emitFetch(
  * to the extracted directory (`destDir` or the default `vendor/<name>/`).
  */
 function emitPrebuilt(
-  n: Ninja,
+  n: Graph,
   cfg: Config,
   name: DepName,
   source: Extract<Source, { kind: "prebuilt" }>,
@@ -1040,7 +874,7 @@ function emitPrebuilt(
   // Dest dir: default to vendor/<name>/, but deps like WebKit override to
   // a shared cache location (WebKit's ~200MB, you don't want it per-buildDir).
   const destDir = source.destDir ?? depSourceDir(cfg, name);
-  const stamp = resolve(destDir, ".identity");
+  const stamp = prebuiltStamp(cfg, name, source);
 
   // Libs: prebuilt tarballs ship full filenames — `provides.libs` entries
   // are taken as-is relative to destDir.
@@ -1051,13 +885,14 @@ function emitPrebuilt(
     return inc === "." ? destDir : resolve(destDir, inc);
   });
 
+  const pin = source.sha256 ?? source.sha256sums;
+
   // Outputs: stamp + all libs and files. Stamp is the explicit output; the
-  // rest are implicit (so deleting them correctly retriggers fetch, and restat
-  // prunes downstream when fetch was a no-op).
+  // rest are implicit (so deleting them correctly retriggers fetch).
   n.build({
     outputs: [stamp],
     // .sha256: a checkout with no pin for this version can have filled the shared cache since.
-    implicitOutputs: [...libs, ...files, ...(source.sha256sums !== undefined ? [resolve(destDir, ".sha256")] : [])],
+    implicitOutputs: [...libs, ...files, ...(pin !== undefined ? [resolve(destDir, ".sha256")] : [])],
     rule: "dep_fetch_prebuilt",
     inputs: [],
     // Not download.ts: it has a lot of shared helpers — editing
@@ -1068,7 +903,7 @@ function emitPrebuilt(
       url: source.url,
       dest: destDir,
       identity: source.identity,
-      sha256sums: source.sha256sums !== undefined ? quote(source.sha256sums, cfg.host.os === "windows") : "-",
+      pin: quote(pin ?? "-", cfg.host.os === "windows"),
       // Space-separated relative paths. No quoting needed — paths are
       // under our control (include/node/openssl etc.), no spaces.
       rm_paths: (source.rmAfterExtract ?? []).join(" "),
@@ -1085,9 +920,7 @@ function emitPrebuilt(
     const { lib, symbols } = provides.requireDefined;
     assert(provides.libs.includes(lib), `${name}: requireDefined.lib ${lib} is not one of its libs`);
     assert(symbols.length > 0, `${name}: requireDefined.symbols is empty`);
-    const buildDir = depBuildDir(cfg, name);
-    mkdirSync(buildDir, { recursive: true });
-    checks.push(resolve(buildDir, ".defined-symbols-checked"));
+    checks.push(resolve(depBuildDir(cfg, name), ".defined-symbols-checked"));
     n.build({
       outputs: checks,
       rule: "dep_check_defined",
@@ -1103,11 +936,57 @@ function emitPrebuilt(
     objects: [],
     checks,
     generatedHeaders: [],
-    configureInputs: provides.contentsDecideGraph ? [stamp] : [],
     includes,
     defines: provides.defines ?? [],
     outputs,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Direct — compile sources inline into our graph
+// ---------------------------------------------------------------------------
+
+interface EmitDirectInput {
+  srcDir: string;
+  /** Fetch `.ref` stamp; undefined for local/in-tree sources (already on disk). */
+  sourceStamp: string | undefined;
+  fetchDepStamps: string[];
+}
+
+/**
+ * bun's PIC policy for a dep's objects, the same its own get in flags.ts.
+ * pic → -fPIC, and Android always (PIE-only platform); hardened → the -fPIE of
+ * `hardeningFlags` stands; otherwise on unix undo
+ * the building clang's PIC/PIE default to match the non-PIE final binary. Not
+ * only apple-clang has one: distro clangs (Arch, Fedora, Alpine, Homebrew)
+ * default to PIE, which made every dep PIC when built there (.data.rel.ro
+ * 541 KB instead of 109 KB, 4-7% more pages touched at startup) while CI's
+ * apt.llvm.org clang did not.
+ */
+function picFlags(cfg: Config, pic: boolean | undefined): string[] {
+  if (pic || cfg.abi === "android") return cfg.windows ? [] : ["-fPIC"];
+  if (cfg.hardened) return [];
+  return cfg.unix ? ["-fno-pic", "-fno-pie"] : [];
+}
+
+/**
+ * The complete compile flags for a source group's C and C++ TUs: the dep
+ * globals (computeDepFlags), bun's PIC policy, then the group's includes and
+ * flags. Also what an edge outside the dep uses to compile against a dep the
+ * way the dep compiles itself (bun.ts's jsc shell).
+ */
+export function groupCompileFlags(
+  cfg: Config,
+  srcDir: string,
+  g: Pick<SourceGroup, "includes" | "cflags" | "cxxflags">,
+): { c: string[]; cxx: string[] } {
+  const depFlags = computeDepFlags(cfg);
+  const common = [
+    ...picFlags(cfg, false),
+    ...(g.includes ?? []).map(i => `-I${quote(resolve(srcDir, i), cfg.host.os === "windows")}`),
+    ...(g.cflags ?? []),
+  ];
+  return { c: [...depFlags.cflags, ...common], cxx: [...depFlags.cxxflags, ...common, ...(g.cxxflags ?? [])] };
 }
 
 interface EmitNestedCmakeInput {
@@ -1120,7 +999,7 @@ interface EmitNestedCmakeInput {
 }
 
 /**
- * Emit ninja configure + build rules for a nested cmake project.
+ * Emit configure and build rules for a nested CMake project.
  * Returns resolved absolute library paths.
  *
  * Parabun: upstream compiles every dep directly now. libpng and libopus stay
@@ -1128,7 +1007,7 @@ interface EmitNestedCmakeInput {
  * config defines for every target the fork ships.
  */
 function emitNestedCmake(
-  n: Ninja,
+  n: Graph,
   cfg: Config,
   name: DepName,
   spec: NestedCmakeBuild,
@@ -1148,9 +1027,6 @@ function emitNestedCmake(
   args.push(`-DCMAKE_C_COMPILER=${slash(cfg.cc)}`);
   args.push(`-DCMAKE_CXX_COMPILER=${slash(cfg.cxx)}`);
   args.push(`-DCMAKE_AR=${slash(cfg.ar)}`);
-  if (cfg.ranlib !== undefined) {
-    args.push(`-DCMAKE_RANLIB=${slash(cfg.ranlib)}`);
-  }
   if (cfg.linux && cfg.ld) {
     args.push(`-DCMAKE_EXE_LINKER_FLAGS=--ld-path=${cfg.ld}`);
     args.push(`-DCMAKE_SHARED_LINKER_FLAGS=--ld-path=${cfg.ld}`);
@@ -1160,7 +1036,6 @@ function emitNestedCmake(
     // the linker searches PATH, not the compiler's directory.
     args.push(`-DCMAKE_LINKER=${slash(cfg.ld)}`);
     if (cfg.rc !== undefined) args.push(`-DCMAKE_RC_COMPILER=${slash(cfg.rc)}`);
-    if (cfg.mt !== undefined) args.push(`-DCMAKE_MT=${slash(cfg.mt)}`);
   }
   if (cfg.ccache !== undefined) {
     args.push(`-DCMAKE_C_COMPILER_LAUNCHER=${slash(cfg.ccache)}`);
@@ -1228,7 +1103,7 @@ function emitNestedCmake(
     outputs: [cacheFile],
     rule: "dep_configure",
     inputs: [],
-    implicitInputs: [sourceStamp, cfg.cmake],
+    implicitInputs: [sourceStamp, ...(cfg.cmake ? [cfg.cmake] : [])],
     orderOnlyInputs: fetchDepStamps,
     vars: {
       name,
@@ -1259,208 +1134,6 @@ function emitNestedCmake(
   return { libs };
 }
 
-interface EmitCargoInput {
-  srcDir: string;
-  sourceStamp: string;
-}
-
-/**
- * Emit a ninja build rule for a cargo project. Returns the single static lib
- * cargo produces.
- *
- * Cargo's build model is self-contained — no separate configure step. We
- * just point it at a manifest dir, set the target dir, and let it resolve
- * everything. Its own incremental build is reliable, so restat=1 on the
- * rule keeps our downstream no-ops fast.
- */
-function emitCargo(n: Ninja, cfg: Config, name: DepName, spec: CargoBuild, input: EmitCargoInput): { libs: string[] } {
-  const hostWin = cfg.host.os === "windows";
-  assert(cfg.cargo !== undefined, `dep "${name}" requires cargo but no rust toolchain was found`, {
-    hint: "Install rust: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh",
-  });
-
-  const { srcDir, sourceStamp } = input;
-  const manifestDir = resolve(srcDir, spec.manifestDir);
-  const targetDir = depBuildDir(cfg, name);
-  const profile = cfg.release ? "release" : "debug";
-
-  // ─── Resolve output path ───
-  // Cargo's staticlib output layout:
-  //   <target-dir>/<profile>/{lib}<name>.{a,lib}           (no --target)
-  //   <target-dir>/<triple>/<profile>/{lib}<name>.{a,lib}  (with --target)
-  // Follows platform convention (cfg.libPrefix/libSuffix).
-  const outSubdir = spec.rustTarget ? join(spec.rustTarget, profile) : profile;
-  const lib = resolve(targetDir, outSubdir, `${cfg.libPrefix}${spec.libName}${cfg.libSuffix}`);
-
-  // ─── Build args ───
-  const args: string[] = ["--locked", "--target-dir", targetDir];
-  if (cfg.release) args.push("--release");
-  if (spec.rustTarget) args.push("--target", spec.rustTarget);
-
-  // ─── Environment ───
-  // CARGO_ENCODED_RUSTFLAGS: the separator is U+001F (unit separator), not
-  // space. This is cargo's way of passing multi-argument flags unambiguously.
-  const env: Record<string, string> = {
-    CARGO_TERM_COLOR: "always",
-  };
-  if (cfg.cargoHome !== undefined) env.CARGO_HOME = cfg.cargoHome;
-  if (cfg.rustupHome !== undefined) env.RUSTUP_HOME = cfg.rustupHome;
-  // Pin the toolchain explicitly. `vendor/` is commonly a symlink shared
-  // across worktrees; rustup's directory walk from manifestDir resolves
-  // through the symlink and picks up the *target* worktree's
-  // `rust-toolchain.toml`. The dep then bundles a libstd that doesn't match
-  // the workspace staticlib's, and the link dies on duplicate
-  // `rust_eh_personality`. RUSTUP_TOOLCHAIN overrides the directory walk.
-  if (cfg.rustToolchain !== undefined) env.RUSTUP_TOOLCHAIN = cfg.rustToolchain;
-
-  // Path remapping (CI reproducibility) — mirrors the C/C++
-  // `-ffile-prefix-map` entries in flags.ts and the same block in rust.ts,
-  // so vendored Rust deps built here (lol-html) don't embed the absolute
-  // checkout path in `file!()`/panic locations/debuginfo either.
-  const rustflags: string[] = [...(spec.rustflags ?? [])];
-  if (cfg.ci) {
-    rustflags.push(`--remap-path-prefix=${cfg.cwd}=.`);
-    rustflags.push(`--remap-path-prefix=${cfg.vendorDir}=vendor`);
-  }
-
-  // Windows: pin the linker to MSVC's link.exe. Without this, if Git Bash
-  // is in PATH, its /usr/bin/link (GNU hard-link tool) shadows the real
-  // linker and cargo's link step fails with a baffling error.
-  if (cfg.windows && cfg.msvcLinker !== undefined) {
-    // Triple-specific linker env var. Cargo reads CARGO_TARGET_<TRIPLE>_LINKER
-    // where <TRIPLE> is uppercased with hyphens→underscores.
-    const triple = spec.rustTarget ?? (cfg.arm64 ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc");
-    const envKey = `CARGO_TARGET_${triple.toUpperCase().replace(/-/g, "_")}_LINKER`;
-    env[envKey] = cfg.msvcLinker;
-  }
-
-  // Linux arm64 cross-compile from x86_64: drive the link through clang
-  // with our --target / --sysroot flags so cargo's link step uses the
-  // staged jammy sysroot (glibc 2.35) instead of the host's noble
-  // toolchain (glibc 2.39). Without -fuse-ld=lld, clang would invoke
-  // /usr/bin/ld (host x86_64 binutils), which can't handle aarch64
-  // objects (EM: 183 mismatch). Para-specific path; upstream's
-  // cfg.crossTarget block below handles Android + FreeBSD.
-  if (cfg.linux && cfg.arm64 && cfg.host.arch !== "aarch64" && spec.rustTarget) {
-    const triple = spec.rustTarget.toUpperCase().replace(/-/g, "_");
-    env[`CARGO_TARGET_${triple}_LINKER`] = cfg.cc;
-    rustflags.push(
-      "-C",
-      "link-arg=-fuse-ld=lld",
-      "-C",
-      "link-arg=--target=aarch64-linux-gnu",
-      "-C",
-      "link-arg=--sysroot=/raid/parabun/.cache/jammy-arm64-sysroot/root",
-      "-C",
-      "link-arg=--gcc-install-dir=/raid/parabun/.cache/jammy-arm64-sysroot/root/usr/lib/gcc/aarch64-linux-gnu/12",
-    );
-  }
-
-  if (rustflags.length > 0) {
-    // \x1f separator is cargo's deliberate encoding — see
-    // CARGO_ENCODED_RUSTFLAGS docs.
-    env.CARGO_ENCODED_RUSTFLAGS = rustflags.join("\x1f");
-  }
-
-  // Cross-compile (Android / FreeBSD via cfg.crossTarget): cargo's default
-  // `cc` linker can't handle the foreign ELF objects. Use our clang as the
-  // linker driver and pass --target/--sysroot through, same as the C/C++
-  // deps do via globalFlags. The cdylib output also wants -lunwind, which
-  // lives in the NDK's bundled clang resource dir (not the sysroot), so we
-  // add that -L too. Mutually exclusive with the linux-arm64 branch above
-  // — that path doesn't set cfg.crossTarget.
-  if (cfg.crossTarget !== undefined && spec.rustTarget !== undefined) {
-    const envKey = `CARGO_TARGET_${spec.rustTarget.toUpperCase().replace(/-/g, "_")}_LINKER`;
-    env[envKey] = cfg.cc;
-    const linkArgs = [`-Clink-arg=--target=${cfg.crossTarget}`];
-    if (cfg.sysroot !== undefined) linkArgs.push(`-Clink-arg=--sysroot=${cfg.sysroot}`);
-    if (cfg.androidNdkRuntimeDir !== undefined) {
-      const llvmArch = cfg.arm64 ? "aarch64" : "x86_64";
-      linkArgs.push(`-Clink-arg=-L${join(cfg.androidNdkRuntimeDir, llvmArch)}`);
-    }
-    env.CARGO_ENCODED_RUSTFLAGS = [...rustflags, ...linkArgs].join("\x1f");
-  }
-
-  // ─── Emit build node ───
-  // dep_cargo_cross prepends `rustup target add` for cross targets.
-  const cross = cfg.crossTarget !== undefined && spec.rustTarget !== undefined;
-  const node = {
-    outputs: [lib],
-    inputs: [],
-    // Rebuild if source changed, cargo binary changed, or the pinned
-    // toolchain changed. Cargo's own dependency tracking handles file-level
-    // granularity below manifestDir. `rust-toolchain.toml` matters because
-    // the dep's staticlib bundles a copy of libstd — if the workspace
-    // staticlib is built with a different nightly, the two archives carry
-    // mismatched std hashes and both get pulled into the link, colliding on
-    // unmangled symbols like `rust_eh_personality`.
-    implicitInputs: [sourceStamp, cfg.cargo, resolve(cfg.cwd, "rust-toolchain.toml")],
-  };
-  const vars = {
-    name,
-    manifestdir: manifestDir,
-    args: quoteArgs(args, hostWin),
-    // stream.ts's --env=K=V format. Values platform-quoted since ninja
-    // passes the command line through the host's argv parser; stream.ts
-    // receives them as proper argv entries.
-    env: Object.entries(env)
-      .map(([k, v]) => `--env=${k}=${quote(v, hostWin)}`)
-      .join(" "),
-  };
-  if (cross) n.build({ ...node, rule: "dep_cargo_cross", vars: { ...vars, rust_target: spec.rustTarget! } });
-  else n.build({ ...node, rule: "dep_cargo", vars });
-  n.phony(name, [lib]);
-
-  return { libs: [lib] };
-}
-
-// ---------------------------------------------------------------------------
-// Direct — compile sources inline into our ninja graph
-// ---------------------------------------------------------------------------
-
-interface EmitDirectInput {
-  srcDir: string;
-  /** Fetch `.ref` stamp; undefined for local/in-tree sources (already on disk). */
-  sourceStamp: string | undefined;
-  fetchDepStamps: string[];
-}
-
-/**
- * bun's PIC policy for a dep's objects, the same its own get in flags.ts.
- * pic → -fPIC, and Android always (PIE-only platform); hardened → the -fPIE of
- * `hardeningFlags` stands; otherwise on unix undo
- * the building clang's PIC/PIE default to match the non-PIE final binary. Not
- * only apple-clang has one: distro clangs (Arch, Fedora, Alpine, Homebrew)
- * default to PIE, which made every dep PIC when built there (.data.rel.ro
- * 541 KB instead of 109 KB, 4-7% more pages touched at startup) while CI's
- * apt.llvm.org clang did not.
- */
-function picFlags(cfg: Config, pic: boolean | undefined): string[] {
-  if (pic || cfg.abi === "android") return cfg.windows ? [] : ["-fPIC"];
-  if (cfg.hardened) return [];
-  return cfg.unix ? ["-fno-pic", "-fno-pie"] : [];
-}
-
-/**
- * The complete compile flags for a source group's C and C++ TUs: the dep
- * globals (computeDepFlags), bun's PIC policy, then the group's includes and
- * flags. Also what an edge outside the dep uses to compile against a dep the
- * way the dep compiles itself (bun.ts's jsc shell).
- */
-export function groupCompileFlags(
-  cfg: Config,
-  srcDir: string,
-  g: Pick<SourceGroup, "includes" | "cflags" | "cxxflags">,
-): { c: string[]; cxx: string[] } {
-  const depFlags = computeDepFlags(cfg);
-  const common = [
-    ...picFlags(cfg, false),
-    ...(g.includes ?? []).map(i => `-I${quote(resolve(srcDir, i), cfg.host.os === "windows")}`),
-    ...(g.cflags ?? []),
-  ];
-  return { c: [...depFlags.cflags, ...common], cxx: [...depFlags.cxxflags, ...common, ...(g.cxxflags ?? [])] };
-}
-
 /**
  * Compile a dep's sources directly — no cmake/cargo sub-process.
  *
@@ -1468,8 +1141,8 @@ export function groupCompileFlags(
  * (computeDepFlags) underneath the dep's own flags, so ASAN/opt/target stay
  * consistent with the rest of the build. Objects land under obj/vendor/<name>/
  * (via objectPath) and go onto bun's link line. `groups` are further flag
- * sets; `steps` add generators and target executables, and ninja orders
- * everything by the paths the steps and groups name.
+ * sets; `steps` add generators and target executables, and everything is
+ * ordered by the paths the steps and groups name.
  *
  * If spec.codegen is set, first compile+link the tool WITHOUT sanitizers,
  * run it to produce the header, and make all library objects depend on it.
@@ -1477,7 +1150,7 @@ export function groupCompileFlags(
  * are disposable and inherit compiler-rt/OS incompatibilities for no gain.
  */
 function emitDirect(
-  n: Ninja,
+  n: Graph,
   cfg: Config,
   name: DepName,
   spec: DirectBuild,
@@ -1487,8 +1160,6 @@ function emitDirect(
   const buildDir = depBuildDir(cfg, name);
   const hostWin = cfg.host.os === "windows";
   const q = (p: string) => quote(p, hostWin);
-
-  n.comment(`─── ${name} (direct) ───`);
 
   // Library flags: globals (includes ASAN when cfg.asan) + dep's own includes
   // and defines. `lang` picks the flag set; the compile function is chosen
@@ -1507,33 +1178,28 @@ function emitDirect(
   const orderOnly = [...(sourceStamp === undefined ? [] : [sourceStamp]), ...fetchDepStamps];
 
   // ─── Generated headers (optional) ───
-  // Literal-string headers are written at configure time via writeIfChanged
-  // (mtime only moves when contents change). HeaderSubst headers become
-  // ninja edges — their template lives in srcDir, which doesn't exist
-  // until fetch runs. Either way buildDir goes on -I and the outputs are
-  // implicit inputs to every cc edge.
+  // Written at configure time via writeIfChanged (mtime only moves when
+  // contents change).
   const headers = Object.entries(spec.headers ?? {});
   const needsBuildDirInc = headers.length > 0 || spec.codegen !== undefined;
   const generated: string[] = [];
-  if (headers.length > 0) {
-    mkdirSync(buildDir, { recursive: true });
-    for (const [h, body] of headers) {
-      const out = resolve(buildDir, h);
-      if (typeof body === "string") {
-        writeIfChanged(out, body === "" ? "/* stub — generated at configure */\n" : body);
-      } else {
-        n.build({
-          outputs: [out],
-          rule: "dep_subst",
-          inputs: [resolve(srcDir, body.from)],
-          implicitInputs: [fetchCliPath],
-          orderOnlyInputs: orderOnly,
-          vars: { pairs: quoteArgs((body.replace ?? []).flat(), hostWin) },
-        });
-        generated.push(out);
-      }
+  for (const [h, body] of headers) {
+    const out = resolve(buildDir, h);
+    if (typeof body === "string") {
+      n.file(out, body === "" ? "/* stub — generated at configure */\n" : body);
+    } else {
+      n.build({
+        outputs: [out],
+        rule: "dep_subst",
+        inputs: [resolve(srcDir, body.from)],
+        implicitInputs: [fetchCliPath],
+        orderOnlyInputs: orderOnly,
+        vars: { pairs: quoteArgs((body.replace ?? []).flat(), hostWin) },
+      });
+      generated.push(out);
     }
   }
+  for (const path of spec.stale ?? []) n.remove(path);
 
   // ─── Codegen (optional) ───
   let generatedHeader: string | undefined;
@@ -1541,7 +1207,7 @@ function emitDirect(
     const cg = spec.codegen;
     const toolSrc = resolve(srcDir, cg.tool);
     // Host exe suffix: clang on Windows auto-appends .exe to `-o foo`, so
-    // the ninja output name must match or the edge is permanently dirty.
+    // the output name must match or the edge is permanently dirty.
     const toolOut = resolve(buildDir, `codegen-tool${cfg.host.exeSuffix}`);
 
     // Host tool: runs at build time to generate headers, so it must target
@@ -1572,6 +1238,7 @@ function emitDirect(
       outputs: [generatedHeader],
       rule: "dep_codegen",
       inputs: [toolExe],
+      implicitInputs: argv.filter(a => a !== generatedHeader),
       vars: {
         name,
         cwd: srcDir,
@@ -1582,11 +1249,10 @@ function emitDirect(
   }
 
   // ─── Compile + archive ───
-  // Generated headers (codegen + subst) are implicit inputs to every .o —
-  // library sources include them. buildDir goes on -I so #include "foo.h"
-  // finds literal, subst, and codegen headers alike.
-  if (generatedHeader !== undefined) generated.push(generatedHeader);
-  const implicit = generated;
+  // The codegen header is an implicit input to every .o — library sources
+  // include it. buildDir goes on -I so #include "foo.h" finds literal and
+  // codegen headers alike.
+  const implicit = generatedHeader === undefined ? generated : [...generated, generatedHeader];
   const genInc = needsBuildDirInc ? [`-I${q(buildDir)}`] : [];
 
   const objects = spec.sources.map(s => {
@@ -1595,7 +1261,7 @@ function emitDirect(
     const abs = resolve(srcDir, path);
     // .asm → nasm() (NASM syntax, x64). .c/.S → cc() (clang's
     // integrated assembler handles .S), prepending `-x c++` when lang:"cxx"
-    // forces a C source through the C++ frontend (mimalloc). Everything
+    // forces a C source through the C++ frontend. Everything
     // else (.cc/.cpp/.cxx) → cxx().
     if (path.endsWith(".asm")) {
       return nasm(n, cfg, abs, { flags: [...(spec.nasmflags ?? []), ...extra], orderOnlyInputs: orderOnly });
@@ -1603,7 +1269,13 @@ function emitDirect(
     const isC = path.endsWith(".c");
     const isAsm = path.endsWith(".S");
     const opts = {
-      flags: [...(isC && isCxx ? ["-x", "c++"] : []), ...libFlags, ...genInc, ...extra],
+      flags: [
+        ...(isC && isCxx ? ["-x", "c++"] : []),
+        ...libFlags,
+        ...(isAsm || (isC && !isCxx) ? [] : (spec.cxxflags ?? [])),
+        ...genInc,
+        ...extra,
+      ],
       orderOnlyInputs: orderOnly,
       implicitInputs: implicit,
     };
@@ -1619,18 +1291,16 @@ function emitDirect(
   const steps = spec.steps ?? [];
   for (const step of steps) {
     if (step.kind === "exe") continue;
-    const streamOpts = [
-      `--cwd=${step.cwd}`,
-      ...Object.entries(step.env ?? {}).map(([k, v]) => `--env=${k}=${v}`),
-      ...(step.stdout ? [`--stdout=${step.outputs[0]}`] : []),
-    ];
+    const byBun = step.cmd[0] === cfg.bun;
     n.build({
       outputs: step.outputs,
       ...(step.implicitOutputs !== undefined && { implicitOutputs: step.implicitOutputs }),
-      rule: "dep_gen",
+      rule: byBun ? "dep_gen_bun" : "dep_gen",
       inputs: step.inputs,
       orderOnlyInputs: orderOnly,
-      vars: { name, desc: step.desc, opts: quoteArgs(streamOpts, hostWin), cmd: quoteArgs(step.cmd, hostWin) },
+      ...(step.env !== undefined && { env: step.env }),
+      stdoutIsOutput: step.stdout === true,
+      vars: { name, cwd: step.cwd, desc: step.desc, cmd: quoteArgs(step.cmd.slice(Number(byBun)), hostWin) },
     });
   }
 
@@ -1720,26 +1390,15 @@ function emitDirect(
   // archive. With cfg.archiveDeps the old per-dep .a is produced instead
   // (useful for bisecting duplicate-symbol issues, since a .a only
   // contributes members the linker actually pulls).
+  // What downstream waits on for the headers: the generated one and the fetch stamp, not the .o files.
+  const headerOutputs = sourceStamp === undefined ? implicit : [...implicit, sourceStamp];
   if (cfg.archiveDeps) {
-    // ar's output dir + the per-source obj dirs both need pre-creating —
-    // configure.ts:mkdirAll only sees `output.objects`, which is empty
-    // in this branch.
-    mkdirSync(buildDir, { recursive: true });
-    for (const o of objects) mkdirSync(resolve(o, ".."), { recursive: true });
     const lib = ar(n, cfg, join("deps", name, `${cfg.libPrefix}${name}${cfg.libSuffix}`), objects, checks);
     n.phony(name, [lib]);
-    return { libs: [lib, ...(spec.libs ?? [])], objects: [], headerOutputs: [lib], checks };
+    return { libs: [lib, ...(spec.libs ?? [])], objects: [], headerOutputs: [lib, ...headerOutputs], checks };
   }
   n.phony(name, [...objects, ...checks]);
-  // headerOutputs: what downstream needs to wait on for HEADERS to be
-  // ready. For no-archive direct deps that's the generated header set
-  // (subst/literal/codegen) plus the fetch stamp — not the .o files.
-  return {
-    libs: spec.libs ?? [],
-    objects,
-    headerOutputs: sourceStamp === undefined ? generated : [...generated, sourceStamp],
-    checks,
-  };
+  return { libs: spec.libs ?? [], objects, headerOutputs, checks };
 }
 
 /**
@@ -1747,7 +1406,7 @@ function emitDirect(
  * the stamp, or nothing when llvm-nm is unavailable.
  */
 function emitForbidUndefined(
-  n: Ninja,
+  n: Graph,
   cfg: Config,
   name: DepName,
   symbols: readonly string[],
@@ -1757,7 +1416,6 @@ function emitForbidUndefined(
   assert(symbols.length > 0, `${name}: forbidUndefined is empty`);
   if (cfg.nm === undefined) return [];
 
-  mkdirSync(buildDir, { recursive: true });
   const stamp = resolve(buildDir, ".undefined-symbols-checked");
   n.build({
     outputs: [stamp],

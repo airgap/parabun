@@ -33,7 +33,7 @@ struct MatchArmMeta<'a> {
 // The 30+ per-token `t_*` helpers are private; only `parse_prefix` is surfaced. Helper
 // names pfx_-prefixed to avoid colliding with parseStmt.rs / parseSuffix.rs mixins on the same `P`.
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn pfx_t_super(p: &mut Self, level: Level) -> PResult<Expr> {
         let loc = p.lexer.loc();
         let super_range = p.lexer.range();
@@ -58,7 +58,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         Ok(p.new_expr(E::Super {}, loc))
     }
 
-    fn pfx_t_open_paren(p: &mut Self, level: Level, flags: EFlags) -> PResult<Expr> {
+    fn pfx_t_open_paren(
+        p: &mut Self,
+        level: Level,
+        errors: Option<&mut DeferredErrors>,
+        flags: EFlags,
+    ) -> PResult<Expr> {
         let loc = p.lexer.loc();
         p.lexer.next()?;
 
@@ -83,11 +88,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             return Ok(value);
         }
 
+        if Self::IS_TYPESCRIPT_ENABLED
+            && let Some(errors) = errors
+        {
+            errors.has_erased_syntax = true;
+        }
         let result = p.parse_paren_expr(
             loc,
             level,
             ParenExprOpts {
-                is_after_question_and_before_colon: flags == EFlags::AfterQuestionAndBeforeColon,
+                flags,
                 ..Default::default()
             },
         );
@@ -208,9 +218,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
         };
 
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, arrow_loc)?;
-        let param_ref = p.declare_symbol(symbol::Kind::Constant, dot_loc, b"__pcv")?;
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionBody, dot_loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, arrow_loc);
+        let param_ref = p.declare_symbol(symbol::Kind::Constant, dot_loc, b"__pcv");
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionBody, dot_loc);
 
         // Run the suffix loop on the synthetic param so the leading `.` and any
         // following members/indexes/calls fold into the arrow body.
@@ -360,8 +370,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let body_loc = bun_ast::Loc {
             start: range_loc.start + 1,
         };
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, arrow_loc)?;
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionBody, body_loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, arrow_loc);
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionBody, body_loc);
 
         let n = keys.len();
         let args_slice: &'a mut [G::Arg];
@@ -378,7 +388,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let tmp_name: &'a [u8] = bun_alloc::arena_format!(in p.arena, "__pb{}", i)
                     .into_bump_str()
                     .as_bytes();
-                let tmp_ref = p.declare_symbol(symbol::Kind::Constant, body_loc, tmp_name)?;
+                let tmp_ref = p.declare_symbol(symbol::Kind::Constant, body_loc, tmp_name);
                 let binding = p.b(B::Identifier { r#ref: tmp_ref }, body_loc);
                 items.push(ArrayBinding {
                     binding,
@@ -469,7 +479,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
             let name_loc = p.lexer.loc();
             let name = p.lexer.identifier;
-            let binding_ref = p.declare_symbol(symbol::Kind::Constant, name_loc, name)?;
+            let binding_ref = p.declare_symbol(symbol::Kind::Constant, name_loc, name);
             p.lexer.next()?;
             // `parallel let x: T = …` — skip the TS annotation.
             if Self::IS_TYPESCRIPT_ENABLED && p.lexer.token == T::TColon {
@@ -568,7 +578,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
             p.lexer.expect(T::TEquals)?;
             let rhs = p.parse_expr(Level::Comma)?;
-            let r = p.declare_symbol(symbol::Kind::Constant, name_loc, name)?;
+            let r = p.declare_symbol(symbol::Kind::Constant, name_loc, name);
             names.push((name_loc, r));
             values.push(rhs);
             if p.lexer.token != T::TComma {
@@ -584,7 +594,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             let temp_name: &'a [u8] = bun_alloc::arena_format!(in p.arena, "__pu_{}", i)
                 .into_bump_str()
                 .as_bytes();
-            temps.push(p.declare_symbol(symbol::Kind::Constant, loc, temp_name)?);
+            temps.push(p.declare_symbol(symbol::Kind::Constant, loc, temp_name));
         }
 
         // await Promise.all([rhs0, rhs1, ...])
@@ -709,16 +719,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             start: match_loc.start + 2,
         };
 
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, args_loc)?;
-        let m_ref = p.declare_symbol(symbol::Kind::Hoisted, args_loc, m_name)?;
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionBody, body_loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, args_loc);
+        let m_ref = p.declare_symbol(symbol::Kind::Hoisted, args_loc, m_name);
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionBody, body_loc);
         // Push the block that wraps the arrow body BEFORE arm parsing and keep
         // it current while arms parse. visit's `s_block`/`s_switch` handler
         // pushes this block right after function_body; if we delayed the push,
         // a nested `match` in an arm RHS would inject scopes BETWEEN body and
         // block at parse-time and visit would diverge (panic "Scope mismatch").
         // Keeping it current also parents inner-arm scopes into the block.
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, switch_body_loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, switch_body_loc);
 
         let arg_binding = p.b(B::Identifier { r#ref: m_ref }, args_loc);
         let args: &'a mut [G::Arg] = p.arena.alloc_slice_fill_with(1, |_| G::Arg {
@@ -1485,7 +1495,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             // call to a `pure` binding (`pure(x)`) is left for the suffix loop.
             if p.lexer.token == T::TOpenParen {
                 let snap = p.lexer.snapshot();
-                let result = Self::pfx_t_open_paren(p, level, flags)?;
+                let result = Self::pfx_t_open_paren(p, level, None, flags)?;
                 if matches!(result.data, ExprData::EArrow(_)) {
                     return p.enforce_purity_on_expr(result);
                 }
@@ -1500,7 +1510,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 Some(Self::pfx_t_identifier(p, level, flags)?)
             } else if p.lexer.token == T::TOpenParen {
                 let snap = p.lexer.snapshot();
-                let r = Self::pfx_t_open_paren(p, level, flags)?;
+                let r = Self::pfx_t_open_paren(p, level, None, flags)?;
                 if matches!(r.data, ExprData::EArrow(_)) {
                     Some(r)
                 } else {
@@ -1621,7 +1631,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
             }
 
-            AsyncPrefixExpression::IsAwait => match p.fn_or_arrow_data_parse.allow_await {
+            AsyncPrefixExpression::IsAwait => match p.meaning_of_await_before_token() {
                 AwaitOrYield::ForbidAll => {
                     p.log().add_range_error(
                         Some(p.source),
@@ -1629,6 +1639,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         b"The keyword \"await\" cannot be used here",
                     );
                 }
+                AwaitOrYield::AllowExpr if !p.is_await_before_operand(p.lexer.token) => {}
                 AwaitOrYield::AllowExpr => {
                     if AsyncPrefixExpression::find(raw) != AsyncPrefixExpression::IsAwait {
                         p.log().add_range_error(
@@ -1646,6 +1657,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                 name_range;
                         }
 
+                        p.lexer.record_operator(loc);
                         let value = p.parse_expr(Level::Prefix)?;
                         if p.lexer.token == T::TAsteriskAsterisk {
                             p.lexer.unexpected()?;
@@ -1733,15 +1745,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 ..Default::default()
             }]);
 
-            let _ = p
-                .push_scope_for_parse_pass(scope::Kind::FunctionArgs, loc)
-                .expect("unreachable");
+            p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, loc);
             // pop_scope runs before `?` propagates
             let mut fn_or_arrow_data = FnOrArrowDataParse {
                 needs_async_loc: loc,
                 ..Default::default()
             };
-            let arrow_result = p.parse_arrow_body(args, &mut fn_or_arrow_data);
+            let arrow_result = p.parse_arrow_body(args, &mut fn_or_arrow_data, flags);
             p.pop_scope();
             return Ok(p.new_expr(arrow_result?, loc));
         }
@@ -1989,6 +1999,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let loc = p.lexer.loc();
         p.lexer.next()?;
         let value = p.parse_expr(Level::Prefix)?;
+        p.note_assignment_to(&value);
         Ok(p.new_expr(
             E::Unary {
                 op: OpCode::UnPreDec,
@@ -2003,6 +2014,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let loc = p.lexer.loc();
         p.lexer.next()?;
         let value = p.parse_expr(Level::Prefix)?;
+        p.note_assignment_to(&value);
         Ok(p.new_expr(
             E::Unary {
                 op: OpCode::UnPreInc,
@@ -2026,17 +2038,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.lexer.next()?;
         let mut name: Option<js_ast::LocRef> = None;
 
-        let _ = p
-            .push_scope_for_parse_pass(scope::Kind::ClassName, loc)
-            .expect("unreachable");
+        p.push_scope_for_parse_pass(scope::Kind::ClassName, loc);
 
         // Parse an optional class name
         if p.lexer.token == T::TIdentifier {
             let name_text = p.lexer.identifier;
             if !Self::IS_TYPESCRIPT_ENABLED || name_text != b"implements" {
-                if p.fn_or_arrow_data_parse.allow_await != AwaitOrYield::AllowIdent
-                    && name_text == b"await"
-                {
+                if p.is_await_reserved() && name_text == b"await" {
                     p.log().add_range_error(
                         Some(p.source),
                         p.lexer.range(),
@@ -2089,17 +2097,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.lexer.next()?;
         let mut name: Option<js_ast::LocRef> = None;
 
-        let _ = p
-            .push_scope_for_parse_pass(scope::Kind::ClassName, loc)
-            .expect("unreachable");
+        p.push_scope_for_parse_pass(scope::Kind::ClassName, loc);
 
         // Parse an optional class name
         if p.lexer.token == T::TIdentifier {
             let name_text = p.lexer.identifier;
             if !Self::IS_TYPESCRIPT_ENABLED || name_text != b"implements" {
-                if p.fn_or_arrow_data_parse.allow_await != AwaitOrYield::AllowIdent
-                    && name_text == b"await"
-                {
+                if p.is_await_reserved() && name_text == b"await" {
                     p.log().add_range_error(
                         Some(p.source),
                         p.lexer.range(),
@@ -2253,13 +2257,17 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         // Is this a binding pattern?
         if p.will_need_binding_pattern() {
-            // noop
-        } else if errors.is_none() {
+            if Self::IS_TYPESCRIPT_ENABLED
+                && let Some(errors) = errors
+            {
+                errors.has_erased_syntax |= self_errors.has_erased_syntax;
+            }
+        } else if let Some(errors) = errors {
+            // In this case, we can't distinguish between the two yet
+            self_errors.merge_into(errors);
+        } else {
             // Is this an expression?
             p.log_expr_errors(&mut self_errors);
-        } else {
-            // In this case, we can't distinguish between the two yet
-            self_errors.merge_into(errors.unwrap());
         }
         let items_list = ExprNodeList::from_arena_slice(&items);
         Ok(p.new_expr(
@@ -2340,12 +2348,17 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         if p.will_need_binding_pattern() {
             // Is this a binding pattern?
-        } else if errors.is_none() {
+            if Self::IS_TYPESCRIPT_ENABLED
+                && let Some(errors) = errors
+            {
+                errors.has_erased_syntax |= self_errors.has_erased_syntax;
+            }
+        } else if let Some(errors) = errors {
+            // In this case, we can't distinguish between the two yet
+            self_errors.merge_into(errors);
+        } else {
             // Is this an expression?
             p.log_expr_errors(&mut self_errors);
-        } else {
-            // In this case, we can't distinguish between the two yet
-            self_errors.merge_into(errors.unwrap());
         }
 
         // BumpVec → Vec via arena slice; see pfx_t_open_bracket.
@@ -2365,7 +2378,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     fn pfx_t_less_than(
         p: &mut Self,
         level: Level,
-        errors: Option<&mut DeferredErrors>,
+        mut errors: Option<&mut DeferredErrors>,
         flags: EFlags,
     ) -> PResult<Expr> {
         let loc = p.lexer.loc();
@@ -2432,6 +2445,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         if Self::IS_TYPESCRIPT_ENABLED {
             // This is either an old-style type cast or a generic lambda function
+            if let Some(errors) = errors.as_deref_mut() {
+                errors.has_erased_syntax = true;
+            }
 
             // "<T>(x)"
             // "<T>(x) => {}"
@@ -2443,8 +2459,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         loc,
                         level,
                         ParenExprOpts {
-                            force_arrow_fn: result
-                                == SkipTypeParameterResult::DefinitelyTypeParameters,
+                            force_arrow_fn: result != SkipTypeParameterResult::CouldBeTypeCast,
+                            flags,
+                            after_type_parameters: true,
                             ..Default::default()
                         },
                     );
@@ -2455,7 +2472,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             p.lexer.next()?;
             p.skip_type_script_type(Level::Lowest)?;
             p.lexer.expect_greater_than::<false>()?;
-            return p.parse_prefix(level, errors, flags);
+            // A decorator keeps its flag. At its level no ":" is a return type.
+            let operand_flags = if flags == EFlags::TsDecorator {
+                flags
+            } else {
+                EFlags::TsCastOperand
+            };
+            return p.parse_prefix(level, errors, operand_flags);
         }
 
         p.lexer.unexpected()?;
@@ -2494,8 +2517,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // keyword; function_body at the operand start (always later — `throw`
         // is 5 chars).
         let body_loc = p.lexer.loc();
-        let _ = p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, loc)?;
-        let _ = p.push_scope_for_parse_pass(scope::Kind::FunctionBody, body_loc)?;
+        p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, loc);
+        p.push_scope_for_parse_pass(scope::Kind::FunctionBody, body_loc);
 
         // Assign level per the TC39 throw-expression proposal — don't absorb a
         // trailing comma operator.
@@ -2529,10 +2552,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         ))
     }
 
+    #[inline(never)]
     pub(crate) fn parse_prefix(
         &mut self,
         level: Level,
-        errors: Option<&mut DeferredErrors>,
+        mut errors: Option<&mut DeferredErrors>,
         flags: EFlags,
     ) -> PResult<Expr> {
         let p = self;
@@ -2543,7 +2567,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             T::TDot if p.lexer.is_para => Self::pfx_t_dot(p, level),
             T::TLessThan => Self::pfx_t_less_than(p, level, errors, flags),
             T::TImport => Self::pfx_t_import(p, level),
-            T::TOpenParen => Self::pfx_t_open_paren(p, level, flags),
+            T::TOpenParen => {
+                if let Some(errors) = errors.as_deref_mut() {
+                    errors.invalid_parens = Some(p.lexer.loc());
+                }
+                Self::pfx_t_open_paren(p, level, errors, flags)
+            }
             T::TPrivateIdentifier => Self::pfx_t_private_identifier(p, level),
             T::TIdentifier => Self::pfx_t_identifier(p, level, flags),
             T::TFalse => Self::pfx_t_false(p),
@@ -2578,4 +2607,24 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
         }
     }
+}
+
+pub(crate) fn can_start_operand(token: T) -> bool {
+    !matches!(
+        token,
+        T::TEndOfFile
+            | T::TSemicolon
+            | T::TCloseParen
+            | T::TCloseBracket
+            | T::TCloseBrace
+            | T::TComma
+            | T::TColon
+            | T::TEquals
+            | T::TDot
+            | T::TQuestion
+            | T::TQuestionDot
+            | T::TEqualsGreaterThan
+            | T::TInstanceof
+            | T::TIn
+    )
 }

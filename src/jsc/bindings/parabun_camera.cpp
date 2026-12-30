@@ -206,11 +206,11 @@ JSC_DEFINE_HOST_FUNCTION(functionEnumerateDevices,
 
         JSObject* obj = constructEmptyObject(globalObject, globalObject->objectPrototype());
         obj->putDirect(vm, Identifier::fromString(vm, "path"_s),
-            jsString(vm, String::fromUTF8(devPath.c_str())));
+            jsString(vm, String::fromUTF8(devPath.c_str()).impl()));
         obj->putDirect(vm, Identifier::fromString(vm, "name"_s),
-            jsString(vm, String::fromUTF8(name.c_str())));
+            jsString(vm, String::fromUTF8(name.c_str()).impl()));
         obj->putDirect(vm, Identifier::fromString(vm, "driver"_s),
-            jsString(vm, String::fromUTF8(reinterpret_cast<const char*>(cap.driver))));
+            jsString(vm, String::fromUTF8(reinterpret_cast<const char*>(cap.driver)).impl()));
 
         JSArray* capsArr = constructEmptyArray(globalObject, nullptr);
         unsigned int cIdx = 0;
@@ -255,7 +255,7 @@ JSC_DEFINE_HOST_FUNCTION(functionQueryFormats,
     if (fd < 0) {
         throwTypeError(globalObject, scope,
             makeString("queryFormats: cannot open "_s, pathStr,
-                ": "_s, String::fromUTF8(::strerror(errno))));
+                ": "_s, String::fromUTF8(::strerror(errno))).impl());
         return {};
     }
 
@@ -294,7 +294,7 @@ JSC_DEFINE_HOST_FUNCTION(functionQueryFormats,
 
                 JSObject* row = constructEmptyObject(globalObject, globalObject->objectPrototype());
                 row->putDirect(vm, Identifier::fromString(vm, "format"_s),
-                    jsString(vm, String::fromUTF8(fmtName)));
+                    jsString(vm, String::fromUTF8(fmtName).impl()));
                 row->putDirect(vm, Identifier::fromString(vm, "width"_s), jsNumber(w));
                 row->putDirect(vm, Identifier::fromString(vm, "height"_s), jsNumber(h));
                 // V4L2 reports interval (s = num/den), so fps = den/num.
@@ -347,7 +347,7 @@ JSC_DEFINE_HOST_FUNCTION(functionOpenDevice,
     if (!fourcc) {
         throwTypeError(globalObject, scope,
             makeString("openDevice: unknown format "_s, fmtStr,
-                " (yuyv|mjpg|nv12|rgb24)"_s));
+                " (yuyv|mjpg|nv12|rgb24)"_s).impl());
         return {};
     }
 
@@ -356,7 +356,7 @@ JSC_DEFINE_HOST_FUNCTION(functionOpenDevice,
     if (fd < 0) {
         throwTypeError(globalObject, scope,
             makeString("openDevice: open("_s, pathStr, "): "_s,
-                String::fromUTF8(::strerror(errno))));
+                String::fromUTF8(::strerror(errno))).impl());
         return {};
     }
 
@@ -376,7 +376,7 @@ JSC_DEFINE_HOST_FUNCTION(functionOpenDevice,
         delete sess;
         throwTypeError(globalObject, scope,
             makeString("openDevice: VIDIOC_S_FMT: "_s,
-                String::fromUTF8(::strerror(errno))));
+                String::fromUTF8(::strerror(errno))).impl());
         return {};
     }
     sess->fourcc = vf.fmt.pix.pixelformat;
@@ -393,7 +393,7 @@ JSC_DEFINE_HOST_FUNCTION(functionOpenDevice,
         delete sess;
         throwTypeError(globalObject, scope,
             makeString("openDevice: VIDIOC_REQBUFS: "_s,
-                String::fromUTF8(::strerror(errno))));
+                String::fromUTF8(::strerror(errno))).impl());
         return {};
     }
     if (req.count < 2) {
@@ -414,14 +414,14 @@ JSC_DEFINE_HOST_FUNCTION(functionOpenDevice,
             delete sess;
             throwTypeError(globalObject, scope,
                 makeString("openDevice: VIDIOC_QUERYBUF: "_s,
-                    String::fromUTF8(::strerror(errno))));
+                    String::fromUTF8(::strerror(errno))).impl());
             return {};
         }
         void* ptr = ::mmap(nullptr, b.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, b.m.offset);
         if (ptr == MAP_FAILED) {
             delete sess;
             throwTypeError(globalObject, scope,
-                makeString("openDevice: mmap: "_s, String::fromUTF8(::strerror(errno))));
+                makeString("openDevice: mmap: "_s, String::fromUTF8(::strerror(errno))).impl());
             return {};
         }
         sess->buffers[i].ptr = ptr;
@@ -430,7 +430,7 @@ JSC_DEFINE_HOST_FUNCTION(functionOpenDevice,
             delete sess;
             throwTypeError(globalObject, scope,
                 makeString("openDevice: initial VIDIOC_QBUF: "_s,
-                    String::fromUTF8(::strerror(errno))));
+                    String::fromUTF8(::strerror(errno))).impl());
             return {};
         }
     }
@@ -440,7 +440,7 @@ JSC_DEFINE_HOST_FUNCTION(functionOpenDevice,
         delete sess;
         throwTypeError(globalObject, scope,
             makeString("openDevice: VIDIOC_STREAMON: "_s,
-                String::fromUTF8(::strerror(errno))));
+                String::fromUTF8(::strerror(errno))).impl());
         return {};
     }
     sess->streaming = true;
@@ -506,7 +506,7 @@ JSC_DEFINE_HOST_FUNCTION(functionCaptureNext,
     if (sret < 0) {
         throwTypeError(globalObject, scope,
             makeString("captureNext: select: "_s,
-                String::fromUTF8(::strerror(errno))));
+                String::fromUTF8(::strerror(errno))).impl());
         return {};
     }
     if (sret == 0) {
@@ -521,7 +521,7 @@ JSC_DEFINE_HOST_FUNCTION(functionCaptureNext,
     if (xioctl(sess->fd, VIDIOC_DQBUF, &b) < 0) {
         throwTypeError(globalObject, scope,
             makeString("captureNext: VIDIOC_DQBUF: "_s,
-                String::fromUTF8(::strerror(errno))));
+                String::fromUTF8(::strerror(errno))).impl());
         return {};
     }
     if (b.index >= sess->buffers.size()) {
@@ -554,7 +554,7 @@ JSC_DEFINE_HOST_FUNCTION(functionCaptureNext,
     if (xioctl(sess->fd, VIDIOC_QBUF, &b) < 0) {
         throwTypeError(globalObject, scope,
             makeString("captureNext: re-queue VIDIOC_QBUF: "_s,
-                String::fromUTF8(::strerror(errno))));
+                String::fromUTF8(::strerror(errno))).impl());
         return {};
     }
 
@@ -563,7 +563,7 @@ JSC_DEFINE_HOST_FUNCTION(functionCaptureNext,
     out->putDirect(vm, Identifier::fromString(vm, "width"_s), jsNumber(sess->width));
     out->putDirect(vm, Identifier::fromString(vm, "height"_s), jsNumber(sess->height));
     out->putDirect(vm, Identifier::fromString(vm, "format"_s),
-        jsString(vm, String::fromUTF8(stringFromFourcc(sess->fourcc) ?: "unknown")));
+        jsString(vm, String::fromUTF8(stringFromFourcc(sess->fourcc) ?: "unknown").impl()));
     out->putDirect(vm, Identifier::fromString(vm, "timestampMs"_s), jsNumber(timestampMs));
     out->putDirect(vm, Identifier::fromString(vm, "sequence"_s), jsNumber(sequence));
     return JSValue::encode(out);

@@ -297,15 +297,6 @@ impl Drop for Ticket {
     }
 }
 
-/// A [`Ticket`] that also keeps its loop alive.
-pub(crate) struct KeepAliveTicket(Ticket);
-
-impl Drop for KeepAliveTicket {
-    fn drop(&mut self) {
-        self.0.shared.add_keep_alive(-1);
-    }
-}
-
 // ── VmHandle (uncounted) ──────────────────────────────────────────────────
 
 /// See the module documentation. `repr(transparent)` over the `Arc` so a
@@ -507,15 +498,15 @@ impl VmHandle {
         let live = self.0.debug.live.lock();
         let mut sites: Vec<(&'static str, u32)> =
             live.at.values().map(|l| (l.file(), l.line())).collect();
-        sites.sort_unstable();
+        bun_sort::index_sort::sort_slice(&mut sites);
         let w = bun_core::output::error_writer();
-        let _ = writeln!(
+        writeln!(
             w,
             "[vm] teardown has waited {secs}s for {} ticket(s) still held off-thread:",
             sites.len()
         );
         for run in sites.chunk_by(|a, b| a == b) {
-            let _ = writeln!(
+            writeln!(
                 w,
                 "[vm]   {}× taken at {}:{}",
                 run.len(),
@@ -523,7 +514,7 @@ impl VmHandle {
                 run[0].1
             );
         }
-        let _ = w.flush();
+        w.flush();
     }
 }
 
@@ -541,12 +532,6 @@ impl VirtualMachine {
             "off-thread work started after the VM finished draining"
         );
         Ticket::issue(&h.0)
-    }
-
-    #[track_caller]
-    pub(crate) fn keep_alive_ticket(&self) -> KeepAliveTicket {
-        self.event_loop().ref_keep_alive();
-        KeepAliveTicket(self.ticket())
     }
 
     /// See [`VmHandle::closed`].
@@ -585,6 +570,12 @@ impl<T> VmBound<T> {
     /// `None` if `vm` is another VM.
     pub fn get<'a>(&'a self, vm: &'a VirtualMachine) -> Option<&'a T> {
         Arc::ptr_eq(&self.handle.0, &vm.handle_ref().0).then(|| &*self.value)
+    }
+
+    /// As [`get`](Self::get). The value is then leaked.
+    pub fn into_inner(self, vm: &VirtualMachine) -> Option<T> {
+        let Self { handle, value } = self;
+        (handle == *vm.handle_ref()).then(|| core::mem::ManuallyDrop::into_inner(value))
     }
 }
 
@@ -629,8 +620,8 @@ mod test_gate {
         // The poster can be a thread Bun never set up for output (a JSC helper).
         bun_core::output::Source::configure_thread();
         let w = bun_core::output::error_writer();
-        let _ = writeln!(w, "[vm] {what}");
-        let _ = w.flush();
+        writeln!(w, "[vm] {what}");
+        w.flush();
     }
 
     pub(super) fn before_ticket_post(t: &Ticket) {
@@ -706,9 +697,7 @@ mod test_gate {
 //
 // `*const Shared` (`BunVmHandleRef`) is one strong count on the Arc behind a
 // [`VmHandle`] — what a long-lived C++ holder (JSVMClientData, NapiEnv) keeps
-// and posts through. C++ work bound for another thread (WebCrypto's
-// `EventLoopTaskNoContext`) is carried by a Rust task that holds the ticket
-// (`ConcurrentCppTask`), so no ticket crosses the FFI.
+// and posts through. No ticket crosses the FFI.
 
 impl VmHandle {
     /// Hand C++ one strong count on this handle.
@@ -759,12 +748,6 @@ pub unsafe extern "C" fn Bun__VmHandle__retainRef(r: *const Shared) {
 pub unsafe extern "C" fn Bun__VmHandle__release(r: *const Shared) {
     // SAFETY: fn contract.
     drop(unsafe { VmHandle::from_ref(r) });
-}
-
-/// Any thread (WebCore's `postTaskTo` / `postTaskConcurrently`).
-#[unsafe(no_mangle)]
-pub extern "C" fn Bun__VmHandle__post(r: &Shared, task: crate::cpp_task::CppTask) {
-    drop(r.post::<crate::CppTask>(task));
 }
 
 /// The JS thread, or the collector's while the JS thread is stopped.
@@ -854,14 +837,6 @@ impl ConcurrentPoster {
                 ConcurrentPoster::Js(vm.ticket())
             }
             bun_event_loop::EventLoopHandle::Mini(mini) => ConcurrentPoster::Mini(&mini.inbox),
-        }
-    }
-
-    /// Post a JS-loop `ConcurrentTask`. Panics (debug) if this poster is `Mini`.
-    pub fn post_js(&self, task: OwnedConcurrentTask) {
-        match self {
-            ConcurrentPoster::Js(t) => t.post(task),
-            ConcurrentPoster::Mini(_) => debug_assert!(false, "post_js on a Mini poster"),
         }
     }
 

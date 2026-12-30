@@ -17,6 +17,7 @@ export const minimp3: Dependency = {
     kind: "github-archive",
     repo: "lieff/minimp3",
     commit: MINIMP3_COMMIT,
+    sha256: "9e820047ed9170d548f45406a22645feb6156f2f4895740b947132f5525a2b94",
   }),
 
   build: () => ({ kind: "none" }),

@@ -16,6 +16,7 @@ export const libopus: Dependency = {
     kind: "github-archive",
     repo: "xiph/opus",
     commit: LIBOPUS_COMMIT,
+    sha256: "b62f2e92ced171870c39dd46427afb7bf4224c84d5aa80579e40186c0ab548f0",
   }),
 
   build: () => ({

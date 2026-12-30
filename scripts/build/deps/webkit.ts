@@ -6,7 +6,13 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "2a55c6971f2840c02bf3b2f1e113869832cae705";
+export const WEBKIT_VERSION = "autobuild-862c6c58de1b43ebc778193f712bb3ca22456f46";
+
+/**
+ * The commit that the tarballs of a preview are built from. Its tag, `autobuild-preview-pr-<N>-<sha8>`, only has the
+ * first 8 characters. Undefined for every other version.
+ */
+export const WEBKIT_PREVIEW_COMMIT: string | undefined = undefined;
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
@@ -22,20 +28,28 @@ export const WEBKIT_VERSION = "2a55c6971f2840c02bf3b2f1e113869832cae705";
  * **local**: Source at `vendor/WebKit/`, or `$BUN_WEBKIT_PATH` if set. User
  *   clones manually (clone takes 10+ min — too slow for the build system
  *   to do). Set `BUN_WEBKIT_PATH` to share one clone across worktrees. It is
- *   compiled in our own ninja graph like every other dep, no cmake ("Local
+ *   compiled in our own graph like every other dep, no cmake ("Local
  *   mode: direct build" below). Generated headers land in the BUILD dir.
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { hash } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { aotDirectories, findAotSourceListProblems, handwrittenAotFiles } from "../aot-source-lists.ts";
+import { findAotSourceListProblems, handwrittenAotFiles } from "../aot-source-lists.ts";
 import type { EngineSources } from "../aot.ts";
-import { evaluateCMake, type CMakeEvaluation } from "../cmake.ts";
+import { evaluateCMake, evaluateGeneratorExpressions, type CMakeEvaluation } from "../cmake.ts";
 import type { Config } from "../config.ts";
 import { assert, BuildError } from "../error.ts";
-import { computeCpuTargetFlags, computeHardeningFlags, fuzzilliCoverageFlags, linuxIcuRoot } from "../flags.ts";
-import { writeIfChanged } from "../fs.ts";
+import {
+  branchProtectionFlag,
+  computeCpuTargetFlags,
+  computeHardeningFlags,
+  fuzzilliCoverageFlags,
+  linuxIcuRoot,
+  usesBranchProtection,
+} from "../flags.ts";
 import { quote } from "../shell.ts";
 import {
   depBuildDir,
@@ -75,11 +89,25 @@ function prebuiltSuffix(cfg: Config): string {
   if (cfg.hardened) s += "-hardened";
   // config.ts refuses every other combination.
   if (!cfg.webAssembly) s += "-no-webassembly";
+  if (cfg.hardenedMalloc) s += "-hardened-malloc";
   return s;
 }
 
 export function webkitReleaseTag(version: string): string {
   return version.startsWith("autobuild-") ? version : `autobuild-${version}`;
+}
+
+/** Returns `commit` if it is the one of the preview `version`. Every other version has none. */
+export function previewCommit(version: string, commit: string | undefined): string | undefined {
+  const isPreview = version.startsWith("autobuild-preview-");
+  const isRight = isPreview
+    ? commit !== undefined && /^[0-9a-f]{40}$/.test(commit) && version.endsWith(`-${commit.slice(0, 8)}`)
+    : commit === undefined;
+  if (isRight) return commit;
+  throw new BuildError(`WEBKIT_PREVIEW_COMMIT doesn't belong to ${version}: ${commit}`, {
+    file: "scripts/build/deps/webkit.ts",
+    hint: isPreview ? "Set it to the whole sha of the commit that the tag ends with." : "Set it to undefined.",
+  });
 }
 
 /** The sha256 of every tarball of `WEBKIT_VERSION`'s release. Written by scripts/pin-webkit.ts. */
@@ -325,6 +353,7 @@ const rows: Row[] = [
   ["ENABLE_APPLE_PAY_DEFERRED_LINE_ITEM", 0],
   ["ENABLE_APPLE_PAY_DEFERRED_PAYMENTS", 0],
   ["ENABLE_APPLE_PAY_DELEGATED_REQUEST", 0],
+  ["ENABLE_APPLE_PAY_DELEGATED_WEB_CHECKOUT", 0],
   ["ENABLE_APPLE_PAY_DISBURSEMENTS", 0],
   ["ENABLE_APPLE_PAY_INSTALLMENTS", 0],
   ["ENABLE_APPLE_PAY_LATER", 0],
@@ -417,6 +446,7 @@ const rows: Row[] = [
   ["ENABLE_PICTURE_IN_PICTURE_API", 0],
   ["ENABLE_POINTER_LOCK", 0],
   ["ENABLE_PREDEFINED_COLOR_SPACE_DISPLAY_P3", 0],
+  ["ENABLE_PREDEFINED_COLOR_SPACE_REC2100", 0],
   ["ENABLE_REFTRACKER", 0],
   ["ENABLE_RELEASE_LOG", 0],
   ["ENABLE_REMOTE_INSPECTOR", 1],
@@ -457,7 +487,6 @@ const rows: Row[] = [
   ["ENABLE_WEBGL", 0],
   ["ENABLE_WEBGL_WEBGPU", 0],
   ["ENABLE_WEBGPU", 0],
-  ["ENABLE_WEBGPU_SWIFT", 0],
   ["ENABLE_WEBKIT_OVERFLOW_SCROLLING_CSS_PROPERTY", 0],
   ["ENABLE_WEBKIT_TOUCH_CALLOUT_CSS_PROPERTY", 0],
   ["ENABLE_WEBXR", 0],
@@ -582,7 +611,7 @@ function inspectorFeatureDefines(cfg: Config): string {
 // Local mode: direct build
 //
 // WebKit (bmalloc + WTF + JavaScriptCore, JSCOnly port) built directly in our
-// ninja graph — no cmake.
+// graph — no cmake.
 //
 // What WebKit's cmake does, and where it lives here:
 //
@@ -597,10 +626,10 @@ function inspectorFeatureDefines(cfg: Config): string {
 //   unified bundles         WebKit's generate-unified-source-bundles.py, run at
 //                           configure like cmake does (it only writes #include
 //                           lists, and only the ones that changed)
-//   DerivedSources codegen  ~17 ruby/python/perl steps + one per .lut.h; each
+//   DerivedSources codegen  ~17 bun/python/perl steps + one per .lut.h; each
 //                           gen() restates an add_custom_command
 //   LLInt                   settings extractor exe → offsets extractor exe →
-//                           LLIntAssembly.h, each parsed by offlineasm (ruby)
+//                           LLIntAssembly.h, each parsed by offlineasm
 //   compile                 source groups with dep flags, so target/cpu/lto/
 //                           asan come from flags.ts like every dep; the objects
 //                           go straight onto bun's link line. webkitFlags()
@@ -631,8 +660,6 @@ interface WebKitBuild {
   python: string;
   /** The spec's generator and executable steps, accumulated by the functions below. */
   steps: DirectStep[];
-  /** Directories filesIn() listed. */
-  listedDirs: string[];
 }
 
 /** WebKit-wide compile flags, derived once (WebKitCompilerFlags / Options*.cmake equivalents), on top of the dep globals the emitter puts underneath every group. */
@@ -648,7 +675,6 @@ interface WebKitFlags {
   bmallocConsumerIncludes: string[];
 }
 
-const ruby = "ruby";
 const perl = "perl";
 
 /** One generator step; cwd defaults to DerivedSources (several generators write there implicitly). */
@@ -680,7 +706,6 @@ function webkitLayout(cfg: Config): WebKitBuild {
     bmallocHeaders: join(B, "bmalloc", "Headers"),
     python: hostWin ? "python" : "python3",
     steps: [],
-    listedDirs: [],
   };
 }
 
@@ -689,8 +714,7 @@ function webkitLayout(cfg: Config): WebKitBuild {
  * modules and data, inputs of its step. (cmake names them in a flattened copy
  * of the scripts it makes; the steps here run them in place.)
  */
-function filesIn(wk: WebKitBuild, dir: string, ...exts: string[]): string[] {
-  wk.listedDirs.push(dir);
+function filesIn(dir: string, ...exts: string[]): string[] {
   return readdirSync(dir)
     .filter(f => exts.length === 0 || exts.some(e => f.endsWith(e)))
     .sort()
@@ -704,7 +728,6 @@ interface LibraryLists {
   paths(variable: string): string[];
   /** The list as written, nothing resolved. */
   values(variable: string): string[];
-  files: string[];
 }
 
 interface WebKitLists {
@@ -754,17 +777,22 @@ function webkitLists(wk: WebKitBuild): WebKitLists {
       variables: { ...variables, CMAKE_CURRENT_SOURCE_DIR: dir },
       includeMacros: { webkit_include_config_files_if_exists: "PlatformJSCOnly.cmake" },
     });
+    // What a C or C++ compile gets of the list: WebKit's lists have generator expressions where Swift gets another value.
+    const list = (variable: string): string[] =>
+      evaluated
+        .list(variable)
+        .map(item => evaluateGeneratorExpressions(item, ["C", "CXX"]))
+        .filter(item => item !== "");
     // A set: cmake takes a file a list names twice (bmalloc's TZoneLog.cpp on macOS) once.
     return {
-      paths: variable => [...new Set(evaluated.list(variable).map(p => resolve(dir, p)))],
-      values: variable => evaluated.list(variable),
-      files: evaluated.files,
+      paths: variable => [...new Set(list(variable).map(p => resolve(dir, p)))],
+      values: variable => list(variable),
     };
   };
   return { bmalloc: library(wk.BM), wtf: library(join(wk.WTF, "wtf")), jsc: library(wk.JSC) };
 }
 
-/** `webkitLists` of a checkout that exists and has the AoT compiler. */
+/** `webkitLists` of a checkout that exists and has the AoT compiler and the generators that bun runs. */
 function checkoutLists(wk: WebKitBuild): WebKitLists {
   assert(existsSync(join(wk.JSC, "Sources.txt")), `local WebKit checkout not found at ${wk.W}`, {
     hint: process.env.BUN_WEBKIT_PATH
@@ -775,6 +803,9 @@ function checkoutLists(wk: WebKitBuild): WebKitLists {
   assert(lists.jsc.values("JavaScriptCore_AOT_SCHEMA_INPUTS").length > 0, "this WebKit checkout has no aot/AOT.cmake", {
     hint: "Bun needs a checkout whose JavaScriptCore has the AoT compiler: update $BUN_WEBKIT_PATH or vendor/WebKit",
   });
+  assert(existsSync(join(wk.JSC, "offlineasm", "asm.ts")), "this WebKit checkout has no offlineasm/asm.ts", {
+    hint: "Bun needs a checkout whose JavaScriptCore has its generators in TypeScript: update $BUN_WEBKIT_PATH or vendor/WebKit",
+  });
   return lists;
 }
 
@@ -784,7 +815,6 @@ function webkitBuildSpec(cfg: Config): DirectBuild {
   const wk = webkitLayout(cfg);
   const lists = checkoutLists(wk);
   checkAotSourceLists(wk);
-  removeGeneratedFilesThatHideSources(wk);
   const flags = webkitFlags(wk);
   const icuOutputs = icuBuild(wk);
   const codegen = jscCodegenSteps(wk, lists.jsc);
@@ -799,16 +829,24 @@ function webkitBuildSpec(cfg: Config): DirectBuild {
   ];
   // All codegen must exist before any JSC TU compiles; after that the
   // depfiles know exactly which TU reads which header.
-  const codegenReady = [...codegen.headers, ...codegen.sources, ...aotGenerated, ...icuOutputs];
-  const jsc = jscCompileFlags(wk, flags, lists.jsc);
   const wtf = wtfGroup(wk, flags, lists.wtf, icuOutputs);
+  const codegenReady = [
+    ...codegen.headers,
+    ...codegen.sources,
+    ...aotGenerated,
+    ...icuOutputs,
+    ...wtf.generatedHeaders,
+  ];
+  const jsc = jscCompileFlags(wk, flags, lists.jsc);
   const llint = llintSteps(wk, jsc, lists.jsc, codegenReady);
   const jscSources = jscSourceList(wk, lists.jsc);
+  const forwarding = frameworkHeaders(wk, lists);
 
   return {
     kind: "direct",
     sources: [],
-    headers: { "cmakeconfig.h": cmakeConfigHeader(cfg), ...frameworkHeaders(wk, lists) },
+    headers: { "cmakeconfig.h": cmakeConfigHeader(cfg), ...forwarding, ...jscSources.files },
+    stale: [...staleFrameworkHeaders(wk, forwarding), ...generatedFilesThatHideSources(wk)],
     groups: [
       bmallocGroup(wk, flags, lists.bmalloc),
       wtf.group,
@@ -818,22 +856,13 @@ function webkitBuildSpec(cfg: Config): DirectBuild {
     steps: wk.steps,
     libs: icuLibs(wk).data,
     // What a consumer's compile waits for: JSC's generated headers (bun
-    // includes them through the PrivateHeaders stubs), WTF's MIG stubs, and
-    // ICU's headers where a step produces them.
+    // includes them through the PrivateHeaders stubs), WTF's MIG stubs and
+    // static atoms, and ICU's headers where a step produces them.
     consumerOutputs: [
       ...codegen.headers,
       ...aotGenerated.filter(file => !file.endsWith(".cpp")),
-      ...wtf.migHeaders,
+      ...wtf.generatedHeaders,
       ...icuOutputs,
-    ],
-    // A directory's mtime moves when a file is added to or removed from it.
-    configureInputs: [
-      ...lists.bmalloc.files,
-      ...lists.wtf.files,
-      ...lists.jsc.files,
-      ...jscSources.listFiles,
-      ...wk.listedDirs,
-      testb3Dir(wk),
     ],
   };
 }
@@ -850,6 +879,7 @@ function webkitLocalIncludes(cfg: Config): string[] {
     wk.bmallocHeaders,
     join(wk.bmallocHeaders, "bmalloc"),
     wk.WTF,
+    wk.WTF_DS,
     ...icuIncludes(wk),
   ];
 }
@@ -925,6 +955,7 @@ function icuBuild(wk: WebKitBuild): string[] {
         ...(cfg.sysroot !== undefined ? [`--sysroot=${cfg.sysroot}`] : []),
         ...computeCpuTargetFlags(cfg),
         ...computeHardeningFlags(cfg),
+        ...(usesBranchProtection(cfg) ? [branchProtectionFlag] : []),
       ],
       desc: "ICU (hardened-icu.sh)",
     });
@@ -1000,6 +1031,9 @@ function webkitFlags(wk: WebKitBuild): WebKitFlags {
       [
         "-fno-strict-aliasing",
         "/clang:-fwrapv",
+        "/clang:-fno-finite-loops",
+        "/clang:-fno-strict-float-cast-overflow",
+        "/clang:-fno-strict-bool=truncate",
         "/clang:-masm=att",
         "/Zc:dllexportInlines-",
         "/GS",
@@ -1029,7 +1063,11 @@ function webkitFlags(wk: WebKitBuild): WebKitFlags {
       ]
     : [
         "-fno-strict-aliasing",
+        // With -fwrapv, the behavior that WebKitCompilerFlags.cmake defines where C and C++ leave it undefined.
         "-fwrapv",
+        "-fno-finite-loops",
+        "-fno-strict-float-cast-overflow",
+        "-fno-strict-bool=truncate",
         // WebKitCompilerFlags.cmake's diagnostics for gcc/clang (-Wall -Wextra
         // first: enables precede the -Wno-* that trim them).
         "-Wall",
@@ -1123,29 +1161,23 @@ function frameworkHeaders(wk: WebKitBuild, lists: WebKitLists): Record<string, s
       entries[relative(wk.B, join(dir, basename(h)))] = `#include "${h.replaceAll("\\", "/")}"\n`;
     }
   };
-  forward(
-    join(wk.bmallocHeaders, "bmalloc"),
-    [...lists.bmalloc.paths("bmalloc_PUBLIC_HEADERS"), ...lists.bmalloc.paths("bmalloc_PRIVATE_HEADERS")].map(h =>
-      bunMimalloc(wk, h),
-    ),
-  );
+  forward(join(wk.bmallocHeaders, "bmalloc"), [
+    ...lists.bmalloc.paths("bmalloc_PUBLIC_HEADERS"),
+    ...lists.bmalloc.paths("bmalloc_PRIVATE_HEADERS"),
+  ]);
   forward(join(wk.jscHeaders, "JavaScriptCore"), lists.jsc.paths("JavaScriptCore_PUBLIC_FRAMEWORK_HEADERS"));
   forward(join(wk.jscPrivateHeaders, "JavaScriptCore"), lists.jsc.paths("JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS"));
-  // The stub of a header that is exported no longer would still be found by its name, and may include a file that is gone.
-  for (const dir of new Set(Object.keys(entries).map(entry => dirname(join(wk.B, entry))))) {
-    if (!existsSync(dir)) continue;
-    for (const name of readdirSync(dir)) if (!(relative(wk.B, join(dir, name)) in entries)) rmSync(join(dir, name));
-  }
   return entries;
 }
 
-// ─── bmalloc ───
-
-/** bmalloc's lists name WebKit's vendored copy of mimalloc; JSC is linked with bun's (USE_EXTERNAL_MIMALLOC), so that one's headers stand in. */
-function bunMimalloc(wk: WebKitBuild, path: string): string {
-  const vendored = join(wk.BM, "mimalloc", "mimalloc");
-  return path.startsWith(vendored) ? join(depSourceDir(wk.cfg, "mimalloc"), relative(vendored, path)) : path;
+/** The stub of a header that is exported no longer would still be found by its name, and may include a file that is gone. */
+function staleFrameworkHeaders(wk: WebKitBuild, entries: Record<string, string>): string[] {
+  return [...new Set(Object.keys(entries).map(entry => dirname(join(wk.B, entry))))]
+    .flatMap(dir => (existsSync(dir) ? readdirSync(dir).map(name => join(dir, name)) : []))
+    .filter(path => !(relative(wk.B, path) in entries));
 }
+
+// ─── bmalloc ───
 
 function bmallocGroup(wk: WebKitBuild, flags: WebKitFlags, lists: LibraryLists): SourceGroup {
   const { cfg, B } = wk;
@@ -1157,7 +1189,7 @@ function bmallocGroup(wk: WebKitBuild, flags: WebKitFlags, lists: LibraryLists):
       ...lists.paths("bmalloc_SOURCES").map(path => (path.endsWith(".c") ? { path, lang: "cxx" as const } : path)),
       ...lists.paths("bmalloc_C_SOURCES"),
     ],
-    includes: [B, ...lists.paths("bmalloc_PRIVATE_INCLUDE_DIRECTORIES").map(dir => bunMimalloc(wk, dir))],
+    includes: [B, ...lists.paths("bmalloc_PRIVATE_INCLUDE_DIRECTORIES")],
     cflags: [
       ...flags.common,
       ...flags.commonDefines,
@@ -1182,8 +1214,21 @@ function wtfGroup(
   flags: WebKitFlags,
   lists: LibraryLists,
   icuOutputs: string[],
-): { group: SourceGroup; migHeaders: string[] } {
+): { group: SourceGroup; generatedHeaders: string[] } {
   const { cfg, WTF, WTF_DS } = wk;
+  // The static atoms (wtf/CMakeLists.txt). <wtf/text/AtomStrings.h> is read from WTF_DS, where cmake copies it to
+  // WTF/Headers; the data is for text/AtomStrings.cpp alone.
+  const atomStrings = join(WTF, "Scripts", "GenerateAtomStrings.ts");
+  const atomStringsInput = join(WTF, "wtf", "text", "AtomStrings.yaml");
+  const atomStringsHeader = join(WTF_DS, "wtf", "text", "AtomStrings.h");
+  const atomStringsData = join(WTF_DS, "AtomStringsData.h");
+  gen(wk, {
+    outputs: [atomStringsHeader, atomStringsData],
+    inputs: [atomStrings, atomStringsInput],
+    cwd: WTF_DS,
+    cmd: [cfg.bun, atomStrings, "--input", atomStringsInput, "--header", atomStringsHeader, "--data", atomStringsData],
+    desc: "AtomStrings.h",
+  });
   // macOS: WTF's signal handling (wasm fault trapping, VM traps) speaks Mach
   // exceptions through MIG-generated RPC stubs (PlatformJSCOnly.cmake's APPLE
   // branch, which also puts the two .c files in WTF_SOURCES).
@@ -1240,9 +1285,9 @@ function wtfGroup(
         ...flags.icuFlags,
       ],
       cxxflags: flags.cxx,
-      orderOnly: [...migOutputs, ...icuOutputs],
+      orderOnly: [...migOutputs, ...icuOutputs, atomStringsHeader, atomStringsData],
     },
-    migHeaders: migOutputs.filter(f => f.endsWith(".h")),
+    generatedHeaders: [...migOutputs.filter(f => f.endsWith(".h")), atomStringsHeader],
   };
 }
 
@@ -1283,8 +1328,8 @@ function jscCodegenSteps(wk: WebKitBuild, lists: LibraryLists): { headers: strin
       "BytecodeDumperGenerated.cpp",
     ].map(f => join(DS, f)),
     cmd: [
-      ruby,
-      join(JSC, "generator", "main.rb"),
+      cfg.bun,
+      join(JSC, "generator", "main.ts"),
       "--bytecodes_h",
       join(DS, "Bytecodes.h"),
       "--init_bytecodes_asm",
@@ -1299,7 +1344,11 @@ function jscCodegenSteps(wk: WebKitBuild, lists: LibraryLists): { headers: strin
       "--bytecode_dumper",
       join(DS, "BytecodeDumperGenerated.cpp"),
     ],
-    inputs: [join(JSC, "bytecode", "BytecodeList.rb"), join(JSC, "wasm", "wasm.json"), ...lists.paths("GENERATOR")],
+    inputs: [
+      join(JSC, "bytecode", "BytecodeList.rb"),
+      join(JSC, "wasm", "wasm.json"),
+      join(JSC, "generator", "main.ts"),
+    ],
     desc: "Bytecodes",
   });
   headers.push(join(DS, "Bytecodes.h"), join(DS, "BytecodeStructs.h"), join(DS, "BytecodeIndices.h"));
@@ -1309,8 +1358,8 @@ function jscCodegenSteps(wk: WebKitBuild, lists: LibraryLists): { headers: strin
   gen(wk, {
     outputs: [join(DS, "AirOpcode.h"), join(DS, "AirOpcodeGenerated.h")],
     implicitOutputs: [join(DS, "AirOpcodeUtils.h")],
-    cmd: [ruby, join(JSC, "b3", "air", "opcode_generator.rb"), join(JSC, "b3", "air", "AirOpcode.opcodes")],
-    inputs: [join(JSC, "b3", "air", "opcode_generator.rb"), join(JSC, "b3", "air", "AirOpcode.opcodes")],
+    cmd: [cfg.bun, join(JSC, "b3", "air", "opcode_generator.ts"), join(JSC, "b3", "air", "AirOpcode.opcodes")],
+    inputs: [join(JSC, "b3", "air", "opcode_generator.ts"), join(JSC, "b3", "air", "AirOpcode.opcodes")],
     desc: "AirOpcode",
   });
   headers.push(join(DS, "AirOpcode.h"), join(DS, "AirOpcodeGenerated.h"), join(DS, "AirOpcodeUtils.h"));
@@ -1348,7 +1397,7 @@ function jscCodegenSteps(wk: WebKitBuild, lists: LibraryLists): { headers: strin
     gen(wk, {
       outputs: [out],
       cmd: [python, script, ucd, out],
-      inputs: [script, join(JSC, "yarr", "hasher.py"), ...filesIn(wk, ucd)],
+      inputs: [script, join(JSC, "yarr", "hasher.py"), ...filesIn(ucd)],
       desc: "UnicodePatternTables.h",
     });
     headers.push(out);
@@ -1397,7 +1446,7 @@ function jscCodegenSteps(wk: WebKitBuild, lists: LibraryLists): { headers: strin
         "--combined",
         ...builtins,
       ],
-      inputs: [...builtins, ...filesIn(wk, scriptsDir, ".py"), ...filesIn(wk, join(scriptsDir, "wkbuiltins"), ".py")],
+      inputs: [...builtins, ...filesIn(scriptsDir, ".py"), ...filesIn(join(scriptsDir, "wkbuiltins"), ".py")],
       desc: "JSCBuiltins",
     });
     headers.push(join(DS, "JSCBuiltins.h"));
@@ -1445,7 +1494,11 @@ function jscCodegenSteps(wk: WebKitBuild, lists: LibraryLists): { headers: strin
         "JavaScriptCore",
         combined,
       ],
-      inputs: [combined, ...lists.paths("JavaScriptCore_INSPECTOR_PROTOCOL_SCRIPTS")],
+      inputs: [
+        combined,
+        ...filesIn(inspectorScripts, ".py"),
+        ...filesIn(join(inspectorScripts, "codegen"), ".py", ".pl"),
+      ],
       desc: "InspectorProtocolBindings",
     });
     headers.push(...outputs.filter(f => f.endsWith(".h")));
@@ -1454,14 +1507,13 @@ function jscCodegenSteps(wk: WebKitBuild, lists: LibraryLists): { headers: strin
 
   // JSCWebPreferenceOptions.h (from WTF's unified preferences yaml).
   {
-    const script = join(WTF, "Scripts", "GeneratePreferences.rb");
+    const script = join(JSC, "Scripts", "generate-web-preference-options.ts");
     const yaml = join(WTF, "Scripts", "Preferences", "UnifiedWebPreferences.yaml");
-    const template = join(JSC, "Scripts", "PreferencesTemplates", "JSCWebPreferenceOptions.h.erb");
     const out = join(DS, "JSCWebPreferenceOptions.h");
     gen(wk, {
       outputs: [out],
-      cmd: [ruby, script, "--frontend", "JavaScriptCore", "--outputDir", DS, "--template", template, yaml],
-      inputs: [script, yaml, template],
+      cmd: [cfg.bun, script, "--outputDir", DS, yaml],
+      inputs: [script, yaml],
       desc: "JSCWebPreferenceOptions.h",
     });
     headers.push(out);
@@ -1559,7 +1611,6 @@ function aotForcedJumpsStep(wk: WebKitBuild): string[] {
 
 /** AOT_CHECK_SOURCE_LISTS and AOT_CHECK_EXPORTED_HEADERS of aot/AOT.cmake. */
 function checkAotSourceLists(wk: WebKitBuild): void {
-  wk.listedDirs.push(...aotDirectories(wk.JSC));
   const problems = findAotSourceListProblems(wk.JSC);
   if (problems.length > 0) {
     throw new BuildError(problems.sort().join("\n"), {
@@ -1569,11 +1620,13 @@ function checkAotSourceLists(wk: WebKitBuild): void {
 }
 
 /** The folder of generated files stands in front of aot/'s own on the include path: a file left there under the name of a file of the checkout would be found first. */
-function removeGeneratedFilesThatHideSources(wk: WebKitBuild): void {
+function generatedFilesThatHideSources(wk: WebKitBuild): string[] {
   const directory = aotGeneratedDirectory(wk);
-  if (!existsSync(directory)) return;
+  if (!existsSync(directory)) return [];
   const handwritten = new Set(handwrittenAotFiles(wk.JSC).map(file => basename(file)));
-  for (const name of readdirSync(directory)) if (handwritten.has(name)) rmSync(join(directory, name));
+  return readdirSync(directory)
+    .filter(name => handwritten.has(name))
+    .map(name => join(directory, name));
 }
 
 // ─── JavaScriptCore: compile flags ───
@@ -1586,7 +1639,7 @@ interface JSCCompileFlags {
 }
 
 function jscCompileFlags(wk: WebKitBuild, flags: WebKitFlags, lists: LibraryLists): JSCCompileFlags {
-  const { cfg, WTF } = wk;
+  const { cfg, WTF, WTF_DS } = wk;
   // clang-cl only maps a subset of GNU -f options; the rest go through /clang:.
   const clangOpt = (f: string) => (cfg.windows ? `/clang:${f}` : f);
   return {
@@ -1594,6 +1647,7 @@ function jscCompileFlags(wk: WebKitBuild, flags: WebKitFlags, lists: LibraryList
       ...lists.paths("JavaScriptCore_INCLUDE_DIRECTORIES"),
       ...lists.paths("JavaScriptCore_PRIVATE_INCLUDE_DIRECTORIES"),
       WTF, // <wtf/X.h> straight from the source tree (cmake copies to WTF/Headers)
+      WTF_DS, // <wtf/text/AtomStrings.h>
       ...flags.bmallocConsumerIncludes,
     ],
     // What JSC's CMakeLists adds for every TU of the JavaScriptCore target,
@@ -1630,24 +1684,18 @@ function standaloneExeLinkFlags(cfg: Config): string[] {
     "Bun__thisThreadHasVM",
     "Bun__reportUnhandledError",
   ];
-  // Windows: WTF's registry/shell/token calls (LanguageWin, FileSystemWin,
-  // OSAllocatorWin) — bun's own link gets these through its delay-load set —
-  // and /lld-allow-duplicate-weak for the hooks' COFF weak externals, same
+  // Windows: /lld-allow-duplicate-weak for the hooks' COFF weak externals, same
   // as bun's own link (flags.ts has the explanation); with no definition at
   // all they resolve to the absolute-0 default, the hook-absent value a
   // standalone test binary wants.
-  return cfg.darwin
-    ? bunHooks.map(sym => `-Wl,-U,_${sym}`)
-    : cfg.windows
-      ? ["advapi32.lib", "shell32.lib", "user32.lib", "/lld-allow-duplicate-weak"]
-      : [];
+  return cfg.darwin ? bunHooks.map(sym => `-Wl,-U,_${sym}`) : cfg.windows ? ["/lld-allow-duplicate-weak"] : [];
 }
 
 // ─── JavaScriptCore: LLInt ───
 
 /**
  * settings extractor exe → LLIntDesiredOffsets.h → offsets extractor exe →
- * LLIntAssembly.h, each step parsed by offlineasm (ruby): three generator
+ * LLIntAssembly.h, each step parsed by offlineasm: three generator
  * steps, two single-file source groups and two target executables. Returns
  * the groups and LLIntAssembly.h, the implicit input of LowLevelInterpreter.cpp.
  */
@@ -1660,11 +1708,12 @@ function llintSteps(
   const { cfg, JSC, DS, binDir } = wk;
   const offlineasm = join(JSC, "offlineasm");
   const llintAsmFiles = lists.paths("LLINT_ASM");
-  const offlineAsmRb = lists.paths("OFFLINE_ASM");
+  // All of them: each generator writes a hash of the directory's scripts (self_hash.ts).
+  const offlineAsmScripts = filesIn(offlineasm, ".ts");
   const lowLevelInterpreterAsm = join(JSC, "llint", "LowLevelInterpreter.asm");
   const backend = cfg.x64 ? "X86_64" : "ARM64";
-  // asm.rb only (OFFLINE_ASM_FORMAT_ARGS); the two extractor generators take
-  // just the backend. --binary-format=ELF makes asm.rb emit .type/.size for
+  // asm.ts only (OFFLINE_ASM_FORMAT_ARGS); the two extractor generators take
+  // just the backend. --binary-format=ELF makes asm.ts emit .type/.size for
   // each opcode label; those pair with the plain (non-.L) debug labels
   // LowLevelInterpreter.cpp only defines under OS(LINUX), so it is Linux/
   // Android only — as in JSC's CMakeLists (CMAKE_SYSTEM_NAME MATCHES Linux).
@@ -1684,14 +1733,14 @@ function llintSteps(
   gen(wk, {
     outputs: [llintDesiredSettings],
     cmd: [
-      ruby,
-      join(offlineasm, "generate_settings_extractor.rb"),
+      cfg.bun,
+      join(offlineasm, "generate_settings_extractor.ts"),
       `-I${DS}/`,
       lowLevelInterpreterAsm,
       llintDesiredSettings,
       backend,
     ],
-    inputs: [...llintAsmFiles, ...offlineAsmRb, join(DS, "InitBytecodes.asm")],
+    inputs: [...llintAsmFiles, ...offlineAsmScripts, join(DS, "InitBytecodes.asm")],
     desc: "LLIntDesiredSettings.h",
   });
   // LLIntSettingsExtractor: target executable, parsed (not run) by offlineasm.
@@ -1706,8 +1755,8 @@ function llintSteps(
   gen(wk, {
     outputs: [llintDesiredOffsets],
     cmd: [
-      ruby,
-      join(offlineasm, "generate_offset_extractor.rb"),
+      cfg.bun,
+      join(offlineasm, "generate_offset_extractor.ts"),
       `-I${DS}/`,
       lowLevelInterpreterAsm,
       settingsExe,
@@ -1718,7 +1767,7 @@ function llintSteps(
     inputs: [
       settingsExe,
       ...llintAsmFiles,
-      ...offlineAsmRb,
+      ...offlineAsmScripts,
       join(DS, "InitBytecodes.asm"),
       join(DS, "AirOpcode.h"),
       join(DS, "WasmOps.h"),
@@ -1736,8 +1785,8 @@ function llintSteps(
   gen(wk, {
     outputs: [llintAssembly],
     cmd: [
-      ruby,
-      join(offlineasm, "asm.rb"),
+      cfg.bun,
+      join(offlineasm, "asm.ts"),
       `-I${DS}/`,
       lowLevelInterpreterAsm,
       offsetsExe,
@@ -1745,7 +1794,7 @@ function llintSteps(
       buildVariants,
       ...offlineAsmFormatArgs,
     ],
-    inputs: [offsetsExe, ...llintAsmFiles, ...offlineAsmRb, join(DS, "InitBytecodes.asm")],
+    inputs: [offsetsExe, ...llintAsmFiles, ...offlineAsmScripts, join(DS, "InitBytecodes.asm")],
     env: { CMAKE_CXX_COMPILER_ID: "Clang", GCC_OFFLINEASM_SOURCE_MAP: "OFF" },
     desc: "LLIntAssembly.h",
   });
@@ -1762,38 +1811,54 @@ function llintSteps(
 
 const unifiedSourceBundler = (wk: WebKitBuild): string => join(wk.WTF, "Scripts", "generate-unified-source-bundles.py");
 
-/** What WebKit's unified-source bundler makes of lists of sources (WEBKIT_COMPUTE_SOURCES): the files to compile. */
-function unifiedSources(wk: WebKitBuild, listFiles: string[], options: string[]): string[] {
-  const { JSC, DS, python } = wk;
+/** What WebKit's unified-source bundler makes of lists of sources (WEBKIT_COMPUTE_SOURCES). */
+interface BundlerRun {
+  /** The files in DerivedSources (absolute), and the others as the lists spell them. */
+  printed: string[];
+  /** The text of each bundle, by its path from the dep's build directory. */
+  bundles: Record<string, string>;
+}
+
+/** It writes the bundles, so it gets a directory of its own for DerivedSources. */
+function runBundler(wk: WebKitBuild, args: string[]): BundlerRun {
+  const { DS, python } = wk;
   const bundler = unifiedSourceBundler(wk);
-  mkdirSync(DS, { recursive: true });
-  const bundled = spawnSync(
-    python,
-    [
-      bundler,
-      "--derived-sources-path",
-      DS,
-      "--source-tree-path",
-      JSC,
-      "--ignore-header-groups",
-      ...options,
-      ...listFiles,
-    ],
-    { encoding: "utf8", maxBuffer: 1 << 26 },
-  );
-  if (bundled.error) {
-    throw new BuildError(`Could not run ${python} for WebKit's unified source bundling`, { cause: bundled.error });
+  const scratch = mkdtempSync(join(tmpdir(), "bun-unified-sources-"));
+  try {
+    const bundled = spawnSync(python, [bundler, "--derived-sources-path", scratch, ...args], {
+      encoding: "utf8",
+      maxBuffer: 1 << 26,
+    });
+    if (bundled.error) {
+      throw new BuildError(`Could not run ${python} for WebKit's unified source bundling`, { cause: bundled.error });
+    }
+    if (bundled.status !== 0) {
+      throw new BuildError(`generate-unified-source-bundles.py failed:\n${bundled.stderr}`, { file: bundler });
+    }
+    const written = join(scratch, "unified-sources");
+    const bundle = (name: string) => [
+      relative(wk.B, join(DS, "unified-sources", name)),
+      readFileSync(join(written, name), "utf8"),
+    ];
+    return {
+      printed: bundled.stdout.split(";").map(s => (isAbsolute(s) ? join(DS, relative(scratch, s)) : s)),
+      bundles: Object.fromEntries(readdirSync(written).map(bundle)),
+    };
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
   }
-  if (bundled.status !== 0) {
-    throw new BuildError(`generate-unified-source-bundles.py failed:\n${bundled.stderr}`, { file: bundler });
+}
+
+/** By a hash of all that a run follows from. */
+type BundlerRuns = Record<string, BundlerRun>;
+const bundlerRunsFile = "unified-sources.json";
+
+function lastBundlerRuns(wk: WebKitBuild): BundlerRuns {
+  try {
+    return JSON.parse(readFileSync(join(wk.B, bundlerRunsFile), "utf8")) as BundlerRuns;
+  } catch {
+    return {};
   }
-  // It prints a cmake list: the bundle files (absolute) and the @no-unify
-  // members, relative to the source tree or bare names of generated sources in
-  // DerivedSources. Sources.txt carries a few headers too.
-  return bundled.stdout
-    .split(";")
-    .filter(s => /\.(cpp|c)$/.test(s))
-    .map(s => (isAbsolute(s) ? s : !/[\\/]/.test(s) && !existsSync(join(JSC, s)) ? join(DS, s) : join(JSC, s)));
 }
 
 /**
@@ -1815,7 +1880,8 @@ interface JSCSources {
   compiledForSize: Map<string, string>;
   /** A bundle of aot/ and the sources that it includes. */
   bundledAotSources: Map<string, string[]>;
-  listFiles: string[];
+  /** The bundles, and the record of the runs that made them, as `DirectBuild.headers`. */
+  files: Record<string, string>;
 }
 
 /**
@@ -1825,13 +1891,30 @@ interface JSCSources {
  * `--unified-sources=off` compiles each source of aot/ by itself.
  */
 function jscSourceList(wk: WebKitBuild, lists: LibraryLists): JSCSources {
-  const listsOf = (framework: string): string[] => lists.paths(`${framework}_UNIFIED_SOURCE_LIST_FILES`);
+  const last = lastBundlerRuns(wk);
+  const runs: BundlerRuns = {};
+  const bundles: Record<string, string> = {};
+  const unifiedSources = (framework: string, options: string[]): string[] => {
+    const listFiles = lists.paths(`${framework}_UNIFIED_SOURCE_LIST_FILES`);
+    const read = [unifiedSourceBundler(wk), ...listFiles].map(file => readFileSync(file, "utf8"));
+    const args = ["--source-tree-path", wk.JSC, "--ignore-header-groups", ...options, ...listFiles];
+    const key = hash("sha1", JSON.stringify([wk.DS, args, read]));
+    const run = last[key] ?? runBundler(wk, args);
+    // That one also looks at which sources exist.
+    if (!options.includes("--print-all-sources")) runs[key] = run;
+    Object.assign(bundles, run.bundles);
+    // The @no-unify members are relative to the source tree, or bare names of generated sources. Sources.txt carries a
+    // few headers too.
+    return run.printed
+      .filter(s => /\.(cpp|c)$/.test(s))
+      .map(s => resolve(!/[\\/]/.test(s) && !existsSync(join(wk.JSC, s)) ? wk.DS : wk.JSC, s));
+  };
   const aotOptions = wk.cfg.unifiedSources ? ["--max-bundle-size", `${aotBundleSize}`] : ["--print-all-sources"];
-  const aot = unifiedSources(wk, listsOf("JavaScriptCoreAOT"), aotOptions);
+  const aot = unifiedSources("JavaScriptCoreAOT", aotOptions);
   const compiledForSize = new Map<string, string>();
   for (const { framework, attribute } of aotListsCompiledForSize) {
     const options = ["--bundle-filename-prefix", ...lists.values(`${framework}_UNIFIED_SOURCE_BUNDLE_PREFIX`)];
-    for (const path of unifiedSources(wk, listsOf(framework), [...aotOptions, ...options])) {
+    for (const path of unifiedSources(framework, [...aotOptions, ...options])) {
       compiledForSize.set(path, attribute);
     }
   }
@@ -1839,29 +1922,18 @@ function jscSourceList(wk: WebKitBuild, lists: LibraryLists): JSCSources {
   for (const path of lists.paths("JavaScriptCore_AOT_GENERATED_SOURCES_COMPILED_FOR_SIZE")) {
     compiledForSize.set(path, "optsize");
   }
-  const bundles = join(wk.DS, "unified-sources") + sep;
+  const jsc = unifiedSources("JavaScriptCore", []);
   return {
-    sources: [
-      ...unifiedSources(wk, listsOf("JavaScriptCore"), []),
-      ...aot,
-      ...aotCompiledForSize,
-      ...lists.paths("JavaScriptCore_SOURCES"),
-    ],
+    files: { ...bundles, [bundlerRunsFile]: JSON.stringify(runs) + "\n" },
+    sources: [...jsc, ...aot, ...aotCompiledForSize, ...lists.paths("JavaScriptCore_SOURCES")],
     compiledForSize,
     bundledAotSources: new Map(
-      [...aot, ...aotCompiledForSize]
-        .filter(path => path.startsWith(bundles))
-        .map(bundle => [
-          bundle,
-          [...readFileSync(bundle, "utf8").matchAll(/^#include "(.*)"$/gm)].map(match => join(wk.JSC, match[1]!)),
-        ]),
+      [...aot, ...aotCompiledForSize].flatMap(path => {
+        const text = bundles[relative(wk.B, path)];
+        if (text === undefined) return [];
+        return [[path, [...text.matchAll(/^#include "(.*)"$/gm)].map(match => join(wk.JSC, match[1]!))]];
+      }),
     ),
-    listFiles: [
-      ...listsOf("JavaScriptCore"),
-      ...listsOf("JavaScriptCoreAOT"),
-      ...aotListsCompiledForSize.flatMap(({ framework }) => listsOf(framework)),
-      unifiedSourceBundler(wk),
-    ],
   };
 }
 
@@ -1944,11 +2016,17 @@ function jscGroup(
           // CMake builds what ships, and does not define it: `--aot-testing=MisstateFact` is known to local builds alone.
           if ((bundled ?? [path]).some(source => basename(source) === "AOTFactFaults.cpp"))
             extra.push("-DENABLE_AOT_FAULT_INJECTION=1");
-          // A switch of aot/ that has no default names every enumerator, and nothing points into a temporary beyond its statement
-          // (aot/AOT.cmake has the same flags).
+          // A switch of aot/ that has no default names every enumerator, and nothing points into a temporary beyond its statement.
+          // The tables that are computed at compile time need more steps than clang allows by default where the standard library
+          // checks each subscript (aot/AOT.cmake has the same flags).
           return {
             path,
-            cflags: [...extra, "-Werror=switch", "-Werror=dangling"],
+            cflags: [
+              ...extra,
+              "-Werror=switch",
+              "-Werror=dangling",
+              cfg.windows ? "/clang:-fconstexpr-steps=4000000" : "-fconstexpr-steps=4000000",
+            ],
             pch: join(JSC, prefix.header),
             ...(bundled !== undefined && { bundled }),
           };
@@ -1981,9 +2059,11 @@ function jscGroup(
 // ─── Standalone programs ───
 
 export interface JSCProgram {
-  /** The executable's name, and its ninja target. */
+  /** The executable's name, and its target. */
   name: string;
   sources: string[];
+  /** The text of those of `sources` that configure makes up. */
+  files: Record<string, string>;
   cxxflags: string[];
   ldflags: string[];
   libs?: string[];
@@ -1996,8 +2076,14 @@ export interface JSCProgram {
   pch?: Array<{ header: string; files?: RegExp }>;
 }
 
-/** jscPrograms() lists it for testb3's sources, so it is a configure input. */
-const testb3Dir = (wk: WebKitBuild): string => join(wk.JSC, "b3");
+type MadeUpSource = [path: string, text: string];
+
+function sourcesOf(sources: Array<string | MadeUpSource>): Pick<JSCProgram, "sources" | "files"> {
+  return {
+    sources: sources.map(source => (typeof source === "string" ? source : source[0])),
+    files: Object.fromEntries(sources.filter(source => typeof source !== "string")),
+  };
+}
 
 /**
  * `source` (relative to JavaScriptCore) as a TU of `program` alone: a
@@ -2005,24 +2091,27 @@ const testb3Dir = (wk: WebKitBuild): string => join(wk.JSC, "b3");
  * an object's path follows from its source's (compile.ts objectPath), and cmake
  * too compiles such a source once per target, with that target's flags.
  */
-function forwardingSource(wk: WebKitBuild, program: string, source: string): string {
-  const stub = join(wk.B, "programs", program, basename(source));
-  writeIfChanged(stub, `#include "${join(wk.JSC, source).replaceAll("\\", "/")}"\n`);
-  return stub;
+function forwardingSource(wk: WebKitBuild, program: string, source: string): MadeUpSource {
+  return [
+    join(wk.B, "programs", program, basename(source)),
+    `#include "${join(wk.JSC, source).replaceAll("\\", "/")}"\n`,
+  ];
 }
 
 /**
- * Where mimalloc overrides `operator new` it reports out of memory through a
- * function bun's runtime defines (deps/mimalloc.ts, MI_NEW_OOM). These programs
- * link the same mimalloc without that runtime.
+ * `operator new` reports out of memory through a function bun's runtime defines
+ * (src/global_allocator). These programs link the same allocator without that runtime.
+ * Where WebKit sorts what it allocates into domains, it refers to the parts of bun that
+ * do so as well (bmalloc/MimallocDomains.cpp): of bun's C++ there is none here.
  */
-function outOfMemoryHook(cfg: Config, program: string): string {
-  const source = join(depBuildDir(cfg, "WebKit"), "programs", program, "OutOfMemory.cpp");
-  writeIfChanged(
-    source,
-    `#include <cstdlib>\nextern "C" [[noreturn]] void Bun__outOfMemory();\nvoid Bun__outOfMemory() { std::abort(); }\n`,
-  );
-  return source;
+function outOfMemoryHook(cfg: Config, program: string): MadeUpSource {
+  const sortsBindings = cfg.hardenedMalloc
+    ? `extern "C" const unsigned char Bun__bindingsSortIntoDomains;\nconst unsigned char Bun__bindingsSortIntoDomains = 1;\n`
+    : "";
+  return [
+    join(depBuildDir(cfg, "WebKit"), "programs", program, "OutOfMemory.cpp"),
+    `#include <cstdlib>\nextern "C" [[noreturn]] void Bun__outOfMemory();\nvoid Bun__outOfMemory() { std::abort(); }\n${sortsBindings}`,
+  ];
 }
 
 /**
@@ -2034,9 +2123,7 @@ function outOfMemoryHook(cfg: Config, program: string): string {
  */
 function readingPrebuiltIcuData(cfg: Config, program: JSCProgram): JSCProgram {
   const source = join(depBuildDir(cfg, "WebKit"), "programs", program.name, "ICUData.cpp");
-  writeIfChanged(
-    source,
-    `#include <cstdint>
+  const text = `#include <cstdint>
 #include <cstdlib>
 #include <mutex>
 #include <unordered_map>
@@ -2068,9 +2155,13 @@ extern "C" const void* bun_icu_maybe_decompress(const void* item, int32_t* lengt
     *length = size;
     return kept;
 }
-`,
-  );
-  return { ...program, sources: [...program.sources, source], rustCrates: ["bun_icu_data", "bun_global_allocator"] };
+`;
+  return {
+    ...program,
+    sources: [...program.sources, source],
+    files: { ...program.files, [source]: text },
+    rustCrates: ["bun_icu_data"],
+  };
 }
 
 /**
@@ -2091,7 +2182,7 @@ export function jscPrograms(cfg: Config): JSCProgram[] {
     const icuHook = `${cfg.windows ? "/include:" : "-Wl,--undefined="}bun_icu_maybe_decompress`;
     return ["jsc", "testaot"].map(name => ({
       name,
-      sources: [outOfMemoryHook(cfg, name)],
+      ...sourcesOf([outOfMemoryHook(cfg, name)]),
       cxxflags: groupCompileFlags(cfg, cfg.buildDir, {}).cxx,
       ldflags: [
         ...standaloneExeLinkFlags(cfg),
@@ -2111,10 +2202,10 @@ export function jscPrograms(cfg: Config): JSCProgram[] {
   const shared = new Set([...embedder, ...shell]);
   const program = (name: string, sources: string[], ldflags: string[]): JSCProgram => ({
     name,
-    sources: [
+    ...sourcesOf([
       ...sources.map(s => (shared.has(s) ? forwardingSource(wk, name, s) : resolve(wk.JSC, s))),
       outOfMemoryHook(cfg, name),
-    ],
+    ]),
     cxxflags: groupCompileFlags(cfg, wk.W, {
       includes: jsc.includes,
       cflags: [...jsc.targetFlags, `-DBUILDING_${name}`, "-DSTATICALLY_LINKED_WITH_JavaScriptCore"],
@@ -2123,7 +2214,7 @@ export function jscPrograms(cfg: Config): JSCProgram[] {
     ldflags: [...standaloneExeLinkFlags(cfg), ...ldflags],
     libs: icuLibs(wk).code,
   });
-  const testb3 = readdirSync(testb3Dir(wk))
+  const testb3 = readdirSync(join(wk.JSC, "b3"))
     .filter(f => f.startsWith("testb3_") && f.endsWith(".cpp"))
     .sort()
     .map(f => `b3/${f}`);
@@ -2169,8 +2260,6 @@ export function jscPrograms(cfg: Config): JSCProgram[] {
 export const webkit: Dependency = {
   name: "WebKit",
   versionMacro: "WEBKIT",
-  // Local mode compiles against the mimalloc bun links (USE_EXTERNAL_MIMALLOC).
-  fetchDeps: ["mimalloc"],
 
   source: cfg => {
     if (cfg.webkit === "prebuilt") {
@@ -2182,6 +2271,7 @@ export const webkit: Dependency = {
         // same version stamp would skip, leaving the wrong ABI on disk.
         identity: `${cfg.webkitVersion}${prebuiltSuffix(cfg)}`,
         destDir: prebuiltDestDir(cfg),
+        contentsDecideGraph: true,
       };
       // Nothing pins what `--webkit-version` asks for.
       if (webkitReleaseTag(cfg.webkitVersion) === webkitReleaseTag(WEBKIT_VERSION)) {
@@ -2196,7 +2286,7 @@ export const webkit: Dependency = {
 
     // Never fetched: config.ts gives local mode a `localDeps` entry, which
     // redirects this to the checkout like any `--local-deps` dep.
-    return { kind: "github-archive", repo: "oven-sh/WebKit", commit: cfg.webkitVersion };
+    return { kind: "github-archive", repo: "oven-sh/WebKit", commit: cfg.webkitVersion, sha256: "" };
   },
 
   build: cfg => (cfg.webkit === "prebuilt" ? { kind: "none" } : webkitBuildSpec(cfg)),
@@ -2207,7 +2297,7 @@ export const webkit: Dependency = {
       //
       // bmalloc: some historical prebuilts rolled it into JSC. Current
       // versions ship it separately on all platforms. Listed here so
-      // emitPrebuilt declares it as an output — ninja knows fetch creates
+      // emitPrebuilt declares it as an output — the graph knows fetch creates
       // it. If a future version drops libbmalloc.a, you'll get a clear
       // "file not found" at link time (not silent omission + cryptic
       // undefined symbols).
@@ -2227,9 +2317,10 @@ export const webkit: Dependency = {
       const symbols = [
         ...(cfg.guardedPages ? ["JSC__AOT__mapsGuardedPages"] : []),
         ...(!cfg.executeOnlyStart ? ["JSC__AOT__startsOnlyWhereItsFileCanBeRead"] : []),
+        ...(usesBranchProtection(cfg) ? ["JSC__AOT__usesBranchTargetIdentification"] : []),
       ];
       const requireDefined = symbols.length > 0 ? { lib: wkLib(cfg, "JavaScriptCore"), symbols } : undefined;
-      return { libs, includes, files, contentsDecideGraph: true, ...(requireDefined && { requireDefined }) };
+      return { libs, includes, files, ...(requireDefined && { requireDefined }) };
     }
 
     // The objects go straight on the link line; consumers see the framework

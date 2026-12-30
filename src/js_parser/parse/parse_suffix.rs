@@ -4,7 +4,7 @@ use bun_collections::VecExt;
 
 use crate::lexer::T;
 use crate::p::P;
-use crate::parser::DeferredErrors;
+use crate::parser::{DeferredErrors, TypeArgumentsIn};
 use crate::scan::scan_side_effects::SideEffects;
 use bun_ast::expr::EFlags;
 use bun_ast::op::Level;
@@ -69,15 +69,24 @@ enum ConstValue<'c> {
     Nul,
 }
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
-    fn sfx_handle_typescript_as(p: &mut Self, level: Level) -> CResult {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+    fn sfx_handle_typescript_as(
+        p: &mut Self,
+        level: Level,
+        left: &Expr,
+        errors: Option<&mut DeferredErrors>,
+    ) -> CResult {
         if Self::IS_TYPESCRIPT_ENABLED
             && level.lt(Level::Compare)
             && !p.lexer.has_newline_before
             && (p.lexer.is_contextual_keyword(b"as") || p.lexer.is_contextual_keyword(b"satisfies"))
         {
+            if let Some(errors) = errors {
+                errors.has_erased_syntax = true;
+            }
             p.lexer.next()?;
             p.skip_type_script_type(Level::Lowest)?;
+            p.lexer.record_end_of_type();
 
             // These tokens are not allowed to follow a cast expression. This isn't
             // an outright error because it may be on a new line, in which case it's
@@ -103,6 +112,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             if p.lexer.token.is_assign() {
                 p.forbid_suffix_after_as_loc = p.lexer.loc();
                 return Ok(Continuation::Done);
+            }
+            if let ExprData::EBinary(binary) = left.data
+                && binary.right.loc != p.latest_parenthesized_right_loc
+                && p.warns_about_weird_code()
+            {
+                p.warn_about_operator_after_cast(binary.op);
             }
             return Ok(Continuation::Next);
         }
@@ -178,6 +193,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         optional_chain: &mut Option<OptionalChain>,
         left: &mut Expr,
     ) -> CResult {
+        if level == Level::Member {
+            p.log().add_range_error(
+                Some(p.source),
+                p.lexer.range(),
+                b"Cannot use an unparenthesized optional chain inside the target of \"new\"",
+            );
+        }
         p.lexer.next()?;
         let mut optional_start: Option<OptionalChain> = Some(OptionalChain::Start);
 
@@ -245,7 +267,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     return Err(crate::Error::SyntaxError);
                 }
 
-                let _ = p.skip_type_script_type_arguments::<false, false>()?;
+                let less_than = p.lexer.loc();
+                let _ = p.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?;
+                p.lexer.record_type_arguments(less_than);
                 if p.lexer.token != T::TOpenParen {
                     p.lexer.expected(T::TOpenParen)?;
                 }
@@ -336,6 +360,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             );
         }
         // p.markSyntaxFeature(compat.TemplateLiteral, p.lexer.Range());
+        p.save_loc_of_called_function(left);
         let head = E::Str::new(p.lexer.raw_template_contents());
         p.lexer.next()?;
 
@@ -367,6 +392,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             );
         }
         // p.markSyntaxFeature(compat.TemplateLiteral, p.lexer.Range());
+        p.save_loc_of_called_function(left);
         let head = E::Str::new(p.lexer.raw_template_contents());
         let (parts, _tail_loc) = p.parse_template_parts(true)?;
         let tag = *left;
@@ -439,6 +465,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             return Ok(Continuation::Done);
         }
 
+        p.note_call_of(left);
+        p.save_loc_of_called_function(left);
         let list_loc = p.parse_call_args()?;
         let loc = left.loc;
         let target = *left;
@@ -524,7 +552,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // condition ? yes : no
         //                   ^
         // Still between the "?" and ":" of an outer conditional when nested in its "yes"
-        let no_flags = if flags == EFlags::AfterQuestionAndBeforeColon {
+        let no_flags = if Self::IS_TYPESCRIPT_ENABLED && flags.is_after_question_and_before_colon()
+        {
             flags
         } else {
             EFlags::None
@@ -542,6 +571,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p: &mut Self,
         optional_chain: &mut Option<OptionalChain>,
         old_optional_chain: Option<OptionalChain>,
+        errors: Option<&mut DeferredErrors>,
     ) -> CResult {
         // Skip over TypeScript non-null assertions
         if p.lexer.has_newline_before {
@@ -553,6 +583,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             return Err(crate::Error::SyntaxError);
         }
 
+        if let Some(errors) = errors {
+            errors.has_erased_syntax = true;
+        }
         p.lexer.next()?;
         *optional_chain = old_optional_chain;
 
@@ -567,6 +600,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.lexer.next()?;
         let loc = left.loc;
         let value = *left;
+        p.note_assignment_to(&value);
         *left = p.new_expr(
             E::Unary {
                 op: OpCode::UnPostDec,
@@ -586,6 +620,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.lexer.next()?;
         let loc = left.loc;
         let value = *left;
+        p.note_assignment_to(&value);
         *left = p.new_expr(
             E::Unary {
                 op: OpCode::UnPostInc,
@@ -639,25 +674,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         Ok(Continuation::Next)
     }
 
-    fn sfx_t_plus_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinAddAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
     fn sfx_t_minus(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
         if level.gte(Level::Add) {
             return Ok(Continuation::Done);
@@ -669,25 +685,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         *left = p.new_expr(
             E::Binary {
                 op: OpCode::BinSub,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
-    fn sfx_t_minus_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinSubAssign,
                 left: prev,
                 right,
             },
@@ -734,44 +731,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         Ok(Continuation::Next)
     }
 
-    fn sfx_t_asterisk_asterisk_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinPowAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
-    fn sfx_t_asterisk_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinMulAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
     fn sfx_t_percent(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
         if level.gte(Level::Multiply) {
             return Ok(Continuation::Done);
@@ -791,25 +750,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         Ok(Continuation::Next)
     }
 
-    fn sfx_t_percent_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinRemAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
     fn sfx_t_slash(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
         if level.gte(Level::Multiply) {
             return Ok(Continuation::Done);
@@ -821,25 +761,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         *left = p.new_expr(
             E::Binary {
                 op: OpCode::BinDiv,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
-    fn sfx_t_slash_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinDivAssign,
                 left: prev,
                 right,
             },
@@ -924,19 +845,31 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         Ok(Continuation::Next)
     }
 
+    /// TypeScript type arguments inside an expression, as in `a<T>(b)`. Telling them from `<` needs backtracking.
+    fn sfx_skip_type_arguments(
+        p: &mut Self,
+        errors: Option<&mut DeferredErrors>,
+    ) -> Result<bool, Error> {
+        if !Self::IS_TYPESCRIPT_ENABLED
+            || !p.try_skip_type_script_type_arguments_with_backtracking()?
+        {
+            return Ok(false);
+        }
+        if let Some(errors) = errors {
+            errors.has_erased_syntax = true;
+        }
+        Ok(true)
+    }
+
     fn sfx_t_less_than(
         p: &mut Self,
         level: Level,
         optional_chain: &mut Option<OptionalChain>,
         old_optional_chain: Option<OptionalChain>,
         left: &mut Expr,
+        errors: Option<&mut DeferredErrors>,
     ) -> CResult {
-        // TypeScript allows type arguments to be specified with angle brackets
-        // inside an expression. Unlike in other languages, this unfortunately
-        // appears to require backtracking to parse.
-        if Self::IS_TYPESCRIPT_ENABLED
-            && p.try_skip_type_script_type_arguments_with_backtracking()?
-        {
+        if Self::sfx_skip_type_arguments(p, errors)? {
             *optional_chain = old_optional_chain;
             return Ok(Continuation::Next);
         }
@@ -1022,13 +955,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         optional_chain: &mut Option<OptionalChain>,
         old_optional_chain: Option<OptionalChain>,
         left: &mut Expr,
+        errors: Option<&mut DeferredErrors>,
     ) -> CResult {
-        // TypeScript allows type arguments to be specified with angle brackets
-        // inside an expression. Unlike in other languages, this unfortunately
-        // appears to require backtracking to parse.
-        if Self::IS_TYPESCRIPT_ENABLED
-            && p.try_skip_type_script_type_arguments_with_backtracking()?
-        {
+        if Self::sfx_skip_type_arguments(p, errors)? {
             *optional_chain = old_optional_chain;
             return Ok(Continuation::Next);
         }
@@ -1051,25 +980,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         Ok(Continuation::Next)
     }
 
-    fn sfx_t_less_than_less_than_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinShlAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
     fn sfx_t_greater_than_greater_than(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
         if level.gte(Level::Shift) {
             return Ok(Continuation::Done);
@@ -1081,29 +991,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         *left = p.new_expr(
             E::Binary {
                 op: OpCode::BinShr,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
-    fn sfx_t_greater_than_greater_than_equals(
-        p: &mut Self,
-        level: Level,
-        left: &mut Expr,
-    ) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinShrAssign,
                 left: prev,
                 right,
             },
@@ -1135,29 +1022,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         Ok(Continuation::Next)
     }
 
-    fn sfx_t_greater_than_greater_than_greater_than_equals(
-        p: &mut Self,
-        level: Level,
-        left: &mut Expr,
-    ) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinUShrAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
     fn sfx_t_question_question(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
         if level.gte(Level::NullishCoalescing) {
             return Ok(Continuation::Done);
@@ -1169,25 +1033,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         *left = p.new_expr(
             E::Binary {
                 op: OpCode::BinNullishCoalescing,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
-    fn sfx_t_question_question_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinNullishCoalescingAssign,
                 left: prev,
                 right,
             },
@@ -1231,25 +1076,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         Ok(Continuation::Next)
     }
 
-    fn sfx_t_bar_bar_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinLogicalOrAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
     fn sfx_t_ampersand_ampersand(
         p: &mut Self,
         level: Level,
@@ -1288,25 +1114,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 return Err(crate::Error::SyntaxError);
             }
         }
-        Ok(Continuation::Next)
-    }
-
-    fn sfx_t_ampersand_ampersand_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinLogicalAndAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
         Ok(Continuation::Next)
     }
 
@@ -1366,7 +1173,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // `expr |> rhs` → `rhs(expr)`.
         let loc = left.loc;
         let left_start = left.loc.start;
-        let rhs_scope_start = p.scopes_in_order.len();
+        let rhs_scope_start = p.current_scope.children.len();
         let rhs = p.parse_expr(Level::NullishCoalescing)?;
 
         // Placeholder form: when `rhs` is a call whose argument list contains
@@ -1378,6 +1185,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         // Pipeline inline fusion — inline pure function bodies at the call site.
         if Self::try_inline_pipeline(p, left, rhs) {
+            // Substitution removes the entire RHS function from the visited tree.
+            p.current_scope.children.truncate(rhs_scope_start);
             return Ok(Continuation::Next);
         }
 
@@ -1403,50 +1212,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         Ok(Continuation::Next)
     }
 
-    /// `expr |> rhs` desugars to `rhs(expr)`, so the visit pass reaches the
-    /// RHS's scopes (the call target) BEFORE the scopes inside `expr` (the
-    /// call argument), while `scopes_in_order` still holds parse order
-    /// (expr's scopes first). Move the RHS's entries in front of expr's so
-    /// the sequential scope replay matches the post-desugar AST — same
-    /// surgery `try_fuse_stream_pipeline` does for its synth scopes.
-    ///
-    /// Release builds only assert scope KINDS during replay, which is how
-    /// this went unnoticed (LYK-1129): for `x.map(v => v) |> (a => …)` both
-    /// sides are arrows with identical kind sequences, so the visit pass
-    /// silently ran each arrow under the other's scope. Debug builds assert
-    /// locs and panicked "Scope mismatch while visiting".
-    ///
-    /// No re-parenting is needed: the desugar leaves both sides evaluated in
-    /// the enclosing scope (the LHS becomes an argument, not part of the
-    /// arrow body), so only the replay ORDER changes.
+    // In rhs(expr) the visitor enters the target first. Each child owns its whole subtree.
     fn reorder_pipe_rhs_scopes(p: &mut Self, left_start: i32, rhs_scope_start: usize) {
-        let len = p.scopes_in_order.len();
-        if len <= rhs_scope_start {
-            return; // RHS recorded no scopes
-        }
-        let mut insert_at = rhs_scope_start;
-        for i in 0..rhs_scope_start {
-            if let Some(entry) = p.scopes_in_order[i] {
-                if entry.loc.start >= left_start {
-                    insert_at = i;
-                    break;
-                }
+        let children = &mut p.current_scope.children;
+        if children.len() > rhs_scope_start {
+            if let Some(i) = children[..rhs_scope_start]
+                .iter()
+                .position(|child| child.as_ref().is_some_and(|s| s.loc.start >= left_start))
+            {
+                children[i..].rotate_left(rhs_scope_start - i);
             }
-        }
-        if insert_at >= rhs_scope_start {
-            return; // LHS recorded no scopes — order already matches
-        }
-        let block: std::vec::Vec<_> = (rhs_scope_start..len)
-            .map(|i| p.scopes_in_order[i])
-            .collect();
-        let count = block.len();
-        let mut j = len;
-        while j > insert_at + count {
-            p.scopes_in_order[j - 1] = p.scopes_in_order[j - 1 - count];
-            j -= 1;
-        }
-        for (k, entry) in block.into_iter().enumerate() {
-            p.scopes_in_order[insert_at + k] = entry;
         }
     }
 
@@ -1501,7 +1276,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         match rhs.data {
             // Case 1: RHS is an inline pure arrow — `pure (x) => expr`.
             ExprData::EArrow(arrow) => {
-                if arrow.is_pure
+                if arrow.flags.contains(bun_ast::flags::Arrow::IsPure)
                     && arrow.args.len() == 1
                     && arrow.args.slice()[0].default.is_none()
                     && arrow.body.stmts.len() == 1
@@ -1677,8 +1452,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             if let ExprData::EImportIdentifier(imp) = call.target.data {
                 if call.args.len() == 2 {
                     let name = p.symbols[imp.ref_.inner_index() as usize]
-                        .original_name
-                        .slice();
+                        .original_name;
                     let args = call.args.slice();
                     if name.starts_with(b"__parabunRangeInclusive") {
                         return StreamSource::RangeIncl {
@@ -2318,13 +2092,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         {
             let chain_lo = left.loc.start;
             let chain_hi = p.lexer.loc().start;
-            for entry_opt in p.scopes_in_order.iter_mut() {
-                if let Some(entry) = entry_opt {
-                    if entry.loc.start >= chain_lo && entry.loc.start < chain_hi {
-                        *entry_opt = None;
-                    }
-                }
-            }
+            p.current_scope.children.retain(|entry| {
+                !entry.as_ref().is_some_and(|child| (chain_lo..chain_hi).contains(&child.loc.start))
+            });
             *left = folded;
             return true;
         }
@@ -2355,7 +2125,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let body = ret.value?;
                 let param_name = p.load_name_from_ref(bind.r#ref);
                 let out = Self::substitute_by_name(p, body, param_name, arg_expr)?;
-                Self::null_arrow_scopes(p, fn_expr.loc, arrow.body.loc);
+                Self::remove_inlined_scope(p, fn_expr.loc, arrow.body.loc);
                 Some(out)
             }
             ExprData::EFunction(func) => {
@@ -2379,7 +2149,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let body = ret.value?;
                 let param_name = p.load_name_from_ref(bind.r#ref);
                 let out = Self::substitute_by_name(p, body, param_name, arg_expr)?;
-                Self::null_arrow_scopes(p, fn_expr.loc, f.body.loc);
+                Self::remove_inlined_scope(p, fn_expr.loc, f.body.loc);
                 Some(out)
             }
             ExprData::EIdentifier(id) => {
@@ -2401,14 +2171,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
     }
 
-    fn null_arrow_scopes(p: &mut Self, args_loc: bun_ast::Loc, body_loc: bun_ast::Loc) {
-        for entry_opt in p.scopes_in_order.iter_mut() {
-            if let Some(entry) = entry_opt {
-                if entry.loc.start == args_loc.start || entry.loc.start == body_loc.start {
-                    *entry_opt = None;
-                }
-            }
-        }
+    fn remove_inlined_scope(p: &mut Self, args_loc: bun_ast::Loc, body_loc: bun_ast::Loc) {
+        p.current_scope.children.retain(|entry| {
+            !entry.as_ref().is_some_and(|s| {
+                s.kind == scope::Kind::FunctionArgs
+                    && (s.loc == args_loc || s.children().any(|body| body.loc == body_loc))
+            })
+        });
     }
 
     fn inlined_or_call(
@@ -2461,9 +2230,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         use bun_ast::base::Ref;
         use bun_ast::symbol::Kind as SymKind;
 
-        let scope_order_len_before = p.scopes_in_order.len();
         let chain_start = left.loc.start;
-        let outer_scope = p.current_scope;
+        let outer_index = p.outer_scopes.len();
 
         let args_loc = p.lexer.loc();
         let body_loc = bun_ast::Loc {
@@ -2497,19 +2265,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
         }
 
-        if p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, args_loc)
-            .is_err()
-        {
-            return false;
-        }
+        p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, args_loc);
         let src_ref: Ref = if !is_range {
             let src_name = bun_alloc::arena_format!(in p.arena, "__ps_{:x}$", counter)
                 .into_bump_str()
                 .as_bytes();
-            match p.declare_symbol(SymKind::Hoisted, args_loc, src_name) {
-                Ok(r) => r,
-                Err(_) => return false,
-            }
+            p.declare_symbol(SymKind::Hoisted, args_loc, src_name)
         } else {
             Ref::NONE
         };
@@ -2517,10 +2278,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             let lo_name = bun_alloc::arena_format!(in p.arena, "__plo_{:x}$", counter)
                 .into_bump_str()
                 .as_bytes();
-            match p.declare_symbol(SymKind::Hoisted, args_loc, lo_name) {
-                Ok(r) => r,
-                Err(_) => return false,
-            }
+            p.declare_symbol(SymKind::Hoisted, args_loc, lo_name)
         } else {
             Ref::NONE
         };
@@ -2528,54 +2286,48 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             let hi_name = bun_alloc::arena_format!(in p.arena, "__phi_{:x}$", counter)
                 .into_bump_str()
                 .as_bytes();
-            match p.declare_symbol(SymKind::Hoisted, args_loc, hi_name) {
-                Ok(r) => r,
-                Err(_) => return false,
-            }
+            p.declare_symbol(SymKind::Hoisted, args_loc, hi_name)
         } else {
             Ref::NONE
         };
 
-        if p.push_scope_for_parse_pass(scope::Kind::FunctionBody, body_loc)
-            .is_err()
-        {
-            return false;
-        }
-        let acc_ref = match p.declare_symbol(SymKind::Other, body_loc, acc_name) {
-            Ok(r) => r,
-            Err(_) => return false,
-        };
-        let i_ref = match p.declare_symbol(SymKind::Other, body_loc, i_name) {
-            Ok(r) => r,
-            Err(_) => return false,
-        };
-        let val_ref = match p.declare_symbol(SymKind::Other, body_loc, val_name) {
-            Ok(r) => r,
-            Err(_) => return false,
-        };
+        p.push_scope_for_parse_pass(scope::Kind::FunctionBody, body_loc);
+        let acc_ref = p.declare_symbol(SymKind::Other, body_loc, acc_name);
+        let i_ref = p.declare_symbol(SymKind::Other, body_loc, i_name);
+        let val_ref = p.declare_symbol(SymKind::Other, body_loc, val_name);
 
         let mut take_refs: Vec<Ref> = Vec::with_capacity(take_count as usize);
         for k in 0..take_count {
             let tname = bun_alloc::arena_format!(in p.arena, "__pc{}_{:x}$", k, counter)
                 .into_bump_str()
                 .as_bytes();
-            match p.declare_symbol(SymKind::Other, body_loc, tname) {
-                Ok(r) => take_refs.push(r),
-                Err(_) => return false,
-            }
+            take_refs.push(p.declare_symbol(SymKind::Other, body_loc, tname));
         }
 
-        if p.push_scope_for_parse_pass(scope::Kind::Block, for_outer_loc)
-            .is_err()
-        {
-            return false;
+        p.push_scope_for_parse_pass(scope::Kind::Block, for_outer_loc);
+        p.push_scope_for_parse_pass(scope::Kind::Block, for_body_loc);
+        // The source remains a call argument. Only the callbacks move inside the loop.
+        let callback_start = steps.iter().map(|step| step.fn_or_pred.loc.start)
+            .chain(match terminal {
+                StreamTerminal::ReduceCall { fold, .. } => Some(fold.loc.start),
+                StreamTerminal::ForEach(f) | StreamTerminal::Find(f)
+                | StreamTerminal::FindIndex(f) | StreamTerminal::Some(f)
+                | StreamTerminal::Every(f) => Some(f.loc.start),
+                _ => None,
+            })
+            .min();
+        let children = &mut p.outer_scopes[outer_index].children;
+        let mut callbacks = Vec::new();
+        if let Some(start) = callback_start {
+            for entry in children.iter_mut() {
+                if entry.as_ref().is_some_and(|s| s.loc.start >= start) {
+                    callbacks.push(entry.take());
+                }
+            }
+            children.retain(Option::is_some);
+            callbacks.sort_by_key(|entry| entry.as_ref().unwrap().loc.start);
+            p.current_scope.children.extend(callbacks);
         }
-        if p.push_scope_for_parse_pass(scope::Kind::Block, for_body_loc)
-            .is_err()
-        {
-            return false;
-        }
-        let for_body_scope = p.current_scope;
 
         let mut body_stmts: Vec<Stmt> = Vec::with_capacity(5 + take_count as usize);
 
@@ -3305,7 +3057,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 },
                 prefer_expr: false,
                 is_async: false,
-                is_para_fusion_iife: true,
+                flags: bun_ast::flags::Arrow::IsParaFusionIife.into(),
                 ..Default::default()
             },
             args_loc,
@@ -3322,59 +3074,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         *left = iife_call;
 
-        // ─── Scope-tree surgery (Zig 2982-3038) ────────────────────────────
-        const SYNTH_SCOPE_COUNT: usize = 4;
-        {
-            let len = p.scopes_in_order.len();
-            if len < scope_order_len_before + SYNTH_SCOPE_COUNT {
-                return true;
-            }
-            let synth_args_entry = p.scopes_in_order[len - 4];
-            let synth_body_entry = p.scopes_in_order[len - 3];
-            let for_outer_entry = p.scopes_in_order[len - 2];
-            let for_body_entry = p.scopes_in_order[len - 1];
-
-            let mut insert_at = scope_order_len_before;
-            for i in 0..scope_order_len_before {
-                if let Some(entry) = p.scopes_in_order[i] {
-                    if entry.loc.start >= chain_start {
-                        insert_at = i;
-                        break;
-                    }
-                }
-            }
-
-            if insert_at < scope_order_len_before {
-                // Re-parent chain scopes whose .parent == outer_scope to
-                // for_body_scope.
-                for k in insert_at..scope_order_len_before {
-                    if let Some(entry) = p.scopes_in_order[k] {
-                        let scope_ptr = entry.scope;
-                        // SAFETY: this scope is arena-backed and remains live during reparenting.
-                        let parent = unsafe { (*scope_ptr).parent };
-                        let is_outer = parent
-                            .map(|pr| core::ptr::eq(pr.as_ptr(), outer_scope.as_ptr()))
-                            .unwrap_or(false);
-                        if is_outer {
-                            // SAFETY: the parser owns this scope graph, and the parent read
-                            // above retains no reference into the scope across this write.
-                            unsafe {
-                                (*scope_ptr).parent = Some(for_body_scope);
-                            }
-                        }
-                    }
-                }
-                // Move synth quad from end → insert_at position.
-                let mut j = len;
-                while j > insert_at + SYNTH_SCOPE_COUNT {
-                    p.scopes_in_order[j - 1] = p.scopes_in_order[j - 1 - SYNTH_SCOPE_COUNT];
-                    j -= 1;
-                }
-                p.scopes_in_order[insert_at] = synth_args_entry;
-                p.scopes_in_order[insert_at + 1] = synth_body_entry;
-                p.scopes_in_order[insert_at + 2] = for_outer_entry;
-                p.scopes_in_order[insert_at + 3] = for_body_entry;
-            }
+        // Visit the synthesized function before evaluating its source arguments.
+        let children = &mut p.current_scope.children;
+        let last = children.len() - 1;
+        if let Some(i) = children[..last].iter().position(|s| {
+            s.as_ref().is_some_and(|scope| scope.loc.start >= chain_start)
+        }) {
+            children[i..].rotate_right(1);
         }
 
         true
@@ -3757,32 +3463,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         })
     }
 
-    /// Loc of the most recent scope recorded in parse order, if any.
-    fn last_recorded_scope_loc(p: &Self) -> Option<bun_ast::Loc> {
-        let len = p.scopes_in_order.len();
-        for i in (0..len).rev() {
-            if let Some(loc) = p.scopes_in_order[i].as_ref().map(|s| s.loc) {
-                return Some(loc);
-            }
-        }
-        None
-    }
-
     /// True when `_` is already a declared member somewhere in the current
     /// scope chain. Parse-pass view: only declarations seen so far count, so
     /// a function-scoped `var _` declared *after* the use is missed — that's
     /// the conservative direction (we skip the wrap and keep plain-JS
     /// semantics) only when `_` is provably a real variable.
     fn underscore_is_declared(p: &Self) -> bool {
-        let name: &[u8] = b"_";
-        let mut scope = Some(p.current_scope);
-        while let Some(s) = scope {
-            if s.members.get(name).is_some() {
-                return true;
-            }
-            scope = s.parent;
-        }
-        false
+        p.open_scopes().any(|s| s.members.contains_key(b"_"))
     }
 
     /// Wrap an arg expression containing a free `_` in `(__pu) => <expr>`.
@@ -3805,38 +3492,18 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             arrow_loc_in
         };
 
-        // Both pushes below must extend `scopes_in_order` in strictly
-        // increasing loc order or the visit pass replays scopes out of sync
-        // (debug builds assert on it inside `push_scope_for_parse_pass`
-        // rather than returning Err). A nested arrow/function literal inside
-        // `body` has already recorded a scope at a later loc than the wrap
-        // point, so the synthetic lambda can't be threaded in — keep the
-        // original arg. Broke on prettier's minified bundle (`t(e[_])` where
-        // `_` is a loop variable).
-        if Self::last_recorded_scope_loc(p).is_some_and(|prev| prev.start >= arrow_loc.start) {
+        // A nested scope already parsed inside the argument cannot become a sibling of the wrapper.
+        let prev = p.current_scope.children().next_back().unwrap_or(p.current_scope);
+        if prev.loc.start >= arrow_loc.start {
             return None;
         }
         if arrow_loc.start >= body.loc.start {
             return None;
         }
 
-        p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, arrow_loc)
-            .ok()?;
-        if p.push_scope_for_parse_pass(scope::Kind::FunctionBody, body.loc)
-            .is_err()
-        {
-            p.pop_scope();
-            return None;
-        }
-
-        let param_ref = match p.declare_symbol(bun_ast::symbol::Kind::Constant, body.loc, b"__pu") {
-            Ok(r) => r,
-            Err(_) => {
-                p.pop_scope();
-                p.pop_scope();
-                return None;
-            }
-        };
+        p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, arrow_loc);
+        p.push_scope_for_parse_pass(scope::Kind::FunctionBody, body.loc);
+        let param_ref = p.declare_symbol(bun_ast::symbol::Kind::Constant, body.loc, b"__pu");
 
         let subst = Self::substitute_free_underscore(p, body, param_ref);
 
@@ -3971,8 +3638,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let body_loc = bun_ast::Loc {
             start: op_loc.start + 1,
         };
-        p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, op_loc)?;
-        p.push_scope_for_parse_pass(scope::Kind::FunctionBody, body_loc)?;
+        p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, op_loc);
+        p.push_scope_for_parse_pass(scope::Kind::FunctionBody, body_loc);
         let rhs = p.parse_expr(Level::Assign)?;
         // The RHS must be an assignable target (identifier / member / index).
         if !matches!(
@@ -4052,8 +3719,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let body_loc = bun_ast::Loc {
             start: op_loc.start + 1,
         };
-        p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, op_loc)?;
-        p.push_scope_for_parse_pass(scope::Kind::FunctionBody, body_loc)?;
+        p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, op_loc);
+        p.push_scope_for_parse_pass(scope::Kind::FunctionBody, body_loc);
         let rhs = p.parse_expr(Level::Assign)?;
         // The RHS must be a callable target (identifier / member / index) — not
         // a bare call, literal, or arrow.
@@ -4129,25 +3796,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         Self::sfx_chain_op(p, level, left, b"then")
     }
 
-    fn sfx_t_bar_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinBitwiseOrAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
     fn sfx_t_ampersand(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
         if level.gte(Level::BitwiseAnd) {
             return Ok(Continuation::Done);
@@ -4159,25 +3807,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         *left = p.new_expr(
             E::Binary {
                 op: OpCode::BinBitwiseAnd,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
-    fn sfx_t_ampersand_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinBitwiseAndAssign,
                 left: prev,
                 right,
             },
@@ -4205,36 +3834,25 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         Ok(Continuation::Next)
     }
 
-    fn sfx_t_caret_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
+    fn sfx_assign(
+        p: &mut Self,
+        level: Level,
+        left: &mut Expr,
+        op: OpCode,
+        flags: EFlags,
+    ) -> CResult {
         if level.gte(Level::Assign) {
             return Ok(Continuation::Done);
         }
         p.lexer.next()?;
+        p.note_assignment_to(left);
         let loc = left.loc;
         let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
+        let mut right = Expr::EMPTY;
+        p.parse_expr_with_flags(Level::Assign.sub(1), Self::carried_flags(flags), &mut right)?;
         *left = p.new_expr(
             E::Binary {
-                op: OpCode::BinBitwiseXorAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
-    fn sfx_t_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinAssign,
+                op,
                 left: prev,
                 right,
             },
@@ -4299,6 +3917,25 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             loc,
         );
         Ok(Continuation::Next)
+    }
+
+    /// "1 + 2 as number * 3" is "(1 + 2) * 3": https://github.com/microsoft/TypeScript/issues/63527
+    #[cold]
+    fn warn_about_operator_after_cast(&self, before: OpCode) {
+        let level = match self.lexer.token {
+            T::TLessThanLessThan
+            | T::TGreaterThanGreaterThan
+            | T::TGreaterThanGreaterThanGreaterThan => Level::Shift,
+            T::TPlus | T::TMinus => Level::Add,
+            T::TAsterisk | T::TSlash | T::TPercent => Level::Multiply,
+            // Right-associative
+            T::TAsteriskAsterisk => Level::Prefix,
+            _ => return,
+        };
+        let before = bun_ast::op::TABLE.get_ptr_const(before);
+        if level.gt(before.level) {
+            self.log().add_range_warning_fmt(Some(self.source), self.lexer.range(), format_args!("Operator \"{}\" should not directly follow a TypeScript type cast after the \"{}\" operator", bstr::BStr::new(self.lexer.raw()), bstr::BStr::new(before.text)));
+        }
     }
 
     pub(crate) fn parse_suffix(
@@ -4373,13 +4010,17 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             let continuation = match p.lexer.token {
                 T::TAmpersand => Self::sfx_t_ampersand(p, level, left),
                 T::TAmpersandAmpersandEquals => {
-                    Self::sfx_t_ampersand_ampersand_equals(p, level, left)
+                    Self::sfx_assign(p, level, left, OpCode::BinLogicalAndAssign, flags)
                 }
-                T::TAmpersandEquals => Self::sfx_t_ampersand_equals(p, level, left),
+                T::TAmpersandEquals => {
+                    Self::sfx_assign(p, level, left, OpCode::BinBitwiseAndAssign, flags)
+                }
                 T::TAsterisk => Self::sfx_t_asterisk(p, level, left),
                 T::TAsteriskAsterisk => Self::sfx_t_asterisk_asterisk(p, level, left),
-                T::TAsteriskAsteriskEquals => Self::sfx_t_asterisk_asterisk_equals(p, level, left),
-                T::TAsteriskEquals => Self::sfx_t_asterisk_equals(p, level, left),
+                T::TAsteriskAsteriskEquals => {
+                    Self::sfx_assign(p, level, left, OpCode::BinPowAssign, flags)
+                }
+                T::TAsteriskEquals => Self::sfx_assign(p, level, left, OpCode::BinMulAssign, flags),
                 T::TBar => Self::sfx_t_bar(p, level, left),
                 T::TBarGreaterThan => Self::sfx_t_bar_greater_than(p, level, left),
                 T::TDotDot => Self::sfx_t_dot_dot(p, level, left),
@@ -4389,12 +4030,18 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 T::TDotDotGreaterThan => Self::sfx_t_dot_dot_greater_than(p, level, left),
                 T::TTildeGreaterThan => Self::sfx_t_tilde_greater_than(p, level, left),
                 T::TMinusGreaterThan => Self::sfx_t_minus_greater_than(p, level, left),
-                T::TBarBarEquals => Self::sfx_t_bar_bar_equals(p, level, left),
-                T::TBarEquals => Self::sfx_t_bar_equals(p, level, left),
+                    T::TBarBarEquals => {
+                    Self::sfx_assign(p, level, left, OpCode::BinLogicalOrAssign, flags)
+                }
+                T::TBarEquals => {
+                    Self::sfx_assign(p, level, left, OpCode::BinBitwiseOrAssign, flags)
+                }
                 T::TCaret => Self::sfx_t_caret(p, level, left),
-                T::TCaretEquals => Self::sfx_t_caret_equals(p, level, left),
+                T::TCaretEquals => {
+                    Self::sfx_assign(p, level, left, OpCode::BinBitwiseXorAssign, flags)
+                }
                 T::TComma => Self::sfx_t_comma(p, level, left),
-                T::TEquals => Self::sfx_t_equals(p, level, left),
+                T::TEquals => Self::sfx_assign(p, level, left, OpCode::BinAssign, flags),
                 T::TEqualsEquals => Self::sfx_t_equals_equals(p, level, left),
                 T::TEqualsEqualsEquals => Self::sfx_t_equals_equals_equals(p, level, left),
                 T::TExclamationEquals => Self::sfx_t_exclamation_equals(p, level, left),
@@ -4405,35 +4052,40 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 T::TGreaterThanEquals => Self::sfx_t_greater_than_equals(p, level, left),
                 T::TGreaterThanGreaterThan => Self::sfx_t_greater_than_greater_than(p, level, left),
                 T::TGreaterThanGreaterThanEquals => {
-                    Self::sfx_t_greater_than_greater_than_equals(p, level, left)
+                    Self::sfx_assign(p, level, left, OpCode::BinShrAssign, flags)
                 }
                 T::TGreaterThanGreaterThanGreaterThan => {
                     Self::sfx_t_greater_than_greater_than_greater_than(p, level, left)
                 }
                 T::TGreaterThanGreaterThanGreaterThanEquals => {
-                    Self::sfx_t_greater_than_greater_than_greater_than_equals(p, level, left)
+                    Self::sfx_assign(p, level, left, OpCode::BinUShrAssign, flags)
                 }
                 T::TIn => Self::sfx_t_in(p, level, left),
                 T::TInstanceof => Self::sfx_t_instanceof(p, level, left),
                 T::TLessThanEquals => Self::sfx_t_less_than_equals(p, level, left),
                 T::TLessThanLessThanEquals => {
-                    Self::sfx_t_less_than_less_than_equals(p, level, left)
+                    Self::sfx_assign(p, level, left, OpCode::BinShlAssign, flags)
                 }
                 T::TMinus => Self::sfx_t_minus(p, level, left),
-                T::TMinusEquals => Self::sfx_t_minus_equals(p, level, left),
+                T::TMinusEquals => Self::sfx_assign(p, level, left, OpCode::BinSubAssign, flags),
                 T::TMinusMinus => Self::sfx_t_minus_minus(p, level, left),
                 T::TPercent => Self::sfx_t_percent(p, level, left),
-                T::TPercentEquals => Self::sfx_t_percent_equals(p, level, left),
+                T::TPercentEquals => Self::sfx_assign(p, level, left, OpCode::BinRemAssign, flags),
                 T::TPlus => Self::sfx_t_plus(p, level, left),
-                T::TPlusEquals => Self::sfx_t_plus_equals(p, level, left),
+                T::TPlusEquals => Self::sfx_assign(p, level, left, OpCode::BinAddAssign, flags),
                 T::TPlusPlus => Self::sfx_t_plus_plus(p, level, left),
                 T::TQuestionQuestion => Self::sfx_t_question_question(p, level, left),
-                T::TQuestionQuestionEquals => Self::sfx_t_question_question_equals(p, level, left),
-                T::TSlash => Self::sfx_t_slash(p, level, left),
-                T::TSlashEquals => Self::sfx_t_slash_equals(p, level, left),
-                T::TExclamation => {
-                    Self::sfx_t_exclamation(p, &mut optional_chain, old_optional_chain)
+                T::TQuestionQuestionEquals => {
+                    Self::sfx_assign(p, level, left, OpCode::BinNullishCoalescingAssign, flags)
                 }
+                T::TSlash => Self::sfx_t_slash(p, level, left),
+                T::TSlashEquals => Self::sfx_assign(p, level, left, OpCode::BinDivAssign, flags),
+                T::TExclamation => Self::sfx_t_exclamation(
+                    p,
+                    &mut optional_chain,
+                    old_optional_chain,
+                    errors.as_deref_mut(),
+                ),
                 T::TBarBar => Self::sfx_t_bar_bar(p, level, left, flags),
                 T::TAmpersandAmpersand => Self::sfx_t_ampersand_ampersand(p, level, left, flags),
                 T::TQuestion => Self::sfx_t_question(p, level, errors.as_deref_mut(), left, flags),
@@ -4445,9 +4097,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     old_optional_chain,
                     left,
                 ),
-                T::TLessThan => {
-                    Self::sfx_t_less_than(p, level, &mut optional_chain, old_optional_chain, left)
-                }
+                T::TLessThan => Self::sfx_t_less_than(
+                    p,
+                    level,
+                    &mut optional_chain,
+                    old_optional_chain,
+                    left,
+                    errors.as_deref_mut(),
+                ),
                 T::TOpenParen => {
                     Self::sfx_t_open_paren(p, level, &mut optional_chain, old_optional_chain, left)
                 }
@@ -4472,8 +4129,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     &mut optional_chain,
                     old_optional_chain,
                     left,
+                    errors.as_deref_mut(),
                 ),
-                _ => Self::sfx_handle_typescript_as(p, level),
+                _ => Self::sfx_handle_typescript_as(p, level, left, errors.as_deref_mut()),
             };
 
             match continuation? {

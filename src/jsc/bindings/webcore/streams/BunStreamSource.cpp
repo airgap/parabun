@@ -213,7 +213,7 @@ static JSValue invokeMethod(JSC::VM& vm, JSGlobalObject* globalObject, JSObject*
     JSValue method = object->get(globalObject, name);
     RETURN_IF_EXCEPTION(scope, {});
     if (!method.isCallable()) [[unlikely]] {
-        throwTypeError(globalObject, scope, makeString(name.string(), " is not a function"_s));
+        throwTypeError(globalObject, scope, makeString(name.string(), " is not a function"_s).impl());
         return {};
     }
     RELEASE_AND_RETURN(scope, call(globalObject, method, getCallData(method), object, args));
@@ -476,7 +476,11 @@ void materializeNativeSource(JSGlobalObject* globalObject, JSReadableStream* str
     startArgs.append(jsNumber(static_cast<double>(autoAllocateChunkSize)));
     ASSERT(!startArgs.hasOverflowed());
     JSValue startResult = invokeMethod(vm, globalObject, handle, builtinNames(vm).startPublicName(), startArgs);
-    RETURN_IF_EXCEPTION(scope, );
+    if (scope.exception()) [[unlikely]] {
+        // The source did not open and cannot be started again, so this counts as a read.
+        stream->m_disturbed = true;
+        return;
+    }
 
     double chunkSize = 0;
     JSValue drainValue;
@@ -1056,7 +1060,7 @@ static void rsisContinueWithMany(JSC::VM& vm, JSGlobalObject* globalObject, JSRe
     if (auto* valuesArray = dynamicDowncast<JSArray>(values)) {
         length = valuesArray->length();
     } else if (values) {
-        JSValue lengthValue = values->get(globalObject, vm.propertyNames->length);
+        JSValue lengthValue = values->get(globalObject, JSC::Identifiers::lengthAtom());
         RETURN_IF_EXCEPTION(scope, );
         length = lengthValue.toUInt32(globalObject);
         RETURN_IF_EXCEPTION(scope, );

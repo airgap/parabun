@@ -1,7 +1,10 @@
 // Hardcoded module "node:https"
 // The client portions (Agent, request, get) are a port of Node.js's lib/https.js
 // https://github.com/nodejs/node/blob/v26.3.0/lib/https.js
-const http = require("node:http");
+// Loads node:_http_server, which fills httpServerParts.
+require("node:http");
+const { ClientRequest } = require("node:_http_client");
+const { Agent: HttpAgent } = require("node:_http_agent");
 const { isIP } = require("internal/net/isIP");
 const { isURL, urlToHttpOptions } = require("internal/url");
 const { kEmptyObject, once } = require("internal/shared");
@@ -61,7 +64,7 @@ function request(...args: [input?: unknown, options?: unknown, cb?: unknown]) {
   options._defaultAgent = https.globalAgent;
   ArrayPrototypeUnshift.$call(args, options);
 
-  return new http.ClientRequest(...args);
+  return new ClientRequest(...args);
 }
 
 function get(input, options, cb) {
@@ -401,7 +404,7 @@ function Agent(options): void {
   options = { __proto__: null, ...options };
   options.defaultPort ??= 443;
   options.protocol ??= "https:";
-  http.Agent.$call(this, options);
+  HttpAgent.$call(this, options);
 
   this.maxCachedSessions = this.options.maxCachedSessions;
   if (this.maxCachedSessions === undefined) this.maxCachedSessions = 100;
@@ -411,7 +414,7 @@ function Agent(options): void {
     list: [],
   };
 }
-$toClass(Agent, "Agent", http.Agent);
+$toClass(Agent, "Agent", HttpAgent);
 Agent.prototype.createConnection = createConnection;
 
 // `"" + value` is "[object ...]" for every value but a string, a Buffer, a TypedArray or an array of those.
@@ -429,6 +432,10 @@ function poolKeyPart(value: unknown): unknown {
   const { pem } = value as { pem?: unknown };
   if (pem != null) return poolKeyPart(pem);
   // Any other object (a Blob, a BunFile) has no contents to read here: key it by identity.
+  return poolKeyOfIdentity(value);
+}
+
+function poolKeyOfIdentity(value: object) {
   let id = WeakMapPrototypeGet.$call(poolKeyObjectIds, value);
   if (id === undefined) WeakMapPrototypeSet.$call(poolKeyObjectIds, value, (id = ++poolKeyObjectCount));
   return `[object #${id}]`;
@@ -457,7 +464,7 @@ function pfxPoolKey(pfx: unknown, passphrase: unknown) {
  * Gets a unique name for a set of options.
  */
 Agent.prototype.getName = function getName(options = kEmptyObject) {
-  let name = http.Agent.prototype.getName.$call(this, options);
+  let name = HttpAgent.prototype.getName.$call(this, options);
 
   const {
     ca,
@@ -487,6 +494,7 @@ Agent.prototype.getName = function getName(options = kEmptyObject) {
     caFile,
     allowPartialTrustChain,
     secureContext,
+    pskCallback,
   } = options;
 
   name += ":";
@@ -557,6 +565,7 @@ Agent.prototype.getName = function getName(options = kEmptyObject) {
   if (caFile) name += `:caFile=${JSONStringify(caFile)}`;
   if (allowPartialTrustChain) name += ":allowPartialTrustChain";
   if (secureContext) name += `:secureContext=${poolKeyPart(secureContext)}`;
+  if (typeof pskCallback === "function") name += `:pskCallback=${poolKeyOfIdentity(pskCallback)}`;
   // It trusts nothing, so it can't take what the default roots verified.
   if (caIsEmpty) name += ":ca=empty";
 

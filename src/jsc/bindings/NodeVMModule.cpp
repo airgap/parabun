@@ -15,9 +15,10 @@
 
 namespace Bun {
 
-NodeVMModuleRequest::NodeVMModuleRequest(WTF::String specifier, WTF::HashMap<WTF::String, WTF::String> importAttributes)
+NodeVMModuleRequest::NodeVMModuleRequest(WTF::String specifier, WTF::HashMap<WTF::String, WTF::String> importAttributes, JSC::ModulePhase phase)
     : m_specifier(WTF::move(specifier))
     , m_importAttributes(WTF::move(importAttributes))
+    , m_phase(phase)
 {
 }
 
@@ -26,10 +27,10 @@ JSArray* NodeVMModuleRequest::toJS(JSGlobalObject* globalObject) const
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    JSArray* array = JSC::constructEmptyArray(globalObject, nullptr, 2);
+    JSArray* array = JSC::constructEmptyArray(globalObject, nullptr, 3);
     RETURN_IF_EXCEPTION(scope, {});
 
-    array->putDirectIndex(globalObject, 0, JSC::jsString(globalObject->vm(), m_specifier));
+    array->putDirectIndex(globalObject, 0, JSC::jsString(globalObject->vm(), m_specifier.impl()));
     RETURN_IF_EXCEPTION(scope, {});
 
     JSObject* attributes = JSC::constructEmptyObject(globalObject);
@@ -38,7 +39,7 @@ JSArray* NodeVMModuleRequest::toJS(JSGlobalObject* globalObject) const
     for (const auto& [key, value] : m_importAttributes) {
         constexpr unsigned propertyAttributes = PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete;
         JSC::Identifier identifier = JSC::Identifier::fromString(vm, key);
-        JSValue attributeValue = JSC::jsString(vm, value);
+        JSValue attributeValue = JSC::jsString(vm, value.impl());
         // An attribute key can be any string literal, including an array index.
         if (auto index = parseIndex(identifier)) {
             attributes->putDirectIndex(globalObject, *index, attributeValue, propertyAttributes, PutDirectIndexLikePutDirect);
@@ -48,6 +49,9 @@ JSArray* NodeVMModuleRequest::toJS(JSGlobalObject* globalObject) const
         }
     }
     array->putDirectIndex(globalObject, 1, attributes);
+    RETURN_IF_EXCEPTION(scope, {});
+
+    array->putDirectIndex(globalObject, 2, JSC::jsNontrivialString(vm, NodeVM::importPhaseName(m_phase)));
     RETURN_IF_EXCEPTION(scope, {});
 
     return array;
@@ -284,7 +288,8 @@ void NodeVMModule::evaluateDependencies(JSGlobalObject* globalObject, AbstractMo
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    for (const auto& request : record->requestedModules()) {
+    // A source phase import evaluates nothing.
+    for (const auto& request : record->requestedModulesToLink()) {
         if (auto iter = m_resolveCache.find(request.m_specifier.string()); iter != m_resolveCache.end()) {
             auto* dependency = uncheckedDowncast<NodeVMModule>(iter->value.get());
             RELEASE_ASSERT(dependency != nullptr);
@@ -447,7 +452,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsNodeVmModuleGetterIdentifier, (JSGlobalObject * globa
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     if (auto* thisObject = dynamicDowncast<NodeVMModule>(JSC::JSValue::decode(thisValue))) {
-        return JSValue::encode(JSC::jsString(vm, thisObject->identifier()));
+        return JSValue::encode(JSC::jsString(vm, thisObject->identifier().impl()));
     }
 
     throwTypeError(globalObject, scope, "This function must be called on a SourceTextModule or SyntheticModule"_s);
@@ -484,17 +489,17 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleGetStatus, (JSC::JSGlobalObject * globalO
     using enum NodeVMModule::Status;
     switch (thisObject->status()) {
     case Unlinked:
-        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("unlinked"_s)));
+        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("unlinked"_s).releaseImpl()));
     case Linking:
-        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("linking"_s)));
+        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("linking"_s).releaseImpl()));
     case Linked:
-        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("linked"_s)));
+        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("linked"_s).releaseImpl()));
     case Evaluating:
-        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("evaluating"_s)));
+        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("evaluating"_s).releaseImpl()));
     case Evaluated:
-        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("evaluated"_s)));
+        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("evaluated"_s).releaseImpl()));
     case Errored:
-        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("errored"_s)));
+        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("errored"_s).releaseImpl()));
     default:
         return JSC::encodedJSUndefined();
     }
@@ -831,7 +836,7 @@ JSC::Structure* NodeVMModuleConstructor::createStructure(JSC::VM& vm, JSC::JSGlo
 void NodeVMModuleConstructor::finishCreation(VM& vm, JSObject* prototype)
 {
     Base::finishCreation(vm, 1, "Module"_s, PropertyAdditionMode::WithStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     ASSERT(inherits(info()));
 }
 
@@ -839,12 +844,12 @@ const JSC::ClassInfo NodeVMModule::s_info = { "NodeVMModule"_s, &Base::s_info, n
 const JSC::ClassInfo NodeVMModulePrototype::s_info = { "NodeVMModule"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(NodeVMModulePrototype) };
 const JSC::ClassInfo NodeVMModuleConstructor::s_info = { "Module"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(NodeVMModuleConstructor) };
 
-JSC::JSModuleLoader* NodeVMModule::moduleLoader(JSGlobalObject* globalObject)
+JSGlobalObject* NodeVMModule::moduleRealm(JSGlobalObject* globalObject)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     NodeVMGlobalObject* contextGlobalObject = NodeVM::getGlobalObjectFromContext(globalObject, m_context.get(), false);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    return (contextGlobalObject ? contextGlobalObject : globalObject)->moduleLoader();
+    return contextGlobalObject ? contextGlobalObject : globalObject;
 }
 
 } // namespace Bun

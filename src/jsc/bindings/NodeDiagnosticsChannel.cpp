@@ -58,7 +58,7 @@ JSC_DEFINE_HOST_FUNCTION(jsObservePromise, (JSGlobalObject * globalObject, CallF
     if (!promise)
         return JSValue::encode(jsBoolean(false));
     // `await` calls the then() of a subclass, which may be what starts the work.
-    if (promise->getPrototypeDirect() != globalObject->promisePrototype() && callFrame->argument(1) != promise->realm()->promisePrototype()->getDirect(vm, vm.propertyNames->then))
+    if (promise->getPrototypeDirect() != globalObject->promisePrototype() && callFrame->argument(1) != promise->realm()->promisePrototype()->getDirect(vm, JSC::Identifiers::thenAtom()))
         return JSValue::encode(jsBoolean(false));
 
     bool wasHandled = promise->isHandled();
@@ -182,6 +182,11 @@ extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__consoleLogDiagnostic
 extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__requestDiagnosticsHook(JSC::JSGlobalObject* globalObject)
 {
     return JSValue::encode(defaultGlobalObject(globalObject)->diagnosticsHook(DiagnosticsHook::Request));
+}
+
+extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__webSocketDiagnosticsHook(JSC::JSGlobalObject* globalObject)
+{
+    return JSValue::encode(defaultGlobalObject(globalObject)->diagnosticsHook(DiagnosticsHook::WebSocket));
 }
 
 // Holding on to it does not keep a Bun.ModuleGraph alive.

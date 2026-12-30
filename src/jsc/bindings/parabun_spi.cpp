@@ -65,7 +65,7 @@ void throwErrno(JSGlobalObject* globalObject, ThrowScope& scope, const char* pre
 {
     throwTypeError(globalObject, scope,
         makeString(String::fromUTF8(prefix), ": "_s,
-            String::fromUTF8(::strerror(errno))));
+            String::fromUTF8(::strerror(errno))).impl());
 }
 
 // Parse a spidev<bus>.<cs> filename. Returns true on match, populating
@@ -118,7 +118,7 @@ JSC_DEFINE_HOST_FUNCTION(functionSpiListDevices,
         std::string path = std::string("/dev/") + ent->d_name;
 
         JSObject* o = constructEmptyObject(globalObject, globalObject->objectPrototype());
-        o->putDirect(vm, Identifier::fromString(vm, "path"_s), jsString(vm, String::fromUTF8(path.c_str())));
+        o->putDirect(vm, Identifier::fromString(vm, "path"_s), jsString(vm, String::fromUTF8(path.c_str()).impl()));
         o->putDirect(vm, Identifier::fromString(vm, "bus"_s), jsNumber(static_cast<double>(bus)));
         o->putDirect(vm, Identifier::fromString(vm, "cs"_s), jsNumber(static_cast<double>(cs)));
         arr->putDirectIndex(globalObject, idx++, o);

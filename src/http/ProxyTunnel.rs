@@ -4,10 +4,11 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::Error;
 use bun_core::scoped_log;
 use bun_uws as uws;
+use bun_uws::TlsRole;
 
 use crate::http_cert_error::HTTPCertError;
 use crate::http_context::{HTTPSocket, PeerVerification};
-use crate::internal_state::{HTTPStage, TransportEnd};
+use crate::internal_state::{HTTPStage, TransportEnd, WaitingFor};
 use crate::ssl_wrapper::{Handler as SSLWrapperHandler, SSLWrapper};
 use crate::{AlpnOffer, HTTPClient, NextStep};
 
@@ -127,7 +128,7 @@ fn classify_decrypted(client: &HTTPClient<'_>, decoded_data: &[u8]) -> Decrypted
     // While parked waiting for the JS `checkServerIdentity` verdict no request
     // has been written through the tunnel, so any decrypted application data
     // arriving here is unexpected.
-    if client.state.flags.is_waiting_for_cert_check {
+    if client.state.flags.waiting_for == Some(WaitingFor::CertCheck) {
         scoped_log!(http_proxy_tunnel, "ProxyTunnel onData while parked");
         return Decrypted::Unexpected;
     }
@@ -382,7 +383,7 @@ impl ProxyTunnel {
     fn create(this: &mut HTTPClient) -> Result<SSLWrapper, Error> {
         // The context a direct connection with these options uses.
         let ssl_ctx = crate::http_thread().ssl_ctx_for(this.tls_props.as_ref())?;
-        let wrapper = SSLWrapper::init_with_ctx(ssl_ctx, true);
+        let wrapper = SSLWrapper::init_with_ctx(ssl_ctx, TlsRole::Client);
         wrapper.enable_server_identity_check();
         // The inner connection's form of the `set_inline_reject` call in `HTTPClient::configure_tls`.
         if this.flags.reject_unauthorized {
@@ -436,20 +437,22 @@ impl ProxyTunnel {
         (lent_wrapper.or(self.wrapper.as_ref())).expect("lent by run_wrapper")
     }
 
-    /// Outer socket became writable.
+    /// Outer socket became writable. Returns whether it took bytes that it had refused.
     pub(crate) fn on_writable(
         &self,
         socket: OuterSocket,
         lent_wrapper: Option<&SSLWrapper>,
-    ) -> Result<(), TunnelClosed> {
+    ) -> Result<bool, TunnelClosed> {
         scoped_log!(http_proxy_tunnel, "ProxyTunnel onWritable");
         let mut handler = EncryptHandler {
             socket,
             result: Ok(()),
         };
+        let wrapper = self.wrapper(lent_wrapper);
+        let refused = wrapper.refused_ciphertext();
         // Sends what the socket refused, then cycles through the SSL state machine.
-        self.wrapper(lent_wrapper).flush(&mut handler);
-        handler.result
+        wrapper.flush(&mut handler);
+        (handler.result).map(|()| wrapper.refused_ciphertext() < refused)
     }
 
     /// Encrypted bytes arrived on the outer socket of `client`, which has a tunnel.

@@ -70,7 +70,7 @@ void throwErrno(JSGlobalObject* globalObject, ThrowScope& scope, const char* pre
 {
     throwTypeError(globalObject, scope,
         makeString(String::fromUTF8(prefix), ": "_s,
-            String::fromUTF8(::strerror(errno))));
+            String::fromUTF8(::strerror(errno))).impl());
 }
 
 #endif // __linux__
@@ -118,8 +118,8 @@ JSC_DEFINE_HOST_FUNCTION(functionListChips,
         ::close(fd);
 
         JSObject* o = constructEmptyObject(globalObject, globalObject->objectPrototype());
-        o->putDirect(vm, Identifier::fromString(vm, "path"_s), jsString(vm, String::fromUTF8(path.c_str())));
-        o->putDirect(vm, Identifier::fromString(vm, "label"_s), jsString(vm, String::fromUTF8(ci.label)));
+        o->putDirect(vm, Identifier::fromString(vm, "path"_s), jsString(vm, String::fromUTF8(path.c_str()).impl()));
+        o->putDirect(vm, Identifier::fromString(vm, "label"_s), jsString(vm, String::fromUTF8(ci.label).impl()));
         o->putDirect(vm, Identifier::fromString(vm, "lines"_s), jsNumber(static_cast<double>(ci.lines)));
         arr->putDirectIndex(globalObject, idx++, o);
     }
@@ -198,8 +198,8 @@ JSC_DEFINE_HOST_FUNCTION(functionChipInfo,
     ::close(fd);
 
     JSObject* o = constructEmptyObject(globalObject, globalObject->objectPrototype());
-    o->putDirect(vm, Identifier::fromString(vm, "path"_s), jsString(vm, pathStr));
-    o->putDirect(vm, Identifier::fromString(vm, "label"_s), jsString(vm, String::fromUTF8(ci.label)));
+    o->putDirect(vm, Identifier::fromString(vm, "path"_s), jsString(vm, pathStr.impl()));
+    o->putDirect(vm, Identifier::fromString(vm, "label"_s), jsString(vm, String::fromUTF8(ci.label).impl()));
     o->putDirect(vm, Identifier::fromString(vm, "lines"_s), jsNumber(static_cast<double>(ci.lines)));
     return JSValue::encode(o);
 #endif
@@ -402,14 +402,14 @@ JSC_DEFINE_HOST_FUNCTION(functionReadEvent,
             throwErrno(globalObject, scope, "readEvent: read");
         } else {
             throwTypeError(globalObject, scope,
-                makeString("readEvent: short read ("_s, n, " bytes)"_s));
+                makeString("readEvent: short read ("_s, n, " bytes)"_s).impl());
         }
         return {};
     }
 
     JSObject* o = constructEmptyObject(globalObject, globalObject->objectPrototype());
     const char* kind = (ev.id == GPIO_V2_LINE_EVENT_RISING_EDGE) ? "rising" : "falling";
-    o->putDirect(vm, Identifier::fromString(vm, "kind"_s), jsString(vm, String::fromUTF8(kind)));
+    o->putDirect(vm, Identifier::fromString(vm, "kind"_s), jsString(vm, String::fromUTF8(kind).impl()));
     o->putDirect(vm, Identifier::fromString(vm, "timestampNs"_s),
         JSBigInt::createFrom(globalObject, static_cast<int64_t>(ev.timestamp_ns)));
     o->putDirect(vm, Identifier::fromString(vm, "value"_s),
@@ -465,7 +465,7 @@ JSC_DEFINE_HOST_FUNCTION(functionRequestLines,
     size_t n = offsetsArr->length();
     if (n == 0 || n > GPIO_V2_LINES_MAX) {
         throwTypeError(globalObject, scope,
-            makeString("requestLines: n must be 1.."_s, static_cast<unsigned>(GPIO_V2_LINES_MAX)));
+            makeString("requestLines: n must be 1.."_s, static_cast<unsigned>(GPIO_V2_LINES_MAX)).impl());
         return {};
     }
     unsigned int mode = callFrame->argument(2).toUInt32(globalObject);

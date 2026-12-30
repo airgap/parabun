@@ -1,5 +1,6 @@
 //! Route patterns: the encoded byte form, parts, and parsing errors.
 
+use bun_core::bytes_at;
 use bun_core::strings;
 use core::fmt;
 use core::mem::size_of;
@@ -141,7 +142,8 @@ impl EncodedPattern {
                 Part::Group(_) => continue,
             }
         }
-        i == path.len()
+        // A final text part steps over a separator that is not there.
+        i == path.len() || i == path.len() + 1
     }
 }
 
@@ -152,11 +154,7 @@ struct EncodedPatternIterator<'a> {
 
 impl<'a> EncodedPatternIterator<'a> {
     fn read_with_size(&self) -> (Part<'a>, usize) {
-        let header = SerializedHeader(u32::from_le_bytes(
-            self.pattern[self.offset..self.offset + size_of::<u32>()]
-                .try_into()
-                .unwrap(),
-        ));
+        let header = SerializedHeader(u32::from_le_bytes(bytes_at(self.pattern, self.offset)));
         let payload = &self.pattern
             [self.offset + size_of::<u32>()..self.offset + size_of::<u32>() + header.len()];
         (header.tag().part(payload), size_of::<u32>() + header.len())

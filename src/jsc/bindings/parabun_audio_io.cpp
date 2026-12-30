@@ -177,7 +177,7 @@ JSC_DEFINE_HOST_FUNCTION(functionListDevices,
 
         JSObject* obj = constructEmptyObject(globalObject, globalObject->objectPrototype());
         obj->putDirect(vm, Identifier::fromString(vm, "id"_s),
-            jsString(vm, String::fromUTF8(id)));
+            jsString(vm, String::fromUTF8(id).impl()));
         // Compose human name as "<card>: <pcm-name>".
         const char* pcmName = snd_pcm_info_get_name(pinfo);
         std::string fullName = cardName;
@@ -186,7 +186,7 @@ JSC_DEFINE_HOST_FUNCTION(functionListDevices,
             fullName += pcmName;
         }
         obj->putDirect(vm, Identifier::fromString(vm, "name"_s),
-            jsString(vm, String::fromUTF8(fullName.c_str())));
+            jsString(vm, String::fromUTF8(fullName.c_str()).impl()));
         obj->putDirect(vm, Identifier::fromString(vm, "channels"_s), jsNumber(channels));
 
         JSArray* ratesArr = constructEmptyArray(globalObject, nullptr);
@@ -242,7 +242,7 @@ static PCM* openPcm(JSGlobalObject* globalObject, ThrowScope& scope,
     if (err < 0) {
         throwTypeError(globalObject, scope,
             makeString("snd_pcm_open("_s, String::fromUTF8(device), "): "_s,
-                String::fromUTF8(snd_strerror(err))));
+                String::fromUTF8(snd_strerror(err))).impl());
         return nullptr;
     }
 
@@ -251,7 +251,7 @@ static PCM* openPcm(JSGlobalObject* globalObject, ThrowScope& scope,
     if (what) {
         snd_pcm_close(pcm);
         throwTypeError(globalObject, scope,
-            makeString("configure PCM: "_s, String::fromUTF8(what)));
+            makeString("configure PCM: "_s, String::fromUTF8(what)).impl());
         return nullptr;
     }
 
@@ -383,7 +383,7 @@ JSC_DEFINE_HOST_FUNCTION(functionCaptureRead,
     if (got < 0) {
         throwTypeError(globalObject, scope,
             makeString("snd_pcm_readi: "_s,
-                String::fromUTF8(snd_strerror(static_cast<int>(got)))));
+                String::fromUTF8(snd_strerror(static_cast<int>(got)))).impl());
         return {};
     }
 
@@ -462,7 +462,7 @@ JSC_DEFINE_HOST_FUNCTION(functionPlaybackWrite,
         if (n < 0) {
             throwTypeError(globalObject, scope,
                 makeString("snd_pcm_writei: "_s,
-                    String::fromUTF8(snd_strerror(static_cast<int>(n)))));
+                    String::fromUTF8(snd_strerror(static_cast<int>(n)))).impl());
             return {};
         }
         framesWritten += static_cast<size_t>(n);

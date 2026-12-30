@@ -16,6 +16,8 @@ import {
 } from "harness";
 import { createConnection, createServer as createTcpServer } from "net";
 import path, { join } from "path";
+import { Readable } from "stream";
+import { text as textOfStream } from "stream/consumers";
 import { setImmediate as setImmediatePromise } from "timers/promises";
 import { asyncIterableBodyShapes, settled as settledBody } from "../web/streams/async-iterable-body-shapes";
 var setTimeoutAsync = (fn, delay) => {
@@ -2029,6 +2031,24 @@ describe("HTMLRewriter", () => {
   });
 });
 
+it("Readable.fromWeb() delivers the output of an async rewrite in order", async () => {
+  const parts = ["a", "b", "c", "d"].map(c => `<p>${Buffer.alloc(20000, c)}</p>`);
+  const input = new ReadableStream({
+    start(controller) {
+      for (const part of parts) controller.enqueue(Buffer.from(part));
+      controller.close();
+    },
+  });
+  const rewriter = new HTMLRewriter().on("p", {
+    async element() {
+      await null;
+    },
+  });
+  const got = await textOfStream(Readable.fromWeb(rewriter.transform(new Response(input)).body));
+  expect(got.match(/<p>./g)).toEqual(["<p>a", "<p>b", "<p>c", "<p>d"]);
+  expect(got).toBe(parts.join(""));
+});
+
 // By not segfaulting, this test passes
 it("#3334 regression", async () => {
   for (let i = 0; i < 10; i++) {
@@ -3906,6 +3926,62 @@ describe("GC pressure mid-rewrite", () => {
     expect(exitCode).toBe(0);
   });
 
+  it("pull() stops the server while the rewritten response drains", async () => {
+    const fixture = /* js */ `
+      const chunk = new TextEncoder().encode("<p>" + Buffer.alloc(256 * 1024, "x") + "</p>");
+      let pulls = 0, isArmed = false;
+      const server = Bun.serve({
+        port: 0,
+        fetch() {
+          const pull = controller => {
+            pulls++;
+            if (isArmed) {
+              isArmed = false;
+              server.stop(true);
+              Bun.gc(true);
+              console.log("stopped");
+            }
+            controller.enqueue(chunk);
+          };
+          const input = new Response(new ReadableStream({ pull }, { highWaterMark: 0 }));
+          return new HTMLRewriter().on("p", { element() {} }).transform(input);
+        },
+      });
+      const closed = Promise.withResolvers();
+      const socket = await Bun.connect({
+        hostname: "127.0.0.1",
+        port: server.port,
+        socket: {
+          open(socket) {
+            socket.write("GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n");
+            socket.pause();
+          },
+          data() {},
+          close: closed.resolve,
+        },
+      });
+      // Wait until the socket buffers are full and pull() is no longer called.
+      for (let idle = 0, seen = 0; idle < 50; idle = seen > 0 && seen === pulls ? idle + 1 : 0) {
+        if (pulls > 2000) throw new Error("no backpressure");
+        seen = pulls;
+        await new Promise(setImmediate);
+      }
+      isArmed = true;
+      socket.resume();
+      await closed.promise;
+      console.log("closed");
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", fixture],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("stopped\nclosed\n");
+    expect(exitCode).toBe(0);
+  });
+
   // Chained transform where the intermediate Response is a temporary: while
   // the second pipe's handler is suspended, the first pipe is parked on the
   // shared ByteStream's backpressure with its producer backref installed.
@@ -4073,4 +4149,26 @@ describe("GC pressure mid-rewrite", () => {
       exitCode: 0,
     });
   });
+});
+
+it.each(["ignore", "pipe"])("runs what awaits the output when stdin (%s) ends last", async stdin => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `new HTMLRewriter().transform(new Response(Bun.stdin)).text().then(() => console.log("ran"));
+       console.log("reading");`,
+    ],
+    env: bunEnv,
+    stdin,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  let stdout = "";
+  for await (const chunk of proc.stdout) {
+    if (!stdout) proc.stdin?.end();
+    stdout += Buffer.from(chunk).toString();
+  }
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "reading\nran\n", stderr: "", exitCode: 0 });
 });

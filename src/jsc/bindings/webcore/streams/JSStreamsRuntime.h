@@ -280,8 +280,8 @@ namespace WebCore {
     V(boundOneShotDirectFlush)
 
 // owner: JSStreamPipeToOperation.cpp — the pipe's AbortSignal abort algorithm.
-// `readableStreamPipeTo({signal})` registers it through the GC-visited
-// addAbortAlgorithmToSignal API, whose JSAbortAlgorithm wraps ONE JSObject* callback invoked
+// `readableStreamPipeTo({signal})` registers it through
+// JSAbortSignal::addAbortAlgorithm, which takes ONE JSObject* callback invoked
 // as `(reason)` with no context slot — so the callable MUST be a JSBoundFunction over this
 // target with the op cell bound at argument 0: boundPipeAbortAlgorithm(pipeOpCell, reason).
 #define FOR_EACH_WEB_STREAMS_BOUND_HANDLER_TARGET_PIPE(V) \
@@ -420,9 +420,9 @@ inline std::pair<JSC::JSValue, JSC::JSValue> JSStreamsRuntime::readManyResult(JS
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSC::JSValue done = result->get(globalObject, vm.propertyNames->done);
+    JSC::JSValue done = result->get(globalObject, JSC::Identifiers::doneAtom());
     RETURN_IF_EXCEPTION(scope, {});
-    JSC::JSValue value = result->get(globalObject, vm.propertyNames->value);
+    JSC::JSValue value = result->get(globalObject, JSC::Identifiers::valueAtom());
     RETURN_IF_EXCEPTION(scope, {});
     return { done, value };
 }

@@ -652,6 +652,65 @@ describe("stdio is flushed when the worker exits synchronously", () => {
   });
 });
 
+// The handler waits for a while, so that a parent that already has the error acts on it first.
+describe("'exit' handlers run before the parent gets the uncaught error", () => {
+  test.concurrent.each([
+    ["no listener", "", "ran\n", 1],
+    ["a listener that exits", `w.on("error", () => process.exit(3));`, "ran\n", 3],
+    ["a listener that terminates", `w.on("error", () => w.terminate());`, "ran\n", 0],
+    ["a listener that prints", `w.on("error", () => writeSync(1, "error\\n"));`, "ran\nerror\n", 0],
+  ])("%s", async (_label, listener, expected, expectedCode) => {
+    const source = `process.on("exit", () => {
+        Bun.sleepSync(100);
+        require("node:fs").writeSync(1, "ran\\n");
+      });
+      setTimeout(() => { throw new Error("boom"); }, 1);`;
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const { writeSync } = require("node:fs");
+         const source = ${JSON.stringify(source)};
+         const w = new (require("node:worker_threads").Worker)(source, { eval: true });
+         ${listener}`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect({ stdout, exitCode }).toEqual({ stdout: expected, exitCode: expectedCode });
+  });
+});
+
+test("a Web Worker's uncaught error arrives before the messages of its 'exit' handlers", async () => {
+  const source = `process.on("exit", () => postMessage("bye")); setImmediate(() => { throw new Error("boom"); });`;
+  const worker = new globalThis.Worker(URL.createObjectURL(new Blob([source])));
+  const events: string[] = [];
+  worker.onerror = event => events.push(event.message);
+  worker.onmessage = event => events.push(event.data);
+  await new Promise(resolve => worker.addEventListener("close", resolve));
+  expect(events).toEqual([expect.stringContaining("boom"), "bye"]);
+});
+
+test.concurrent("the uncaught error still arrives if an 'exit' handler calls process.exit()", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { Worker } = require("node:worker_threads");
+       const w = new Worker('process.on("exit", () => process.exit(7)); throw new Error("boom");', { eval: true });
+       w.on("error", e => console.log("error " + e.message));
+       w.on("exit", c => console.log("exit " + c));`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: "error boom\nexit 7\n", exitCode: 0 });
+});
+
 describe("worker event", () => {
   test("is emitted on the next tick with the right value", () => {
     const { promise, resolve } = Promise.withResolvers();
@@ -1207,7 +1266,7 @@ test("a FileHandle in transferList but not in workerData is detached without lea
   fs.writeFileSync(script, `import { parentPort } from "worker_threads"; parentPort.postMessage("ok");`);
   const fh = await fs.promises.open(file, "r");
   const fd = fh.fd;
-  const ino = fs.fstatSync(fd).ino;
+  const { ino } = fs.fstatSync(fd, { bigint: true });
   const worker = new Worker(script, { workerData: {}, transferList: [fh as any] } as any);
   const [message] = await once(worker, "message");
   expect(message).toBe("ok");
@@ -1219,7 +1278,7 @@ test("a FileHandle in transferList but not in workerData is detached without lea
   // or a descriptor that no longer refers to our file.
   let closedOrRecycled = false;
   try {
-    closedOrRecycled = fs.fstatSync(fd).ino !== ino;
+    closedOrRecycled = fs.fstatSync(fd, { bigint: true }).ino !== ino;
   } catch (e: any) {
     closedOrRecycled = e.code === "EBADF";
   }
@@ -1299,6 +1358,75 @@ test("a parent message reaches parentPort only, not self.onmessage, in a node wo
   const [count] = await once(w, "message");
   await w.terminate();
   expect(count).toBe(1);
+});
+
+// workerpool takes a worker that has `self`, `postMessage` and `addEventListener` for a web worker.
+test.each(["self.onmessage = ", "self.addEventListener('message', "])(
+  "a parent message reaches the global scope of a node worker whose parentPort has no listener: %s",
+  async listen => {
+    const handler = "event => postMessage(event.data)";
+    const w = new Worker(`${listen}${handler}${listen.endsWith(", ") ? ")" : ""};`, { eval: true });
+    const messages: unknown[] = [];
+    w.on("message", message => messages.push(message));
+    w.postMessage("early");
+    await once(w, "message");
+    w.postMessage("late");
+    await once(w, "message");
+    await w.terminate();
+    expect(messages).toEqual(["early", "late"]);
+  },
+);
+
+test("a listener on parentPort takes over from the global scope of a node worker", async () => {
+  const w = new Worker(
+    `const { parentPort } = require("node:worker_threads");
+     self.onmessage = event => {
+       postMessage("self " + event.data);
+       parentPort.once("message", data => postMessage("parentPort " + data));
+     };`,
+    { eval: true },
+  );
+  const messages: unknown[] = [];
+  for (let i = 0; i < 4; i++) {
+    w.postMessage(i);
+    const [message] = await once(w, "message");
+    messages.push(message);
+  }
+  await w.terminate();
+  expect(messages).toEqual(["self 0", "parentPort 1", "self 2", "parentPort 3"]);
+});
+
+test.concurrent.each([
+  // No signal tells that a message arrived that nobody listens to yet.
+  ["after a top-level await", `await Bun.sleep(50); parentPort.on("message", data => parentPort.postMessage(data));`],
+  ["in a timer", `setTimeout(() => parentPort.on("message", data => parentPort.postMessage(data)), 50);`],
+])("messages wait for a listener that a node worker adds to parentPort %s", async (_, code) => {
+  using dir = tempDir("worker-late-listener", {
+    "worker.mjs": `import { parentPort } from "node:worker_threads"; ${code}`,
+  });
+  const w = new Worker(join(String(dir), "worker.mjs"));
+  w.postMessage("first");
+  w.postMessage("second");
+  const messages: unknown[] = [];
+  await new Promise<void>((resolve, reject) => {
+    w.on("error", reject);
+    w.on("message", message => {
+      messages.push(message);
+      if (messages.length === 2) resolve();
+    });
+  });
+  await w.terminate();
+  expect(messages).toEqual(["first", "second"]);
+});
+
+test.concurrent("a node worker that never listens exits, whatever its parent has posted", async () => {
+  const w = new Worker(`setTimeout(() => postMessage("done"), 10);`, { eval: true });
+  const exited = once(w, "exit");
+  const message = once(w, "message");
+  w.postMessage("first");
+  w.postMessage("second");
+  expect(await message).toEqual(["done"]);
+  expect(await exited).toEqual([0]);
 });
 
 // node's setupPortReferencing tracks 'message' listeners only: a 'messageerror'
@@ -3093,7 +3221,7 @@ test("a worker inside a process with an IPC channel has no process.send of its o
         const { fork } = require("node:child_process");
         const child = fork(__filename, ["child"]);
         child.on("message", m => console.log(JSON.stringify(m)));
-        child.on("exit", code => process.exit(code));
+        child.on("close", code => process.exit(code));
       }
     `,
   });

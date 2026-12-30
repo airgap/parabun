@@ -187,7 +187,7 @@ JSC_DEFINE_HOST_FUNCTION(functionCreateOpusEncoder,
     OpusEncoder* enc = opus_encoder_create(sampleRate, channels, OPUS_APPLICATION_VOIP, &err);
     if (!enc || err != OPUS_OK) {
         if (enc) opus_encoder_destroy(enc);
-        throwTypeError(globalObject, scope, makeString("createOpusEncoder: libopus init failed: "_s, String::fromUTF8(opus_strerror(err))));
+        throwTypeError(globalObject, scope, makeString("createOpusEncoder: libopus init failed: "_s, String::fromUTF8(opus_strerror(err))).impl());
         return {};
     }
 
@@ -245,7 +245,7 @@ JSC_DEFINE_HOST_FUNCTION(functionOpusEncode,
     uint8_t scratch[OPUS_MAX_PACKET];
     int written = opus_encode_float(enc, samples, frameSize, scratch, OPUS_MAX_PACKET);
     if (written < 0) {
-        throwTypeError(globalObject, scope, makeString("opusEncode: libopus error: "_s, String::fromUTF8(opus_strerror(written))));
+        throwTypeError(globalObject, scope, makeString("opusEncode: libopus error: "_s, String::fromUTF8(opus_strerror(written))).impl());
         return {};
     }
 
@@ -289,7 +289,7 @@ JSC_DEFINE_HOST_FUNCTION(functionCreateOpusDecoder,
     OpusDecoder* dec = opus_decoder_create(sampleRate, channels, &err);
     if (!dec || err != OPUS_OK) {
         if (dec) opus_decoder_destroy(dec);
-        throwTypeError(globalObject, scope, makeString("createOpusDecoder: libopus init failed: "_s, String::fromUTF8(opus_strerror(err))));
+        throwTypeError(globalObject, scope, makeString("createOpusDecoder: libopus init failed: "_s, String::fromUTF8(opus_strerror(err))).impl());
         return {};
     }
 
@@ -345,7 +345,7 @@ JSC_DEFINE_HOST_FUNCTION(functionOpusDecode,
     int decoded = opus_decode_float(dec, packet, static_cast<opus_int32>(packetLen),
         outBuf.data(), frameSize, /* decode_fec */ 0);
     if (decoded < 0) {
-        throwTypeError(globalObject, scope, makeString("opusDecode: libopus error: "_s, String::fromUTF8(opus_strerror(decoded))));
+        throwTypeError(globalObject, scope, makeString("opusDecode: libopus error: "_s, String::fromUTF8(opus_strerror(decoded))).impl());
         return {};
     }
 
@@ -409,7 +409,7 @@ JSC_DEFINE_HOST_FUNCTION(functionDenoise,
     if (view->length() != RNNOISE_FRAME_SIZE) {
         throwTypeError(globalObject, scope,
             makeString("denoise: frame must be exactly "_s, String::number(RNNOISE_FRAME_SIZE),
-                " samples (mono 48 kHz, 10 ms); got "_s, String::number(view->length())));
+                " samples (mono 48 kHz, 10 ms); got "_s, String::number(view->length())).impl());
         return {};
     }
 

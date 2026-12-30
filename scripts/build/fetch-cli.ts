@@ -1,39 +1,40 @@
 /**
- * Fetch CLI — the single entry point ninja invokes for all downloads.
+ * Fetch CLI — the single entry point the build invokes for all downloads.
  *
- * Ninja rules reference this file via `cfg.bun <this-file> <kind> <args...>`.
- * This is BUILD-time code (runs under ninja), not CONFIGURE-time. The
- * configure-time modules (source.ts, deps/*.ts) emit ninja rules that call
+ * Rules reference this file via `cfg.bun <this-file> <kind> <args...>`.
+ * This is BUILD-time code, not CONFIGURE-time. The
+ * configure-time modules (source.ts, deps/*.ts) emit edges that call
  * into here but don't execute any of it themselves.
  *
  * ## Adding a new fetch kind
  *
  * 1. Write the implementation below (or in download.ts if shared).
  * 2. Add a `case` in main() that parses argv and calls it.
- * 3. Reference `fetchCliPath` in the ninja rule command.
+ * 3. Reference `fetchCliPath` in the rule command.
  *
  * ## Args format
  *
  *   argv: [bun, fetch-cli.ts, <kind>, ...kind-specific-positional-args]
  *
- * Positional, not flags — these commands are only invoked by ninja with
+ * Positional, not flags — these commands are only invoked by the build with
  * args we control, never by humans. Named flags would be YAGNI.
  */
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
-import { downloadWithRetry, extractTarGz, fetchPrebuilt, pinnedSha256 } from "./download.ts";
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync } from "node:fs";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { downloadWithRetry, fetchPrebuilt, githubArchiveUrl, pinnedSha256, unpackGithubArchive } from "./download.ts";
 import { BuildError, assert } from "./error.ts";
-import { writeIfChanged } from "./fs.ts";
+import { isRunning, writeIfChanged } from "./fs.ts";
+import { unquote } from "./shell.ts";
 import { formatElapsed } from "./tty.ts";
 
 /**
- * Absolute path to this file. Ninja rules use this in their command strings.
+ * Absolute path to this file. Rules use this in their command strings.
  *
- * This is a stable way for library modules to build the ninja command
+ * This is a stable way for library modules to build the command
  * without knowing where fetch-cli.ts lives — import this constant and
  * use it in `command: "${cfg.bun} ${fetchCliPath} <kind> ..."`.
  */
@@ -47,14 +48,6 @@ async function main(): Promise<void> {
   const [, , kind, ...args] = process.argv;
 
   switch (kind) {
-    case "dep": {
-      // fetch-cli.ts dep <name> <repo> <commit> <dest> <cache> [...patches]
-      const [name, repo, commit, dest, cache, ...patches] = args;
-      assert(name !== undefined && repo !== undefined && commit !== undefined, "dep: missing name/repo/commit");
-      assert(dest !== undefined && cache !== undefined, "dep: missing dest/cache");
-      return fetchDep(name, repo, commit, dest, cache, patches);
-    }
-
     case "subst": {
       // fetch-cli.ts subst <in> <out> [<from> <to>]...
       // Replaces every literal occurrence of <from> with <to>. Used by
@@ -74,6 +67,13 @@ async function main(): Promise<void> {
       // recompile after a no-op re-fetch.
       writeIfChanged(outPath, text);
       return;
+    }
+    case "dep": {
+      // fetch-cli.ts dep <name> <repo> <commit> <sha256> <dest> <cache> [...patches]
+      const [name, repo, commit, sha256, dest, cache, ...patches] = args;
+      assert(name !== undefined && repo !== undefined && commit !== undefined, "dep: missing name/repo/commit");
+      assert(sha256 !== undefined && dest !== undefined && cache !== undefined, "dep: missing sha256/dest/cache");
+      return fetchDep(name, repo, commit, sha256, dest, cache, patches);
     }
 
     case "check-undefined": {
@@ -103,13 +103,14 @@ async function main(): Promise<void> {
     }
 
     case "prebuilt": {
-      // fetch-cli.ts prebuilt <name> <url> <dest> <identity> <sha256sums> [...rm_paths]
-      // <sha256sums> is the file that pins the download, or `-` for none.
+      // fetch-cli.ts prebuilt <name> <url> <dest> <identity> <pin> [...rm_paths]
+      // <pin> is the download's sha256, the file that lists it, or `-` for none.
       const [name, url, dest, identity, sums, ...rmPaths] = args;
       assert(
         name !== undefined && url !== undefined && dest !== undefined && identity !== undefined && sums !== undefined,
-        "prebuilt: missing name/url/dest/identity/sha256sums",
+        "prebuilt: missing name/url/dest/identity/pin",
       );
+      if (/^[0-9a-f]{64}$/.test(sums)) return fetchPrebuilt(name, url, dest, identity, sums, rmPaths);
       // A job that builds `codegen` alone reads the engine's code generators and nothing else of WebKit's tarball. A
       // release has them as an asset of its own. An older one does not, and then it is the tarball after all.
       if (name === "WebKit" && process.env.BUN_WEBKIT_GENERATORS_ONLY === "1") {
@@ -153,13 +154,12 @@ const USAGE = `\
 Usage: bun fetch-cli.ts <kind> <args...>
 
 Kinds:
-  dep             <name> <repo> <commit> <dest> <cache> [...patches]
-  prebuilt        <name> <url> <dest> <identity> <sha256sums> [...rm_paths]
-  subst           <in> <out> [<from> <to>]...
+  dep             <name> <repo> <commit> <sha256> <dest> <cache> [...patches]
+  prebuilt        <name> <url> <dest> <identity> <pin> [...rm_paths]
   check-undefined <name> <nm> <rspfile> <stamp> <symbol,...>
 
-This is invoked by ninja build rules. You shouldn't need to call it
-directly — run ninja targets instead.
+This is invoked by build rules. You shouldn't need to call it
+directly — build a --target instead.
 `;
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -181,7 +181,7 @@ const NM_ARGV_BUDGET = 16_000;
 function checkUndefined(name: string, nm: string, rspfile: string, stamp: string, symbols: string[]): void {
   const objects = readFileSync(rspfile, "utf8")
     .split("\n")
-    .map(line => line.trim())
+    .map(line => unquote(line.trim()))
     .filter(line => line.length > 0);
   assert(objects.length > 0, `check-undefined ${name}: ${rspfile} lists no objects`);
 
@@ -224,7 +224,7 @@ function checkUndefined(name: string, nm: string, rspfile: string, stamp: string
       hint: `The symbols are declared by forbidUndefined in scripts/build/deps/${name}.ts; the comment there says what the references have to go through instead.`,
     });
   }
-  // dep_check_undefined is restat=1: an existing stamp keeps its mtime.
+  // An existing stamp keeps its mtime.
   writeIfChanged(stamp, "");
 }
 
@@ -262,7 +262,7 @@ function checkDefined(name: string, lib: string, stamp: string, symbols: string[
       },
     );
   }
-  // dep_check_defined is restat=1: an existing stamp keeps its mtime.
+  // An existing stamp keeps its mtime.
   writeIfChanged(stamp, "");
 }
 
@@ -273,8 +273,8 @@ function checkDefined(name: string, lib: string, stamp: string, symbols: string[
 /**
  * Fetch a github archive, extract, apply patches, write .ref stamp.
  *
- * Idempotent: if .ref exists and matches the computed identity, does nothing.
- * The ninja rule has restat=1, so a no-op fetch won't trigger downstream.
+ * Idempotent: if .ref exists and matches the computed identity, does
+ * nothing, so a no-op fetch won't trigger downstream.
  *
  * Tarballs are cached in `cache/` keyed by URL sha256 — downloads are skipped
  * if the tarball already exists. Useful when re-extraction is needed after
@@ -284,6 +284,7 @@ async function fetchDep(
   name: string,
   repo: string,
   commit: string,
+  sha256: string,
   dest: string,
   cache: string,
   patches: string[],
@@ -310,9 +311,7 @@ async function fetchDep(
   if (existsSync(refPath)) {
     const existing = readFileSync(refPath, "utf8").trim();
     if (existing === identity) {
-      // No-op. Don't touch .ref — restat will see unchanged mtime.
-      // Printed so the ninja [N/M] line has closure instead of silence.
-      console.log(`up to date`);
+      // No-op. Don't touch .ref.
       return;
     }
     // Identity mismatch. Blow it away.
@@ -323,43 +322,48 @@ async function fetchDep(
   const started = performance.now();
 
   // ─── Download (with cache) ───
-  const url = `https://github.com/${repo}/archive/${commit}.tar.gz`;
+  const url = githubArchiveUrl(repo, commit);
   const urlHash = createHash("sha256").update(url).digest("hex").slice(0, 16);
   const tarballPath = join(cache, `${name}-${urlHash}.tar.gz`);
 
   await mkdir(cache, { recursive: true });
 
   if (!existsSync(tarballPath)) {
-    await downloadWithRetry(url, tarballPath, name);
+    await downloadWithRetry(url, tarballPath);
   }
 
-  // ─── Extract ───
-  // Wipe dest first — we don't want leftover files from a previous version.
-  await rm(dest, { recursive: true, force: true });
-  await mkdir(dest, { recursive: true });
+  // ─── Extract, patch, stamp ───
+  // Not in dest: cargo and editors read what is there, stamp or no stamp.
+  const staging = `${dest}.${process.pid}.staging`;
+  await removeAbandonedStaging(dest);
+  // The build of another build directory can have got there first, and be compiling what it put there.
+  const isFetched = () => existsSync(refPath) && readFileSync(refPath, "utf8").trim() === identity;
+  try {
+    await unpackGithubArchive(tarballPath, staging, sha256);
+    for (const [i, patch] of patches.entries()) {
+      if (patch.endsWith(".patch")) applyPatch(staging, patch, patchContents[i]!);
+      else await writeFile(join(staging, basename(patch)), patchContents[i]!);
+    }
+    await writeFile(join(staging, ".ref"), identity + "\n");
+    if (isFetched()) return;
+    await rm(dest, { recursive: true, force: true });
+    await rename(staging, dest).catch(error => {
+      if (!isFetched()) throw error;
+    });
+  } finally {
+    await rm(staging, { recursive: true, force: true });
+  }
+  console.log(`done → ${dest} (${formatElapsed(performance.now() - started)})`);
+}
 
-  // Github archives have a top-level directory <repo>-<commit>/. Strip it.
-  await extractTarGz(tarballPath, dest);
-
-  // ─── Apply patches / overlays ───
-  for (let i = 0; i < patches.length; i++) {
-    const p = patches[i]!;
-    const name = basename(p);
-    if (p.endsWith(".patch")) {
-      console.log(`applying ${name}`);
-      applyPatch(dest, p, patchContents[i]!);
-    } else {
-      // Overlay file: copy into source root. Used for e.g. injecting a
-      // CMakeLists.txt into a project that doesn't have one (tinycc).
-      console.log(`overlay ${name}`);
-      await writeFile(join(dest, name), patchContents[i]!);
+/** What a fetch that was killed left beside `dest`. */
+async function removeAbandonedStaging(dest: string): Promise<void> {
+  for (const entry of existsSync(dirname(dest)) ? readdirSync(dirname(dest)) : []) {
+    const [, of, pid] = /^(.+)\.(\d+)\.staging$/.exec(entry) ?? [];
+    if (of === basename(dest) && !isRunning(Number(pid))) {
+      await rm(join(dirname(dest), entry), { recursive: true, force: true });
     }
   }
-
-  // ─── Write stamp ───
-  // Written LAST — if anything above failed, no stamp means next build retries.
-  await writeFile(refPath, identity + "\n");
-  console.log(`done → ${dest} (${formatElapsed(performance.now() - started)})`);
 }
 
 /**

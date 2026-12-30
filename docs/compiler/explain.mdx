@@ -132,9 +132,8 @@ Aim for no warnings rather than 100%. Each access counts once, however often it 
 | `--explain=guards`      | [Type guards that can fail at runtime](/compiler/debugging) |
 | `--explain=guards-json` | The same guards, one JSON object per line                   |
 | `--explain=trim`        | [What `--trim` kept, and why](/compiler/size)               |
-| `--explain=allocations` | Where objects are allocated                                 |
 
-You can pass `--explain` more than once. In `Bun.build`, `compile: { aotExplain: ["guards"] }` adds the lines to `result.logs`. The message of an entry starts with `warn:` or `note:`.
+You can pass `--explain` more than once. In `Bun.build`, `compile: { explain: ["guards"] }` adds the lines to `result.logs`. The message of an entry starts with `warn:` or `note:`.
 
 ## What each one means
 
@@ -230,7 +229,18 @@ The compiler can't tell which function a call reaches, so the call is indirect. 
 
 ### dynamic-import
 
-The module comes from `import()`, or from a `require()` that the compiler can't follow, so it can't tell what the module exports. If you know the path, use a static `import`.
+The module comes from an `import()` or a `require()` that the compiler can't follow, so it can't tell what the module exports. If you know the path, use a static `import`.
+
+### builtin-import
+
+The value is a named import of a module like `node:buffer`, and the compiler can't rule out that something replaces that export. That's the case when your program or one of its packages assigns to the module or to a global that it exports, passes the module or the global object on, uses `eval`, `bun:test`, `bun:ffi` or a native addon, or loads a module by a path that isn't a constant.
+
+If nothing is meant to replace the export and the same value is also a global, use the global.
+
+```ts
+import { Buffer } from "node:buffer"; // [!code --]
+const output = Buffer.alloc(288);
+```
 
 ### lost-track
 
