@@ -19,10 +19,10 @@
     "./packages/para-transpile",
     "./packages/para-preprocess",
     "./packages/para-ui-native",
-    "./packages/para-gunjump",
     "./editors/lsp"
   ],
   "devDependencies": {
+    "@lyku/gunjump": "https://para.script.dev/gunjump/lyku-gunjump-0.1.0.tgz",
     "@lezer/common": "1.5.2",
     "@lezer/cpp": "1.1.6",
     "@types/react": "18.3.31",
@@ -41,7 +41,7 @@
     "@types/node": "26.2.0"
   },
   "scripts": {
-    "gunjump": "node packages/para-gunjump/cli.mjs",
+    "gunjump": "node node_modules/@lyku/gunjump/cli.mjs --parabun",
     "build": "bun --silent run build:debug",
     "ci:find": "bun scripts/find-build.ts",
     "ci:status": "bun scripts/find-build.ts --status",

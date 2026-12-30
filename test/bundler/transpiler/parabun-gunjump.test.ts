@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { build, kernels } from "../../../packages/para-gunjump/index.mjs";
+import { build, kernels } from "@lyku/gunjump";
 
 test("Gunjump bundles Para modules and emits only reachable functions", () => {
   using dir = tempDir("gunjump-exports", {
@@ -89,5 +90,20 @@ test("Gunjump numeric exports run in WebAssembly with checked bounds and signed 
   for (const x of [-Infinity, -1.5, -0.5, -0, 0, 0.49999999999999994, 0.5, Infinity, NaN]) {
     expect(rounded(x)).toBe(Math.round(x));
     expect(truth(x)).toBe(Number(Boolean(x)));
+  }
+});
+
+test("the Gunjump workspace command resolves Para imports from a TypeScript entry", () => {
+  using dir = tempDir("gunjump-mixed", {
+    "square.pts": "export pure function square(n: number) { return n * n; }",
+    "app.ts": 'import { square } from "./square.pts"; console.log(square(Number(process.argv[2])));',
+  });
+  const outfile = join(String(dir), "app.mjs");
+  execFileSync(bunExe(), ["run", "gunjump", join(String(dir), "app.ts"), "--emit", "js", "-o", outfile], {
+    cwd: join(import.meta.dir, "../../.."),
+    env: { ...bunEnv, PARABUN: bunExe() },
+  });
+  for (const n of [0, 3, -8.5]) {
+    expect(execFileSync(bunExe(), [outfile, String(n)], { env: bunEnv, encoding: "utf8" }).trim()).toBe(String(n * n));
   }
 });

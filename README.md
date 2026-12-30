@@ -521,7 +521,14 @@ sudo ln -sf $(pwd)/build/debug/bun-debug /usr/local/bin/pb
 
 ### Gunjump compiler preview
 
-[Gunjump](packages/para-gunjump/) compiles Para applications and lowers numeric functions to C++20, native libraries or WebAssembly. From the repository root, run `parabun run gunjump --help` with workspace dependencies installed. When running through a nested build script such as `bun bd`, set `PARABUN` to the absolute path of the ParaBun binary so the driver uses the intended compiler. The [interactive guide](https://para.script.dev/gunjump/) includes a WebAssembly example and the [ROTOR MORTIS case study](https://para.script.dev/docs/rotor-mortis/).
+[Gunjump](https://para.script.dev/gunjump/) compiles JavaScript, TypeScript and Para. This workspace pins the standalone compiler. Run `bun install --frozen-lockfile` and then `parabun run gunjump --help`. The workspace command uses ParaBun to bundle the module graph and supports `pure`, pipelines and other Para syntax. When invoking through a nested script such as `bun bd`, set `PARABUN` to the absolute compiler path.
+
+```sh
+parabun run gunjump app.pts -o app
+parabun run gunjump energy.pts --emit wasm --buffer energy.values -o energy.wasm
+```
+
+The [interactive guide](https://para.script.dev/gunjump/) covers the standalone CLI and native interface. The [ROTOR MORTIS case study](https://para.script.dev/docs/rotor-mortis/) compares full game simulations on desktop and Android.
 
 ## Language Extensions
 
