@@ -75,9 +75,18 @@ class Area {
     if (this.#db !== undefined) return;
     const db = openDatabase(this.#path);
     try {
-      db.run("PRAGMA journal_mode = WAL");
-      // Without a busy timeout, concurrent processes on one file die with SQLITE_BUSY.
       db.run("PRAGMA busy_timeout = 3000");
+      // Concurrent first opens can deadlock upgrading read locks to WAL. SQLite then
+      // returns SQLITE_BUSY immediately, so allow the other opener to finish.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          db.run("PRAGMA journal_mode = WAL");
+          break;
+        } catch (error) {
+          if (!(error instanceof sqlite.SQLiteError) || error.code !== "SQLITE_BUSY" || attempt === 3) throw error;
+          Bun.sleepSync(1 << attempt);
+        }
+      }
       db.run("PRAGMA synchronous = NORMAL");
       // One write transaction so two processes creating the same file cannot both seed meta.
       db.run("BEGIN IMMEDIATE");
